@@ -1,0 +1,58 @@
+// node --test: the small pure helpers (stream parsing, menu by role, formatting).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { takeEvents } from "../src/lib/sse.js";
+import { screensFor } from "../src/lib/roles.js";
+import { citationText, isWaitingForSupport, messageToItem, splitMarkers, statusTone } from "../src/lib/format.js";
+
+test("stream events are taken out whole; a half event waits for the next piece", () => {
+  const first = takeEvents('data: {"type":"started"}\n\ndata: {"type":"delta","text":"Hot');
+  assert.deepEqual(first.events, [{ type: "started" }]);
+  const second = takeEvents(first.rest + 'el "}\n\n');
+  assert.deepEqual(second.events, [{ type: "delta", text: "Hotel " }]);
+  assert.equal(second.rest, "");
+});
+
+test("a broken stream event is skipped", () => {
+  assert.deepEqual(takeEvents('data: {oops\n\ndata: {"type":"answer"}\n\n').events, [{ type: "answer" }]);
+});
+
+test("menu follows the roles", () => {
+  const ids = (roles) => screensFor(roles).map((s) => s.id);
+  assert.deepEqual(ids(["employee"]), ["chat", "account"]);
+  assert.deepEqual(ids(["finance_support_agent"]), ["chat", "desk", "account"]);
+  assert.deepEqual(ids(["knowledge_admin"]), ["chat", "documents", "account"]);
+  assert.deepEqual(ids(["finance_admin"]), ["chat", "users", "retention", "account"]);
+  assert.deepEqual(ids(["auditor"]), ["chat", "retention", "account"]);
+});
+
+test("citation markers are split out so they can be shown in bold", () => {
+  assert.deepEqual(splitMarkers("Limit is Rs 5,000 [S1]. Metro [S2]"), [
+    { type: "text", value: "Limit is Rs 5,000 " }, { type: "marker", value: "S1" },
+    { type: "text", value: ". Metro " }, { type: "marker", value: "S2" },
+  ]);
+  assert.deepEqual(splitMarkers(null), []);
+});
+
+test("citation text and status colours", () => {
+  assert.equal(citationText({ title: "Travel Policy", version: 2, section_title: "Hotels", page_number: 4 }),
+    "Travel Policy (v2) · Hotels · page 4");
+  assert.equal(citationText({ title: "Travel Policy", version: 1 }), "Travel Policy (v1)");
+  assert.equal(statusTone("ANSWERED"), "ok");
+  assert.equal(statusTone("BLOCKED_INPUT"), "bad");
+  assert.equal(statusTone("NO_EVIDENCE"), "warn");
+});
+
+test("stored messages become chat items and a pending handoff is noticed", () => {
+  const items = [
+    { message_id: "1", role: "user", content: "Visa fee?" },
+    { message_id: "2", role: "assistant", content: "I couldn't find…", status: "NO_EVIDENCE",
+      escalation: { reason: "insufficient_evidence", handoff_status: "open" } },
+  ].map(messageToItem);
+  assert.equal(items[0].kind, "user");
+  assert.equal(items[1].answer, "I couldn't find…");
+  assert.equal(isWaitingForSupport(items), true);
+  items[1].escalation.handoff_status = "resolved";
+  assert.equal(isWaitingForSupport(items), false);
+  assert.equal(messageToItem({ message_id: "3", role: "human_agent", content: "Paid in full." }).kind, "human");
+});

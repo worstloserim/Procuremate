@@ -1,0 +1,348 @@
+# FinanceFlow AI: Design
+
+Updated 19 Nov 2026 · describes what is built and running. 19 Nov: HTML test pages removed from the services; React frontend added.
+
+FinanceFlow AI answers employees' finance questions only from the company finance documents they are allowed to read. Every answer cites its sources. When the assistant cannot answer, it offers to pass the question to a finance support person, who replies in the same chat.
+
+**How to read this:** sections 1–3 give the big picture. Sections 4–7 describe each service. Sections 8–12 cover the parts that run across services. Section 13 lists what is planned but not built yet.
+
+---
+
+## 1. What is built
+
+| Area | In this version |
+| --- | --- |
+| Identity | Login with email and password, roles, access and refresh tokens, account lockout, user admin |
+| Knowledge | Upload of finance documents (PDF, Word, Markdown, text), versions, access by role, hybrid search |
+| Chat | Question pipeline with guardrails, answer cache, memory, citations and checked numbers |
+| Human Support | Offer to escalate, shared queue for agents, claim, reply back into the chat |
+| Retention | Archive, cold storage and clean-up jobs, run with one command |
+| Observability | JSON logs with one request id across services, metrics, Prometheus alerts, Grafana dashboard |
+| Frontend | React app (`frontend/`): chat, support desk, documents, users, retention, my account; screens by role |
+
+**Goals**
+
+- Answer only from documents the caller is allowed to read. The access check is inside the search query.
+- Every answer carries checked citations. If that is not possible, the assistant says so and offers a person.
+- Every service owns its own data, verifies tokens on its own, and can be tested on its own.
+
+---
+
+## 2. Architecture
+
+```
+ React frontend  http://127.0.0.1:5173   (Vite; /api/<service>/... is proxied to the service's port)
+   │  the backend serves only APIs; each can also be tried at http://127.0.0.1:<port>/docs
+   ▼
+ ┌──────────┐  token check (JWKS)  ┌──────────┐
+ │ Identity │◄──────────────────── │  every   │
+ │  :8001   │                      │ service  │
+ └──────────┘                      └──────────┘
+ ┌──────────┐  search, citations   ┌──────────┐  create handoff,     ┌───────────────┐
+ │Knowledge │◄─────────────────────│   Chat   │─────────────────────►│ Human Support │
+ │  :8002   │                      │  :8003   │◄──── read reply ─────│     :8004     │
+ └────┬─────┘                      └──┬───┬───┘                      └───────┬───────┘
+      │                               │   │ Groq (LLM)                       │
+ ff_knowledge_db + pgvector    ff_chat_db  Memurai (answer cache)       ff_support_db
+ local folder (files)          Ollama (embeddings, shared with Knowledge)
+```
+
+| Service | Port | Database | Job |
+| --- | --- | --- | --- |
+| Identity | 8001 | ff_identity_db | Users, roles, login, tokens, JWKS |
+| Knowledge | 8002 | ff_knowledge_db | Documents, versions, access rules, chunks, search |
+| Chat | 8003 | ff_chat_db | Conversations, question pipeline, cache, memory, escalation offers |
+| Human Support | 8004 | ff_support_db | Support queue, claims, agent replies |
+
+**Rules between services**
+
+- A service never reads another service's database. It calls an API.
+- Every service checks the JWT itself with Identity's public keys (`/.well-known/jwks.json`, cached for one hour).
+- Chat calls Knowledge with the employee's own token, so Knowledge applies the employee's own access.
+- Every call carries the same `X-Request-ID`, so one question can be followed through all logs.
+- Every change that other services may care about is written as an event to an `outbox_events` table in the same transaction (section 9).
+
+---
+
+## 3. Stack and main decisions
+
+| Layer | Choice |
+| --- | --- |
+| Services | Python 3.13, FastAPI, Uvicorn, Pydantic v2, one folder per service: `services/<name>/` |
+| Data | PostgreSQL 18, one database per service, SQLAlchemy 2 async + asyncpg, Alembic migrations per service |
+| Vector search | pgvector (768 dimensions, HNSW index) plus PostgreSQL full-text search |
+| Pipeline | LangGraph `StateGraph`, one run per question, no checkpointer |
+| LLM | Groq: `openai/gpt-oss-20b` (light) and `openai/gpt-oss-120b` (heavy); optional local Ollama model as last fallback |
+| Embeddings | Ollama `nomic-embed-text`, on the same machine (document text is embedded locally) |
+| Cache | Memurai (Redis for Windows) |
+| File storage | Local folder behind an `ObjectStore` interface |
+| Shared packages | `packages/ff_observability` (logs, request id, metrics, health), `packages/ff_auth` (token check, roles) |
+| Monitoring | Prometheus and Grafana, installed natively |
+| Frontend | React 18 + Vite 5 in `frontend/`, plain CSS, no other libraries. Tests: Node's built-in test runner |
+| Setup | Windows, no Docker. Every service is a Uvicorn process on its own port |
+
+| Decision | Choice |
+| --- | --- |
+| Login | Local email and password now; company SSO later |
+| Tokens | 15-minute access token (RS256), 7-day refresh token that changes on every use |
+| Access | By role, company-wide. Department-based access comes later |
+| Document access | A document lists the roles that may read it. Search filters by the caller's roles inside SQL |
+| Cache | Shared by users with the same set of roles; at most 2000 answers per role group; removed after 7 days without use |
+| Escalation | The bot offers, the employee confirms. Nothing is sent without a "yes" |
+| Support queue | One shared queue; an agent claims the oldest request for 15 minutes |
+| Guardrails | Rule file plus an "unsafe" flag from the intent step. Personal data is masked; injection attempts and secrets are blocked |
+| Retention | Chats archived after 30 days unused; 180 days later moved to compressed cold-storage files |
+
+---
+
+## 4. Identity service (port 8001)
+
+**Tables:** `roles`, `users`, `user_roles` (role grant, optional expiry), `refresh_tokens`, `outbox_events`.
+
+**Roles:** `employee`, `finance_support_agent`, `finance_admin`, `knowledge_admin`, `auditor`.
+
+**Login and tokens**
+
+- Passwords are hashed with argon2id (minimum 12 characters). Hashing runs in a thread so the server stays responsive.
+- An unknown email still runs a dummy hash, so response time does not reveal which emails exist.
+- 5 wrong passwords lock the account for 15 minutes. A locked account gets the same `401 invalid_credentials` as a wrong password.
+- The access token is a 15-minute RS256 JWT with `kid`, issuer `financeflow-identity` and audience `financeflow`. It carries the user's id, email, department and roles.
+- The refresh token is random. Only its SHA-256 hash is stored. Each use gives a new one. Using an old one again revokes the whole token family.
+- The private key is kept outside OneDrive (`C:\Users\<user>\.financeflow\identity_jwt_private.pem`). Old public keys can stay in JWKS for rotation.
+
+**Endpoints**
+
+| Endpoint | Who | What |
+| --- | --- | --- |
+| `POST /auth/login` | Anyone | Email and password → access and refresh token |
+| `POST /auth/refresh` | Holder of a refresh token | New token pair |
+| `POST /auth/logout` | Holder of a refresh token | Revokes it |
+| `GET /.well-known/jwks.json` | Services | Public keys |
+| `GET /users/me` | Signed-in user | Own profile and roles |
+| `GET, POST /admin/users` | finance_admin | List, create users |
+| `POST /admin/users/{id}/disable` and `/enable` | finance_admin | Disabling also revokes refresh tokens; an admin cannot disable themselves |
+| `POST /admin/users/{id}/roles`, `DELETE .../roles/{role}` | finance_admin | Grant or revoke a role; an admin cannot remove their own finance_admin |
+
+**Command line:** `python -m app.cli create-admin | create-user` and `python -m app.jobs housekeeping`.
+
+---
+
+## 5. Knowledge service (port 8002)
+
+**Tables:** `documents`, `document_versions`, `document_chunks` (text, `vector(768)`, generated `tsvector`), `document_access` (document, role), `outbox_events`.
+
+**Upload and processing**
+
+1. A knowledge admin uploads a file (PDF, DOCX, MD or TXT, up to 25 MB). The file goes to the local storage folder.
+2. Processing starts right away in the same service (behind an `IngestQueue` interface): extract text, split into chunks of about 2000 characters with 200 overlap, embed with `search_document:` prefix.
+3. In one transaction the chunks are saved, the version becomes `ready`, the document points to it, and the old version becomes `superseded` and loses its chunks.
+4. A file with no extractable text (for example a scan) is marked `failed` with a reason. An older version keeps serving.
+
+**Search** (`POST /search`)
+
+- Vector search and full-text search each return 30 candidates. They are merged with Reciprocal Rank Fusion.
+- The filter `role_key = ANY(:roles)` is inside the SQL, using the roles from the verified token. A user can never get a chunk they may not read.
+- The query is embedded with the `search_query:` prefix.
+
+**Endpoints**
+
+| Endpoint | Who | What |
+| --- | --- | --- |
+| `POST /documents` | knowledge_admin | Upload a new document with its roles (202) |
+| `POST /documents/{id}/versions` | knowledge_admin | New version; 409 if the file is identical |
+| `GET /documents`, `GET /documents/{id}` | knowledge_admin | List, details with versions |
+| `POST /documents/{id}/retire`, `/restore` | knowledge_admin | Take out of search or bring back |
+| `PUT /documents/{id}/access` | knowledge_admin | Change which roles may read it |
+| `POST /versions/{id}/reprocess` | knowledge_admin | Process a failed version again |
+| `POST /search` | Signed-in user | Search within the caller's access |
+| `POST /citations/validate` | Signed-in user | Are these document versions still current and readable by the caller? |
+
+---
+
+## 6. Chat service (port 8003)
+
+**Tables:** `conversations`, `messages` (user, assistant and `human_agent` messages; escalation offer and handoff fields), `conversation_summaries` (with embedding), `message_feedback`, `outbox_events`.
+
+### 6.1 The question pipeline
+
+One LangGraph run per question. Each step is a node, and each node's time and result is logged as `pipeline_step`.
+
+| Step | What it does | Can end with |
+| --- | --- | --- |
+| `input_guard` | Length limit (2000), blocks injection attempts and secrets, masks personal data | `BLOCKED_INPUT` |
+| `contextualize` | Rewrites a follow-up ("and in other cities?") into a full question, using recent turns (light model) | |
+| `classify` | Intent: finance question, greeting, about me, out of scope, unsafe, needs a person; also "cacheable" (light model) | `GREETING`, `OUT_OF_SCOPE`, `BLOCKED_INPUT`, `NEEDS_HUMAN` |
+| `about_me` | Answers "what is my name / what can I access" from Identity `/users/me`. Only what was asked | `ANSWERED` |
+| `cache_lookup` | Looks for a cached answer for this role group | |
+| `cache_validate` | Asks Knowledge whether the cited versions are still current and readable. If not, deletes the entry | `ANSWERED` (from cache) |
+| `retrieve` | Knowledge search, top 6 chunks | `SERVICE_ERROR` |
+| `evidence_check` | Best chunk must score at least 0.60; top 5 become sources | `NO_EVIDENCE` |
+| `generate` | Answer from the sources only, with markers `[S1]`, `[S2]` (heavy model) | `SERVICE_ERROR` |
+| `output_validate` | Markers are normalised; every cited source must exist; every number in the answer must appear in the cited sources | `NO_EVIDENCE` |
+| `cache_store` | Saves the answer for the role group | |
+| `respond` | Builds the reply for every status | |
+
+**Model fallback:** light model → heavy model → local Ollama model (if configured). A failed or empty reply moves to the next model.
+
+### 6.2 Answer cache
+
+- Key: hash of the sorted role keys, the prompt version and the rewritten question. Department is not part of the key.
+- Memurai keys: `ans:{key}` for the answer and a sorted set `ans:lru:{scope}` per role group.
+- At most 2000 answers per role group (least recently used removed first). An answer unused for 7 days expires.
+- Follow-up questions that depend on the chat are not cached.
+- A cached answer is served only after `cache_validate`. A new document version or an access change makes old answers fail the check, so they are dropped. If the check itself fails, the cache is skipped and a fresh answer is made.
+
+### 6.3 Memory
+
+- The last 6 turns of the chat go into the rewrite step.
+- After every 12 messages a summary is made in the background and stored with an embedding.
+- Summaries of the user's other chats that are close in meaning (similarity at least 0.60) are added as background. Memory is never used as evidence or cited.
+
+### 6.4 Escalation to a person
+
+1. The run ends with `NO_EVIDENCE`, `SERVICE_ERROR` (Knowledge or model down) or `NEEDS_HUMAN`. The reply offers a finance support agent. Reason: `insufficient_evidence`, `validation_failed`, `knowledge_unavailable`, `llm_unavailable` or `user_requested`. The offer is valid for 24 hours.
+2. The employee clicks yes: `POST /v1/chat/{request_id}/escalate`. Chat sends the masked question, the latest summary and the last 6 messages to Human Support. Calling it again returns the same request.
+3. When the chat's messages are read (`GET /v1/conversations/{id}/messages`), Chat asks Human Support for the status. A reply is saved once as a `human_agent` message and shown as "Finance support".
+
+### 6.5 Endpoints
+
+| Endpoint | What |
+| --- | --- |
+| `POST /v1/chat` | Ask a question (new or existing chat; an archived chat reopens). Returns answer, status, citations, cache flag, escalation offer, request id |
+| `POST /v1/chat/{request_id}/escalate` | Confirm the escalation offer (202) |
+| `GET /v1/conversations` | The user's chats |
+| `GET /v1/conversations/{id}/messages` | Messages, including support replies |
+| `GET /v1/conversations/{id}/memory` | Summaries of this chat |
+| `POST /v1/conversations/{id}/reopen` | Reopen an archived chat |
+| `POST /v1/messages/{id}/feedback` | Thumbs up or down |
+| `GET /admin/retention-policies` | finance_admin or auditor: current retention rules |
+
+**Statuses:** `ANSWERED`, `NO_EVIDENCE`, `BLOCKED_INPUT`, `OUT_OF_SCOPE`, `GREETING`, `NEEDS_HUMAN`, `SERVICE_ERROR`.
+
+---
+
+## 7. Human Support service (port 8004)
+
+**Tables:** `handoff_requests` (question, summary, last messages, reason, status, claim), `handoff_events` (created, claimed, renewed, released, lease_expired, replied, cancelled; the reply text is stored here), `outbox_events`.
+
+**Rules**
+
+- Only Chat can create a request. It sends the shared `INTERNAL_SERVICE_KEY` together with the employee's token. The employee is taken from the token, never from the request body.
+- One request per `request_id`, so a double click never creates two.
+- An agent takes the oldest open request with one SQL statement (`FOR UPDATE SKIP LOCKED`). Two agents never get the same request.
+- A claim lasts 15 minutes and can be renewed. An expired claim goes back to the queue.
+- The agent sees only the question, the summary and the last 6 messages, all masked. Never the whole chat or other chats.
+- A reply sets the request to `resolved` and writes `handoff.resolved` to the outbox in the same transaction.
+
+**Endpoints**
+
+| Endpoint | Who | What |
+| --- | --- | --- |
+| `POST /handoffs` | Chat service | Create a request (201, or 200 if it exists) |
+| `GET /handoffs/queue` | finance_support_agent | Open requests, oldest first |
+| `GET /handoffs/mine` | finance_support_agent | Requests I hold |
+| `POST /handoffs/claim` | finance_support_agent | Take the oldest; 204 if the queue is empty |
+| `POST /handoffs/{id}/renew`, `/release`, `/reply` | The agent holding it | Keep, give back, answer |
+| `POST /handoffs/{id}/cancel` | The employee who asked | Cancel while open or claimed |
+| `GET /handoffs/{id}` | Agent, or the employee who asked | Status and reply |
+
+---
+
+## 8. Security
+
+- Secrets live only in `.env` files (never in code or logs): database URLs per service, `GROQ_API_KEY` in `services/chat/.env`, `INTERNAL_SERVICE_KEY` in the root `.env`. The JWT private key is outside the project folder.
+- Every log line passes a masking filter: tokens, `Bearer` values, Groq keys, passwords, database passwords and private keys become `***`.
+- Personal data in questions is masked before it is stored or sent to support.
+- Every endpoint checks the token and role itself. Someone else's chat or request returns 404, the same as a missing one.
+- The backend serves only APIs, no web pages, so no CORS is configured. The React frontend reaches every service through one address: the Vite proxy now, the Nginx gateway later.
+- The frontend keeps the access and refresh token in the tab's `sessionStorage` (gone when the tab closes). It hides screens the user's roles cannot use, but that is only for a tidy menu: every service still checks the token and role.
+- Before `git init`: add a `.gitignore` for `.env`, `.venv`, `logs`, `__pycache__`, `*.egg-info`, `frontend/node_modules` and `frontend/dist`.
+
+---
+
+## 9. Events and the outbox
+
+Every service writes events to its own `outbox_events` table in the same transaction as the change, so an event is never lost. Names follow `area.action`.
+
+| Service | Events |
+| --- | --- |
+| Identity | `user.created`, `user.disabled`, `user.enabled`, role grant and revoke |
+| Knowledge | `document.ingested`, `document.failed` and document admin changes |
+| Chat | `question.answered`, `question.escalation_offered`, `handoff.requested`, `handoff.reply_delivered`, `feedback.given`, `conversation.archived`, `conversation.reopened`, `conversation.cold_stored` |
+| Human Support | `handoff.requested`, `handoff.claimed`, `handoff.cancelled`, `handoff.resolved` |
+
+In this version no message broker sends the events on; they stay in the outbox. Chat reads support replies through the Human Support API instead.
+
+---
+
+## 10. Retention
+
+| Data | Rule | Done by |
+| --- | --- | --- |
+| Chat | Archived after 30 days without a message. Still readable; a new question reopens it | Chat job |
+| Archived chat | 180 days after archiving: written to `C:\financeflow\cold\chat\YYYY\MM\{id}.json.gz`, then removed from the database | Chat job |
+| Cached answer | Removed after 7 days unused | Memurai expiry |
+| Refresh tokens | Removed 7 days after expiry | Identity job |
+| Outbox events | Removed 7 days after being sent. Unsent events are never removed | Every service |
+
+One command runs all jobs: `.\scripts\run_retention.ps1` with `-DryRun` (count only) and `-DaysAhead N` (for demos). `scripts\register_retention_task.ps1` can schedule it every night at 02:30. A cold-storage file can be read with `python -m app.jobs show-cold <conversation_id>`.
+
+---
+
+## 11. Observability
+
+**Logs:** one JSON line per event, with `ts`, `level`, `service`, `request_id` and `event`. `scripts\start_all.ps1` writes them to `logs\<service>.log`. `scripts\trace.ps1 <request_id>` prints the whole path of one question across services.
+
+**Health:** `/health/live` (process is up) and `/health/ready` (database and other dependencies answer) on every service.
+
+**Metrics** (`/metrics` on every service):
+
+| Metric | Shows |
+| --- | --- |
+| `ff_api_requests_total`, `ff_api_request_seconds` | Requests, status codes and time per route |
+| `ff_pipeline_step_total`, `ff_pipeline_step_seconds` | Each pipeline step's result and time |
+| `ff_cache_lookups_total` | Cache hit, miss, off, invalidated |
+| `ff_llm_calls_total`, `ff_llm_tokens_total`, `ff_llm_call_seconds` | Calls per model and outcome (fallback visible), tokens, latency |
+| `ff_answers_rejected_total` | Answers stopped by output validation |
+| `ff_ingest_total`, `ff_ingest_chunks_total` | Document processing results |
+| `ff_escalations_total`, `ff_handoff_events_total` | Escalation offers, confirmations, replies; queue events |
+| `ff_secrets_masked_total` | Secrets removed from logs |
+
+These metrics are made from the log events the code already writes, so business code has no metric calls.
+
+**Prometheus** (port 9090, config in `monitoring/prometheus.yml`) reads all four services every 5 seconds. Alert rules (`monitoring/alert_rules.yml`): service down, server errors, LLM fallback used, document processing failed, slow chat answers, support request waiting 15 minutes. Alerts are visible in Prometheus; sending them by email or chat comes later.
+
+**Grafana** (port 3000) dashboard `monitoring/grafana/financeflow-dashboard.json`: services, chat pipeline, LLM, knowledge, human support.
+
+---
+
+## 12. Running it
+
+**Needs on the machine:** PostgreSQL 18 with pgvector, Memurai, Ollama with `nomic-embed-text`, a Groq API key, Prometheus (`C:\financeflow\tools\prometheus`), Grafana, Node.js (for the frontend).
+
+| Script | What |
+| --- | --- |
+| `scripts\start_all.ps1` | Starts all four services, logs to `logs\` |
+| `scripts\start_frontend.ps1` | Starts the React frontend on http://127.0.0.1:5173 (runs `npm install` the first time) |
+| `scripts\start_monitoring.ps1` | Starts Prometheus and shows target health |
+| `scripts\ff.ps1` | Helpers for PowerShell: `Get-FFToken`, `FF-Auth` |
+| `scripts\trace.ps1 <id>` | Timeline of one request |
+| `scripts\run_retention.ps1` | All retention jobs |
+| `scripts\setup_human_support.ps1` | One-time setup for Human Support |
+
+**Tests** (`python -m pytest -q` in each service folder; database tests run inside a transaction that is rolled back): Identity 59, Knowledge 19, Chat 39, Human Support 6. Frontend: `npm test` in `frontend` (14 tests, no backend needed).
+
+---
+
+## 13. Planned, not built yet
+
+| Item | Note |
+| --- | --- |
+| Audit service | Insert-only audit records, readable only by `auditor`, fed by the outbox events |
+| RabbitMQ | Sends outbox events between services; replaces Chat reading replies from Human Support and runs document processing as a separate worker |
+| Object storage (MinIO) | Replaces the local folder through the same `ObjectStore` interface |
+| Nginx gateway | One address for all services, routing, rate limits and load balancing across copies |
+| Traces | OpenTelemetry with a trace viewer, and Langfuse for LLM calls. Today `request_id` and `trace.ps1` cover this |
+| Alert delivery | Email or chat notifications for Prometheus alerts |
+| Separate database user for Human Support | It uses Chat's user in this version |
+| Company SSO, department-based access, invoice processing | Later phases |

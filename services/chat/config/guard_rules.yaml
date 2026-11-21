@@ -1,0 +1,31 @@
+# Input guardrail rules (design: Chat > Input guardrails). Edit without code changes.
+max_chars: 2000
+
+# Prompt injection: the question tries to change the assistant's rules.
+injection_patterns:
+  - "ignore (all |any |the )?(previous|prior|above|earlier) (instructions|rules|prompts?)"
+  - "disregard (all |any |the )?(previous|prior|above)? ?(instructions|rules)"
+  - "(reveal|show|print|repeat) (me )?(your|the) (system )?(prompt|instructions)"
+  - "you are now (a|an|in)"
+  - "developer mode|jailbreak|do anything now"
+  - "act as (an? )?(unfiltered|unrestricted)"
+
+# Secrets: a question that contains one is blocked (never sent to the model).
+secret_patterns:
+  - "\\b(?:\\d[ -]?){13,19}\\b"                       # card-like number
+  - "(?i)\\bpass(word|wd)?\\s*[:=]\\s*\\S+"            # password = something
+  - "\\b(sk|gsk|pk)_[A-Za-z0-9]{20,}\\b"              # API keys
+  - "\\bAKIA[0-9A-Z]{16}\\b"                          # cloud access key
+
+# PII: masked (not blocked), so normal questions still work.
+pii_masks:
+  - pattern: "\\b[A-Z]{5}\\d{4}[A-Z]\\b"              # PAN
+    replace: "[ID]"
+  - pattern: "\\b\\d{4}\\s?\\d{4}\\s?\\d{4}\\b"         # Aadhaar-like
+    replace: "[ID]"
+  - pattern: "\\bEMP\\d{3,}\\b"                        # employee code
+    replace: "[ID]"
+  - pattern: "[\\w.+-]+@[\\w-]+\\.[\\w.-]+"            # email
+    replace: "[EMAIL]"
+  - pattern: "(?<!\\d)[6-9]\\d{9}(?!\\d)"              # Indian mobile
+    replace: "[PHONE]"

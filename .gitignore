@@ -1,0 +1,35 @@
+# secrets
+.env
+.env.*
+!.env.example
+!.env.docker.example
+*.pem
+*.key
+
+# python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# logs and runtime data
+logs/
+*.log
+financeflow_cold/
+storage/
+uploads/
+
+# tools
+.vscode/
+.idea/
+*.zip
+monitoring/prometheus-*/
+monitoring/grafana-*/
+
+# node / frontend
+node_modules/
+dist/
+frontend/dist/
+.env.local

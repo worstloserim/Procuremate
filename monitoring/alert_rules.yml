@@ -1,0 +1,36 @@
+groups:
+  - name: financeflow
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "{{ $labels.job }} is not answering /metrics" }
+
+      - alert: ServerErrors
+        expr: sum by (job) (rate(ff_api_requests_total{status=~"5.."}[5m])) > 0
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.job }} returns 5xx errors" }
+
+      - alert: LLMFallbackInUse
+        expr: sum(increase(ff_llm_calls_total{outcome!="ok"}[10m])) > 0
+        labels: { severity: warning }
+        annotations: { summary: "A Groq model failed; the fallback chain was used" }
+
+      - alert: IngestFailures
+        expr: sum(increase(ff_ingest_total{outcome!="ready"}[30m])) > 0
+        labels: { severity: warning }
+        annotations: { summary: "A document could not be processed" }
+
+      - alert: SlowChatAnswers
+        expr: histogram_quantile(0.95, sum by (le) (rate(ff_api_request_seconds_bucket{job="chat",route="/v1/chat"}[10m]))) > 15
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "95% of chat answers take more than 15 s" }
+
+      - alert: SupportRequestWaiting
+        expr: sum(increase(ff_handoff_events_total{event="created"}[30m])) - sum(increase(ff_handoff_events_total{event=~"claimed|cancelled"}[30m])) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations: { summary: "An escalated question has waited 15 minutes without an agent" }

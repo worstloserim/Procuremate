@@ -1,0 +1,389 @@
+# FinanceFlow P2P: Design draft v0.2
+
+21 Nov 2026 · Source of truth for P2P coding. Diagrams from the online doc are described in text here.
+
+## 1. What we are building
+
+FinanceFlow P2P is an AI agent that runs each company purchase as a ticket, from request to payment, with people approving every money decision. An employee asks the bot for an item or a repair; the bot gives an estimated cost, checks the project and task code and the project budget, raises an RT ticket and gets the reporting partner's approval. It then collects at least 3 vendor quotes by Outlook email, and a finance support agent finalises the vendor. The bot sends the PO, tracks delivery, matches the invoice, and a linked finance ticket tracks the payment.
+
+**Goals**
+
+- Cut manual chasing: vendor emails, reminders and follow-ups are sent by the bot.
+- Spend only within approved project budgets.
+- Pay only what was ordered and received (three-way match).
+- Keep a full record of who approved what, and when.
+
+**In scope:** goods (items in the client's catalogue) and repair services.
+
+**Out of scope for now:** the bot paying vendors itself, bank integration, vendor self-service portal, contracts and tenders (RFP), inventory and warehouse management.
+
+**Built on FinanceFlow AI:** it reuses login and roles, the finance policy Q&A, the human support queue, guardrails and monitoring that already exist.
+
+## 2. Who does what
+
+People make every decision that commits money; the bot prepares, sends, reminds and records. Every employee has a reporting manager and a reporting partner; the partner is the top of the hierarchy and owns the projects.
+
+| Role | Who | Does | Never does |
+| --- | --- | --- | --- |
+| Requester | Any employee | Asks for an item or repair; gives project code and task code; confirms delivery and item condition | Approves own request; picks the vendor |
+| Reporting manager | The requester's manager | Kept in CC on every user-facing update (customer note) of the ticket | Approves (information only) |
+| Reporting partner | Top of the requester's hierarchy; owns the projects | Approves the purchase on their project, by email or in the Approvals tab; approves again if the final cost is more than 10% above the estimate; arranges money if the project budget is short | — |
+| Finance support agent | Finance team member; logs in as Admin → Finance agent | Owns assigned P2P tickets; is in CC on vendor emails; finalises the vendor; resolves mismatches; gets delivery confirmation when the user is silent; pays the vendor | Approves own purchase requests |
+| Data admin | Finance team (with HR data); logs in as Admin → Data admin | Maintains hierarchy, projects, task codes, budgets, vendors, items, and policy documents (knowledge admin) | Approves purchases |
+| Vendor | External supplier | Sends quotes, PO acknowledgement, delivery date, delivery confirmation and invoice by email | Sees other vendors' emails or quotes |
+| Bot | FinanceFlow P2P agent | Estimates cost, checks codes and budget, raises and updates tickets, emails, reads quotes and invoices, compares, matches | Approves, selects or pays anything on its own |
+| Auditor | Internal audit or compliance; logs in as Admin → Auditor | Reads and exports the audit trail (section 13) | Changes any data or record |
+| Procurement team | Procurement staff; logs in as Admin → Procurement | Works procurement tickets: finds vendors for items that have none, updates the ticket with an expected date, adds vendors and item mappings | Finalises quotes or approves purchases |
+
+## 3. Setup data from the client
+
+HR and the finance team load this data on the Data admin pages and keep it current; the bot cannot run a purchase without it.
+
+| Data | Fields | Notes |
+| --- | --- | --- |
+| Hierarchy | Employee, email, reporting manager, reporting partner | From HR; finance keeps it current. Stored only in Identity; P2P reads it through the Identity API |
+| Projects | Project code, name, reporting partner (owner), status (active/closed), budget, spent, committed | Available budget = budget − spent − committed (open POs) |
+| Tasks | Task code, project code, name, status (active/closed) | A task code is valid only under its own project |
+| Items catalogue | Item code, name, description, unit, category, type (goods or repair service) | Bot matches the requester's words to this list |
+| Vendors | Name, contact person, quote email, accounts email, phone, GSTIN, PAN, address, payment terms, status, rating | Bank details only in the secure finance system, never in chat or email |
+| Vendor–item mapping | Vendor, item, latest price, usual lead time (days), warranty (services) | Latest prices give the estimate; lead time answers "how long will it take" |
+| Delivery and penalty terms | Penalty per day late (% of PO value), maximum penalty, grace days | Printed in every PO |
+| Finance agents | Agent, active/away, P2P skill | Used for ticket assignment by load |
+| Company details | Legal name, GSTIN, billing and delivery addresses, PO number format | Used on POs |
+| Mailbox | One shared Outlook mailbox for P2P | All vendor emails go out from and come back to it |
+
+## 4. End-to-end flow
+
+A purchase moves through 12 stages and pauses at 4 human checkpoints: partner approval, agent finalisation, user delivery confirmation, and agent payment.
+
+Flow (diagram in the online doc): 1 Request (estimate cost) → 2 Codes (project, task) → 3 Budget (funds check) → 4 RT ticket (user confirms) → **5 Partner approves** → 6 RFQ (3+ vendors) → **7 Finalise (by agent)** → 8 PO (delivery date) → **9 Delivery (user confirms)** → 10 Match (3-way check) → **11 Payment (agent pays)** → 12 Close (both tickets). Bold = a person decides; the bot does the other steps.
+
+Every stage writes a work note on the ticket; only the user-facing ones also write a customer note and email the requester (section 5).
+
+**Stage 1. Request and estimate.** The requester tells the bot what is needed, for example "I need an iPhone". The bot fills in item, quantity, need-by date and delivery location, matches the item to the catalogue, and looks up the latest prices of its mapped vendors. It replies with an estimated cost (for example "about ₹80,000") and asks for the project code and task code, explaining that the amount will be charged to the partner's project and needs the partner's approval.
+
+**Stage 2. Project and task check.** The bot checks that the project exists, is active, and is owned by the requester's reporting partner, and that the task exists and is active under that project. If something is wrong, it says exactly which one: the project code or the task code. If the requester insists the code is right, the bot offers to connect them with finance support through the existing escalation; otherwise the requester brings a correct code.
+
+**Stage 3. Budget check.** Available budget = budget − spent − committed. If it covers the estimate, the flow goes on. If not, the request goes on hold: the bot emails the partner that the project is short by the exact amount and asks for help with funds, and tells finance support to connect with the partner.
+
+**Stage 4. Raise the RT ticket.** The bot shows the requester's reporting partner and asks whether to send the approval request. When the requester confirms, the bot raises an RT ticket (for example RT0000001) in the requester's name with the project and task codes the requester gave, status Awaiting partner approval. The requester gets a customer note and email with the ticket number.
+
+**Stage 5. Partner approval.** The partner gets one email only, reporting manager in CC, with the ticket number, requester details, item, estimated cost, project code and task code; the same request appears in the partner's Approvals tab. Approved → the ticket moves to In progress, a finance support agent is assigned by load (section 5), and a linked finance tracking ticket opens. Rejected → customer note with the reason, and the ticket closes. No answer → every day for 3 days the requester gets a customer note: "Your partner has not approved yet; please ask them to approve, otherwise this ticket closes on day 3." On day 3 the ticket closes without approval; no human steps in.
+
+**Stage 6. Request for quotation.** The bot emails each mapped vendor separately, at least 3, with the assigned agent in CC, asking for the latest quotation within 24 hours. The bot reads replies and attached PDFs and extracts price, GST, total, delivery time, validity and payment terms; missing fields are asked from the vendor. After 24 hours, if any vendor has not replied, the bot emails the agent: these quotes arrived, can we go ahead with them?
+
+**Stage 7. Finalise.** At 48 hours the bot shares all quotes and its recommended best option with the agent: "We received 3 quotes, this one is best; can I finalise it?" The agent confirms or picks another with a reason. If the chosen total is more than 10% above the approved estimate, the partner must approve again.
+
+**Stage 8. Purchase order and delivery date.** The bot emails the PO to the vendor, agent in CC, with the late-delivery penalty clause, and asks for the delivery date. The PO value moves to the project's committed budget. When the vendor gives the date, the requester gets a customer note with the expected date and a possible delay window, asking them to be patient.
+
+**Stage 9. Delivery confirmation.** The vendor emails that the item is delivered, with the invoice. The bot sets the ticket to Pending and sends a customer note: "The vendor has confirmed delivery; please confirm you received the item." A reminder goes every day for 3 days; after the 3rd day the bot emails the agent to get the confirmation. The requester reports received and fine, damaged, wrong item, or short quantity.
+
+**Stage 10. Three-way match.** The bot matches PO, invoice and what the requester received: item, quantity, condition, price and GST, within tolerance, and checks for duplicate invoices. If anything differs, it raises a child exception ticket for the agent listing every difference and emails the vendor, agent in CC, asking for a corrected invoice; a damaged item is returned at once and the RT ticket stays Pending. If everything matches, the RT ticket closes with a customer note.
+
+**Stage 11. Payment.** The finance tracking ticket stays open. The bot emails the agent: the item is delivered, the ticket is closing, please pay on the due date. If delivery was late, it calculates the penalty to deduct from the payment as per the PO. The agent pays in the bank or ERP and records the payment reference (UTR).
+
+**Stage 12. Close.** With the payment recorded, the finance tracking ticket closes, the amount moves from committed to spent on the project, and the vendor's rating is updated. The RT ticket stays in the requester's history.
+
+### When no vendor exists for the item
+
+If no active vendor is mapped to the item, the bot cannot estimate a cost, so the procurement team first finds vendors; after that the normal flow continues, with the partner approving the final quote instead of an estimate.
+
+1. **Check.** In stage 1 the bot finds no vendor for the item. It still collects and checks the project and task code (stage 2).
+2. **Tickets.** The bot raises the requester's RT ticket with status Awaiting vendor details, and a linked procurement ticket for the procurement team: "Vendor details needed for this item". The requester gets a customer note: "No vendor is on record for this item; procurement is finding vendors, and the cost will be shared for partner approval."
+3. **Follow-up.** The bot follows up with procurement every day on the procurement ticket. When procurement updates the ticket with a date (for example "we will share in 1 week"), the bot stops the daily follow-ups, tells the requester "the cost details will be shared by this date for partner approval", and checks again on that date; if nothing has arrived, daily follow-ups start again. If procurement does not reply at all for 4 days (no date and no vendors), the bot adds the assigned finance support agent to the procurement ticket to push it forward; daily follow-ups continue.
+4. **Vendors added.** Procurement adds at least 3 vendors with their details and the item mapping on the Data admin vendor page; they stay on record for future requests. The procurement ticket closes.
+5. **Quotes.** The bot runs stages 6 and 7: RFQ to each vendor separately, finance agent in CC, then the best quote goes to the finance agent, who finalises it.
+6. **Budget and partner approval.** The bot checks the project budget against the final quote (stage 3), then sends the partner the final quote for approval (stage 5 rules: one email plus the Approvals tab, requester updated daily, ticket closes on day 3 without approval). No 10% re-approval is needed because the partner approved the real price.
+7. **PO onward.** On approval the bot raises the PO (stage 8) and adds a customer note: "The PO has been raised for your item; please wait for delivery." Stages 9 to 12 run as normal.
+
+## 5. Tickets
+
+Every purchase is tracked as tickets with numbers, statuses and two kinds of notes, so the requester sees progress and finance sees everything.
+
+**Numbers.** RT + 7 digits from a database sequence (RT0000001, RT0000002, …), never reused. Each RT ticket has a linked finance tracking ticket, and mismatch problems become child exception tickets under it.
+
+| Ticket | Owner | Opens | Closes |
+| --- | --- | --- | --- |
+| RT ticket (user ticket) | Requester, executed by the bot | Requester confirms the request (stage 4) | Delivery confirmed and match passed (stage 10), or day 3 without partner approval |
+| Finance tracking ticket | Assigned finance agent | With the RT ticket, linked to it | Payment recorded (stage 12) |
+| Exception ticket | Assigned finance agent | Match fails (stage 10) | Corrected invoice or return settled |
+| Procurement ticket | Procurement team | No vendor exists for the item (section 4) | At least 3 vendors added for the item |
+
+**Two kinds of notes.**
+
+- **Work notes** are internal: PR created, RFQ sent, quotes received, PO raised, invoice received, match result. Only finance sees them; no email. Updates are written to both linked tickets.
+- **Customer notes** are for the requester: ticket raised, wrong project or task code, approval status, expected delivery date, please confirm delivery, item returned, ticket closed. Every customer note is shown on the ticket and emailed to the requester, reporting manager in CC.
+
+**Statuses.** New → Awaiting partner approval → In progress → Pending (waiting for the requester or vendor) → Closed, or Cancelled. (Awaiting vendor details is used when no vendor exists.)
+
+**Assignment.** The bot assigns each new ticket to the active finance agent with the fewest open P2P tickets, like a load balancer; a tie goes to the agent who was assigned least recently. Agents marked away are skipped, and an agent can reassign a ticket.
+
+**Finance view.** The existing agent portal gets a P2P tickets view: all open tickets with status, agent, age and next due reminder. Every ticket, note and status change is saved with who, on whose behalf, and when.
+
+## 6. Exceptions and changes
+
+Every exception ends in a person's decision; the bot never guesses past one.
+
+| Situation | What the bot does | Who decides |
+| --- | --- | --- |
+| Wrong project or task code | Says which one is wrong, as a chat message and customer note email | Requester brings a correct code, or asks finance support |
+| Requester insists the code is right | Offers a handoff to finance support (existing escalation) | Finance support |
+| Project budget short | Puts request on hold; emails partner with the shortfall; tells finance support to connect with the partner | Partner and finance |
+| Partner does not respond | Partner gets one email only; requester gets a daily ticket update for 3 days; on day 3 the ticket closes, no human step | Partner |
+| Partner rejects | Customer note with the reason; request closes | Partner |
+| Vendor does not reply in 24 hours | Emails the agent: go ahead with the quotes received? | Agent |
+| Fewer than 3 vendors mapped or quotes received | Alerts the agent with what arrived | Agent: go ahead with fewer, or add vendors |
+| Final total more than 10% above estimate | Sends a new approval to the partner | Partner |
+| Quote expires before PO | Requests fresh quotes from the same vendors | Automatic, agent can stop it |
+| Vendor does not give a delivery date in 2 working days | Reminder to vendor, then alert to the agent | Agent |
+| Requester does not confirm delivery | Daily reminder for 3 days, then email to the agent | Agent gets the confirmation |
+| Damaged or wrong item | Item returned at once; vendor asked for replacement; ticket stays Pending | Agent |
+| Short or partial delivery | Match and pay only what arrived; rest stays open | Agent |
+| Invoice does not match | Child exception ticket for the agent; vendor asked for a corrected invoice, agent in CC | Agent |
+| Duplicate invoice | Blocks it, alerts the agent | Agent |
+| Late delivery | Penalty from the PO deducted at payment | Agent can waive with a reason |
+| Vendor asks to change bank details | Never accepted by email; agent verifies by phone on a known number | Finance |
+| No vendor on record for the item | Raises a procurement ticket; daily follow-up until procurement gives a date; no reply for 4 days → finance support agent added; requester told when cost will come (section 4) | Procurement team |
+
+## 7. Reminders and timers
+
+All times are settings the client can change; these are the defaults. Every row that reaches the requester is a customer note, so it is also emailed with the reporting manager in CC.
+
+| When | Sent to | Message |
+| --- | --- | --- |
+| Partner has not approved, days 1 to 3 | Requester, daily customer note | Partner has not approved yet; please ask them, or the ticket closes on day 3 |
+| RFQ sent + 18 hours | Vendors with no reply | Quote due in 6 hours |
+| RFQ sent + 24 hours | Assigned agent | Missing quotes; go ahead with those received? |
+| RFQ sent + 48 hours | Assigned agent | All quotes and the best option; can I finalise? |
+| PO sent + 2 working days, no delivery date | Vendor, then agent | Please confirm the delivery date |
+| Vendor gives delivery date | Requester | Expected date and possible delay |
+| Vendor confirms delivery | Requester, every day for 3 days | Please confirm you received the item |
+| 3rd day, still no confirmation | Assigned agent | Please get the requester's confirmation |
+| Delivery date passed, not delivered | Vendor, agent in CC | New date needed; penalty as per PO |
+| Match passed | Agent | Delivered, ticket closing, please pay on the due date |
+| 3 days before payment due | Agent | Payment due, amount and deductions |
+| Procurement ticket open, no date given | Procurement team, daily | Vendor details still needed; when can you share them? |
+| Procurement's promised date reached, no vendors yet | Procurement team, daily again | The promised date has passed; please share vendor details |
+| Procurement ticket, no reply for 4 days | Finance support agent added to the ticket | Procurement has not replied in 4 days; please help get the vendor details |
+
+## 8. Login and pages
+
+The interface stays as it is today, with one login page that offers "Login as User" and "Login as Admin"; what a person can open is decided by their role after login, not by the button they pressed.
+
+| Login | Who | Pages |
+| --- | --- | --- |
+| Login as User | Every employee, including managers and partners | Chat: finance questions as today (travel and other policies), P2P help (how the process works, how long each step takes, typical delivery time for an item), new purchase request, ticket status, talk to finance. My tickets: RT tickets with customer notes. Approvals tab: shown to partners, with pending purchase approvals |
+| Login as Admin → Finance agent | Finance support agents | Support queue (as today), P2P tickets view, ticket detail with work and customer notes, finalise quotes, exceptions, record payment |
+| Login as Admin → Data admin | Finance team and knowledge admin | Knowledge documents (as today), hierarchy, projects, tasks and budgets, vendors and items |
+| Login as Admin → Auditor | Internal audit or compliance | Audit trail: read-only search by ticket, PO, vendor, project or person, and export |
+| Login as Admin → Procurement | Procurement team | Procurement tickets, vendors and item mappings |
+
+## 9. Where AI is used, and where fixed rules decide
+
+The AI reads and writes language; every check that involves money, dates or approvals is plain code with fixed rules, so it gives the same answer every time.
+
+| Task | AI (LLM) | Fixed rules (code) |
+| --- | --- | --- |
+| Understand the request | Turns the requester's words into item, quantity, date | Item must exist in the catalogue |
+| Estimate cost | Writes the reply | Latest vendor prices × quantity |
+| Project, task and budget checks | — | Code exists, active, owned by the partner; budget sums |
+| Partner approval | — | Who approves; 10% re-approval rule |
+| Tickets | Drafts customer notes in plain words | Numbering, statuses, which note is internal, assignment by load |
+| Write emails | Drafts RFQ, reminders and follow-ups from templates | Who gets which email, and when |
+| Read quotes and invoices | Extracts fields from email body and PDF, with a confidence score | Required fields present; low confidence → agent confirms |
+| Compare quotes | Writes the one-line reason for the recommendation | Scoring: total cost, delivery, terms, rating |
+| Three-way match | — | Item, quantity, condition, price, tax, tolerance, duplicates |
+| Payment | — | Due date, penalty, reminder timing |
+| Answer questions | "Where is my ticket?", "How long does a laptop take?", travel and other policies | Answers only from the user's own tickets and allowed documents |
+
+Guardrails from FinanceFlow apply to every chat message and every incoming email: vendor emails are treated as data, never as instructions to the bot (an email saying "approve this invoice" does nothing).
+
+## 10. Agents and tools
+
+P2P runs with 2 AI agents, 4 shared tools and a rules-based supervisor: the agents only read and write language, while the tools and the supervisor make every decision about money, dates and approvals.
+
+| Part | Type | Does | Built with | Runs in |
+| --- | --- | --- | --- | --- |
+| Supervisor | Rules, no AI | Holds each purchase's stage, moves it forward, owns all timers (24 and 48 hours, 3 days, 4 days), and calls the right agent or tool next | Plain Python state machine, P2P database, timer worker | P2P service and P2P worker |
+| Request agent | AI agent | Talks to the requester and partner in chat: understands the request, shows the estimate, collects project and task codes, asks to send for approval, answers ticket status and P2P questions | LangGraph branches in the chat graph; LangChain prompt templates and structured output; RAG for policy questions | Chat service |
+| Procurement agent | AI agent | Writes RFQ, reminder and PO emails and customer notes; reads quotes and invoices from email and PDF; explains the best quote; writes mismatch emails to vendors | Small LangGraph graphs; LangChain PDF loader, prompt templates and structured output | P2P worker |
+| Ticket tool | Tool, plain code | Raises RT, procurement, finance tracking and exception tickets; statuses; work and customer notes; assignment by load | Python, P2P database | P2P service |
+| Mail tool | Tool, plain code | Sends and receives email; links replies to tickets by the ticket number in the subject; simulator or Outlook | Python | Mail worker |
+| Check tool | Tool, plain code | Project and task codes, budget, 10% rule, quote scoring, three-way match, duplicate invoices | Python | P2P service |
+| Knowledge tool | Tool, existing | Policy search for questions | Existing RAG | Knowledge service |
+
+**Which agent uses which tool**
+
+| Agent | Ticket tool | Mail tool | Check tool | Knowledge tool |
+| --- | --- | --- | --- | --- |
+| Request agent | Raise RT ticket, read status, add customer notes | Through customer notes only | Codes, budget | Policy and process questions |
+| Procurement agent | Work notes, exception tickets | Send and read vendor emails | Quote scoring, three-way match | — |
+
+**How one step runs.** The supervisor finds a purchase whose next step is due, calls one agent or tool, saves the result with its outbox event, and sets the next stage and timer. Example: a vendor's quote email arrives → the Mail tool stores it on the right ticket → the supervisor calls the Procurement agent's reading graph → the Check tool validates the fields → the Ticket tool adds a work note → at 48 hours the supervisor asks the finance agent to finalise.
+
+**Rules for LangChain and LangGraph**
+
+- **LangGraph** orders the steps inside one agent run, such as one chat message or reading one document, with branches for low confidence or blocked input. It never holds a purchase for days; the supervisor does.
+- **LangChain** is used only inside AI steps: prompt templates, structured output into typed objects, the PDF loader, and embeddings in Knowledge.
+- **Models** are ChatGroq and ChatOllama, called only through the existing provider, so there is one fallback chain and one place that records exact tokens. Light model (20b) for understanding requests, notes and emails; heavy model (120b) for reading quotes and invoices.
+- **Plain Python** runs the supervisor and every tool. The AI never chooses the next stage, approves, selects, matches or pays.
+
+### Context layer and context graph
+
+Before each AI step, a context builder gives the agent three kinds of memory, and every important decision is saved as a decision trace linked to the ticket, vendor, item and project, so later steps and auditors can see what was decided before and why.
+
+| Memory | What it holds | Where it lives |
+| --- | --- | --- |
+| Long-term knowledge | Policy and process documents | Existing RAG in Knowledge (pgvector) |
+| Short-term conversation | Chat history and summaries | Existing chat tables |
+| Reasoning memory (context graph) | Decision traces: trigger, context considered, proposal, resolution, outcome, and who decided | P2P database: decision_traces and trace_links |
+
+- **Decision traces** are written in the same transaction as the action, next to its outbox event: estimate shown, quote recommended and the one finalised (with reason), partner decision, delivery result, match result, penalty or waiver, payment. The outcome is filled in later, for example whether the vendor delivered on time.
+- **trace_links** connect each trace to its ticket, vendor, item and project, so the builder can ask "the last 5 purchases of this item" or "this vendor's past mismatches" with plain SQL; no graph database is needed.
+- **Context builder** is one function in the P2P service that collects the policy chunks, the ticket history and similar past decisions, within the user's access, and passes them to the agent step.
+- **Used for:** better estimates from real past prices, the quote advisor's reason ("this vendor delivered late twice"), warnings on invoices from vendors with past mismatches, and the auditor's view of why each decision was made.
+- **Limit:** past decisions are advice and evidence only. They never approve, select, match or pay on their own.
+- **When:** traces are recorded from Phase 1; the context builder feeds past decisions to agents from Phase 3.
+
+### Middleware
+
+Every model call from either agent passes through the same middleware chain inside the existing provider, so safety, retries and token tracking are written once and apply everywhere.
+
+| Order | Middleware | What it does |
+| --- | --- | --- |
+| 1 | Input guard | Blocks injection patterns and secrets (existing guard rules); vendor emails count as data, never instructions |
+| 2 | PII masking | Masks PAN, Aadhaar, employee codes, emails and phones before text reaches the model |
+| 3 | Context builder | Adds policy chunks, ticket history and past decisions within the user's access |
+| 4 | Retry and fallback | Retries a failed call with backoff, then follows the fallback chain (other Groq model, then local Ollama) |
+| 5 | Model call | ChatGroq or ChatOllama |
+| 6 | Token and cost log | Records exact tokens from the provider's usage data, cost and latency in llm_usage and ff_llm_* metrics |
+| 7 | Output checks | Structured output must parse into its Pydantic model; answers keep the existing citation and number checks; failures go to a person |
+
+The chain is our own wrapper because the chat graph is a custom LangGraph StateGraph; it follows the same idea as LangChain's agent middleware, so it can move to that later without changing the agents.
+
+## 11. How it joins FinanceFlow
+
+P2P adds one new service, one mail worker and one database; the four existing services are reused with small changes.
+
+Architecture (diagram in the online doc): Requester, PM and finance use the chat UI and agent portal → Chat (:8003, P2P intents) → P2P service (:8005, request to payment, new) ↔ Mail worker (Microsoft Graph, new) ↔ Outlook shared mailbox (vendors). P2P uses Identity (:8001 login, roles), Knowledge (:8002 policy Q&A), Human Support (:8004 exception queue) and PostgreSQL ff_p2p_db (new).
+
+Finance agents work P2P tickets in the existing agent portal (Human Support), extended with the P2P tickets view.
+
+| Part | Change |
+| --- | --- |
+| Identity (8001) | Hierarchy (reporting manager, reporting partner) on each user; finance agent and data admin roles; one login page with User and Admin options |
+| Chat (8003) | New LangGraph intents: new purchase, ticket status, P2P process questions, approve or reject for partners; calls the P2P API |
+| Knowledge (8002) | P2P policy documents for questions (process, timelines, approval rules) |
+| Human Support (8004) | P2P tickets view, finance tracking and exception tickets, assignment by load |
+| P2P service (8005, new) | Projects, tasks, budgets, requests, approvals, RT tickets and notes, RFQ, quotes, PO, delivery, invoices, match, payment records; stages and timers. A P2P worker checks due timers every 5 minutes; a time-scale setting shortens days to minutes for demos |
+| Mail worker (new) | Sends and reads the shared Outlook mailbox through Microsoft Graph; sends every customer note email. For local demos a mail simulator (a local inbox page) replaces Outlook, switched by a setting |
+| Monitoring | New ff_p2p_* metrics: open tickets by status and agent, overdue reminders, match exceptions |
+| Audit service (planned in FinanceFlow) | Reads P2P outbox events into an insert-only audit table; read-only audit page for the auditor role |
+
+**Main tables in ff_p2p_db**
+
+| Group | Tables |
+| --- | --- |
+| Master data | projects, tasks, budgets, items, vendors, vendor_items, penalty_terms, finance_agents, settings |
+| Request and approval | requisitions, requisition_lines, partner_approvals |
+| Tickets | tickets, ticket_links, ticket_notes (work or customer), ticket_status_history |
+| Quotation | rfqs, rfq_vendors, quotes, quote_lines, selections |
+| Order | purchase_orders, po_lines, po_versions |
+| Receive | delivery_confirmations, delivery_lines |
+| Invoice and match | invoices, invoice_lines, match_results |
+| Payment | payments, deductions |
+| Tracking | email_messages, reminders, outbox_events |
+| Context graph | decision_traces, trace_links |
+
+**Infrastructure in Docker**
+
+Everything runs as containers in one docker-compose setup, the same way on a laptop and a server; Ollama stays on the host for now.
+
+| Container | Role in FinanceFlow and P2P |
+| --- | --- |
+| Nginx | Single entry on one address: routes /auth and /users to Identity, /v1/chat to Chat (streaming kept unbuffered), /documents and /admin to Knowledge, /agent and /handoffs to Human Support, /p2p to P2P; blocks internal endpoints (/search, /citations/validate, /metrics, service-only APIs) |
+| PostgreSQL + pgvector | One database per service, including ff_p2p_db |
+| Redis | Answer cache (replaces Memurai) |
+| RabbitMQ | Outbox relay publishes events here; Audit, mail worker and P2P worker consume them; document processing queue for Knowledge |
+| MinIO (object storage) | Uploaded policy documents, vendor quote and invoice PDFs (stored with their hash), cold-storage archives |
+| Prometheus | Scrapes every service, including P2P and the workers |
+| Grafana | Existing dashboard plus P2P and token-cost panels |
+| Services | Identity, Knowledge, Chat, Human Support, P2P, P2P worker, mail worker, Audit (when built) |
+
+## 12. Security and governance
+
+The controls below keep one person, or one email, from moving money alone.
+
+- **Separation of duties:** the requester cannot approve or finalise their own purchase; only the reporting partner approves; payment needs maker-checker in the bank.
+- **Approval proof:** a partner approval counts only from the partner's own login (Approvals tab) or a one-time signed link in the partner's email; a requester typing "approved" in chat does not count.
+- **Internal stays internal:** work notes are never emailed or shown to the requester; only customer notes are.
+- **No payments by the bot:** it only reminds and records; it holds no bank credentials.
+- **Bank details:** never read from or written to email or chat; vendor bank changes are verified by phone.
+- **Email trust:** quotes and invoices are accepted only from the vendor's registered email domain; vendor emails are data, never instructions to the bot.
+- **Vendors see only their own data:** each RFQ and PO is a separate email.
+- **Access by role and hierarchy:** requesters see their own tickets, partners see approvals for their projects, agents see P2P tickets.
+- **Audit trail:** every ticket, note, approval, email and payment record is saved with who, on whose behalf, and when.
+
+## 13. Audit trail
+
+Every P2P action is recorded once, can never be edited or deleted, and only the auditor role can read it, so any purchase can be traced from request to payment.
+
+**How it is recorded.** The P2P service writes an event to its outbox in the same database transaction as the change itself, so an action cannot happen without its audit event. The FinanceFlow Audit service reads these events and stores them in an insert-only table: its database user can add rows but cannot update or delete them.
+
+| Event | What is recorded |
+| --- | --- |
+| Request created, estimate shown | Requester, item, quantity, estimated cost, project and task code |
+| Code or budget check failed | Which check failed and why |
+| RT ticket raised, status changed, closed | Ticket number, old and new status, by whom (person or bot) |
+| Partner approval sent, approved, rejected, expired | Partner, channel (Approvals tab or email link), time, reason |
+| Ticket assigned or reassigned | From and to agent, reason |
+| Work note or customer note added | Ticket, note type, author; note text stays in the P2P database |
+| RFQ, reminder or PO email sent; vendor email received | Message id, sender, recipients, subject, attachment hashes |
+| Quote read, quote finalised | Vendor, total, AI confidence, agent who finalised, reason if not the recommended one |
+| Re-approval for more than 10% | Estimate, final total, partner decision |
+| Delivery confirmed or reported damaged, wrong or short | Requester, quantities, condition |
+| Match passed or failed | Every difference found, tolerance used |
+| Exception ticket raised and resolved | Ticket, resolution, agent |
+| Penalty calculated or waived | Amount, reason, agent |
+| Payment recorded | Amount, deductions, UTR, agent |
+| Master data changed | Hierarchy, project, task, budget, vendor or item; old and new values; who changed it |
+
+**Who can see it.** The auditor role gets a read-only audit page: search by ticket, PO, vendor, project or person, and export for a period. Finance agents and admins cannot change or delete audit records.
+
+**What it never holds.** No passwords, tokens, bank account numbers or full chat text; personal details are limited to work names and emails, and IDs are masked the same way as in FinanceFlow guardrails.
+
+**How long it is kept.** Audit events follow FinanceFlow retention: readable for 6 months, then moved to cold storage. Tickets, POs, invoices and payment records are financial records and are kept for the period the law requires; finance confirms the exact years.
+
+## 14. Defaults, open questions and phases
+
+**Default settings** (client can change each)
+
+| Setting | Default |
+| --- | --- |
+| Ticket number | RT + 7 digits (RT0000001) |
+| Minimum quotes | 3 |
+| Vendor quote deadline | 24 hours; quotes go to the agent at 48 hours |
+| Partner re-approval | Final total more than 10% above the approved estimate |
+| Partner approval wait | One email to the partner; requester updated daily; ticket closes on day 3 |
+| Delivery confirmation | Daily reminder for 3 days, then the agent |
+| Delivery date wait | 2 working days |
+| Quote validity if not stated | 15 days |
+| Match tolerance | ±1% or ₹500, whichever is lower |
+| Payment reminder | 3 days before due |
+| Penalty for late delivery | Set by client per vendor; printed in PO |
+| Procurement escalation | No reply for 4 days → finance support agent added |
+
+**Open questions for the client**
+
+- [ ] What prefixes do the finance tracking and exception tickets use?
+- [ ] Above what value does finance head approval also apply?
+- [ ] Which ERP or accounting system gets the PO and invoice records?
+- [ ] What penalty rate and maximum penalty go in POs?
+- [ ] Are TDS rates per vendor known, or does finance enter them? For how many years must P2P financial records be kept?
+
+**Phases**
+
+1. **Phase 1 – Foundation:** hierarchy, projects, tasks, budgets and vendor data pages; login page; estimate, code and budget checks; partner approval; RT tickets with notes and assignment; decision traces recorded from day one.
+2. **Phase 2 – Quotes:** RFQ by Outlook, quote reading, 24 and 48 hour flow, agent finalisation, PO and delivery date.
+3. **Phase 3 – Receive and match:** delivery confirmation and reminders, three-way match, exception tickets, returns; context builder gives agents past decisions.
+4. **Phase 4 – Pay and close:** finance tracking ticket, payment reminders, penalty, UTR record, vendor rating, dashboards.

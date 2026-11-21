@@ -1,0 +1,77 @@
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+SERVICE_DIR = Path(__file__).resolve().parents[1]   # ...\services\chat
+PROJECT_ROOT = SERVICE_DIR.parents[1]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(PROJECT_ROOT / ".env", SERVICE_DIR / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    service_name: str = "chat"
+    log_level: str = "INFO"
+
+    database_url: SecretStr
+    db_pool_size: int = 10
+    db_max_overflow: int = 5
+    db_statement_timeout_ms: int = 5000
+
+    # Token check (ff_auth), from the root .env
+    identity_jwks_url: str
+    jwt_issuer: str = "financeflow-identity"
+    jwt_audience: str = "financeflow"
+
+    # Other services
+    identity_url: str = "http://127.0.0.1:8001"
+    knowledge_url: str = "http://127.0.0.1:8002"
+    knowledge_timeout_s: float = 8.0
+    support_url: str = "http://127.0.0.1:8004"
+    support_timeout_s: float = 5.0
+    internal_service_key: SecretStr     # root .env, same value as Human Support: only Chat creates requests
+    escalation_offer_hours: int = 24    # design: ESCALATION_OFFER_HOURS
+    stream_word_delay_ms: int = 30      # /v1/chat/stream: pause between words of the checked answer
+
+    # Models (design: light for intent, heavy for answers, then local Ollama)
+    groq_api_key: SecretStr
+    groq_light_model: str = "openai/gpt-oss-20b"
+    groq_heavy_model: str = "openai/gpt-oss-120b"
+    groq_timeout_s: float = 30.0
+    ollama_url: str = "http://127.0.0.1:11434"
+    ollama_chat_model: str = ""  # e.g. llama3.2:3b after `ollama pull`; empty = no local fallback
+    prompt_version: str = "answer-v2"
+
+    # Retrieval
+    retrieval_k: int = 6
+    min_score: float = 0.60  # top chunk below this = not enough evidence (tune with the eval set)
+
+    # Answer cache (design: per role group, 2000 answers, 7 days unused)
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    cache_enabled: bool = True
+    cache_max_entries_per_scope: int = 2000
+    cache_idle_days: int = 7
+
+    # Memory (design: summary every 12 messages, memory shared across a user's chats)
+    embed_model: str = "nomic-embed-text"
+    summary_every_messages: int = 12
+    recent_turns: int = 6
+    memory_min_similarity: float = 0.60
+
+    # Retention (design: archive after 30 days without activity; 6 months later cold storage)
+    archive_after_days: int = 30
+    cold_after_days: int = 180
+    cold_storage_dir: Path = Path("C:/financeflow/cold")
+    outbox_purge_days: int = 7
+
+    guard_rules_path: Path = SERVICE_DIR / "config" / "guard_rules.yaml"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

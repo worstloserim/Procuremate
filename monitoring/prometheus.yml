@@ -1,0 +1,17 @@
+# Prometheus for FinanceFlow AI (native Windows, no Docker). Started by scripts\start_monitoring.ps1
+global:
+  scrape_interval: 5s        # demo: fast; production 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alert_rules.yml          # alert delivery (email/Slack) is deferred; alerts show in Prometheus > Alerts
+
+scrape_configs:
+  - job_name: identity
+    static_configs: [{ targets: ["127.0.0.1:8001"] }]
+  - job_name: knowledge
+    static_configs: [{ targets: ["127.0.0.1:8002"] }]
+  - job_name: chat
+    static_configs: [{ targets: ["127.0.0.1:8003"] }]
+  - job_name: human_support
+    static_configs: [{ targets: ["127.0.0.1:8004"] }]

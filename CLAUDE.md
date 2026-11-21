@@ -1,0 +1,145 @@
+# FinanceFlow AI: project brief for Claude
+
+FinanceFlow AI answers employees' questions only from the company's finance documents they are allowed to read.
+The agreed design is in `docs/DESIGN.md` (the source of truth). Read the section for the service you are working on
+before writing code. Check your work against `docs/DESIGN_CHECKLIST.md`.
+The owner is learning the project and must be able to explain it, so keep code simple and explain your choices.
+
+## Working rules
+
+- Do not change the design on your own. If something in `docs/DESIGN.md` is wrong or impossible, stop and say so
+  in plain words, with the options, and wait for the owner's decision. When a change is agreed, update `docs/DESIGN.md`.
+- Explain in Hinglish, in simple words. Say what a piece does in two or three sentences and how to test it.
+- Write a test with each piece. Report the real test result. Never say something works if it was not run.
+- Prefer simple, readable code. No new libraries without asking.
+- Never put secrets in code, logs, chat messages or git. Never ask the owner to paste a password, token or API key.
+  Settings come from `.env` files through each service's `app/settings.py`.
+- Git is not used yet. Before `git init`, create a `.gitignore` for `.env`, `.venv`, `logs`, `__pycache__`, `*.egg-info`.
+
+## Architecture in one paragraph
+
+Four FastAPI services run today: Identity (8001: login, roles, JWT, JWKS), Knowledge (8002: documents, versions,
+access by role, chunks, hybrid search, citation checks), Chat (8003: the question pipeline as one LangGraph graph,
+conversations, memory, answer cache, escalation offers, retention jobs) and Human Support (8004: shared queue,
+claims, agent replies). One PostgreSQL 18 server with one database per service (`ff_identity_db`, `ff_knowledge_db`,
+`ff_chat_db`, `ff_support_db`). Services talk by REST; every change is also written to an outbox table.
+Models: Groq `openai/gpt-oss-20b` (light) and `openai/gpt-oss-120b` (heavy), optional local Ollama model as last
+fallback; Ollama `nomic-embed-text` (768 dimensions) for embeddings. Memurai is the Redis cache.
+Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry/Langfuse (see DESIGN.md section 13).
+
+## Non-negotiable rules (from the design)
+
+1. **No cross-service database access and no cross-service foreign keys.** Services refer to each other by id only.
+2. **Every service verifies the JWT itself** (RS256, public key from Identity's JWKS; signature, exp, iss, aud).
+3. **Access control is inside the Knowledge SQL query**, from the roles in the verified token (deny by default).
+   Chat calls Knowledge with the employee's own token and never receives a chunk the user may not read.
+4. **Evidence gate:** answer only from retrieved sources. Every answer cites `[S#]`; every number must appear in a cited
+   source. If evidence is weak or validation fails, offer a finance support agent instead of guessing.
+5. **Escalation is offer, then confirm.** The run ends with an offer; `POST /v1/chat/{request_id}/escalate` creates the
+   handoff. Only Chat creates handoffs (shared `INTERNAL_SERVICE_KEY` plus the employee's token).
+6. **Cache:** key from the sorted role keys, the prompt version and the rewritten question. Shared only by users with the
+   same roles. Every hit is re-validated with Knowledge. Follow-up questions are not cached. At most 2000 answers per role
+   group, 7 days unused then removed. Any cache problem is a miss, never an error.
+7. **Summaries and memories are background, never evidence.** They are never cited.
+8. **No secrets in logs.** Every log line passes the secret-masking filter. Logs hold ids, counts, timings and outcomes.
+   Personal data in questions is masked before it is stored or sent to support.
+9. **Every request has a `request_id`** (header `X-Request-ID`) that appears in logs and events and is passed to other services.
+10. **Every change other services may need is written to `outbox_events` in the same transaction.**
+11. **Nothing is deleted without a retention rule** (DESIGN.md section 10). Unsent outbox events are never deleted.
+12. **Retries must be safe.** Creation uses `request_id` as a unique key, so a repeat returns the same result.
+13. **Optional parts fail quietly** (cache, memory, citation re-check of a cached answer). They never crash a request.
+
+## Conventions
+
+- Python 3.13, FastAPI, Pydantic v2, SQLAlchemy 2 async with asyncpg, Alembic migrations per service (raw SQL).
+- Each service: `services/<name>/app/` with `main.py`, `settings.py`, `db.py`, `models.py`, `api/`, `core/`
+  (`auth.py`, `telemetry.py`, `wiring.py`), `events/publisher.py`, `jobs.py`; tests in `services/<name>/tests/`.
+- The Chat pipeline is in `app/pipeline/graph.py`; every node is wrapped so its time and result are logged as `pipeline_step`.
+- Swappable parts sit behind interfaces, chosen in `app/core/wiring.py`: answer cache (Noop or Redis), file storage
+  (local folder, later MinIO), ingest queue (in-process, later RabbitMQ).
+- Shared packages: `ff_auth` (JWT check, `UserPrincipal`, `require_role`), `ff_observability` (request id, JSON logs,
+  `/health/live`, `/health/ready`, `/metrics`). `app/core/telemetry.py` adds secret masking and the `ff_*` metrics.
+- New metrics come from log events in `telemetry.py`, not from metric calls in business code. Do not reuse names that
+  `ff_observability` owns (`ff_http_*`).
+- Every threshold is a setting with the default given in the design.
+- Tests: `pytest`. Database tests run against the real PostgreSQL inside a transaction that is rolled back
+  (`tests/conftest.py`), never SQLite.
+
+## Local development (Windows, VS Code, PowerShell)
+
+- Project root: `C:\Users\dhire\OneDrive\Desktop\finance_support`, virtual environment in `.venv`.
+- Installed natively, no Docker: PostgreSQL 18 + pgvector, Memurai, Ollama, Prometheus (`C:\financeflow\tools\prometheus`),
+  Grafana. Groq API key only in `services\chat\.env`. JWT private key in `C:\Users\dhire\.financeflow\`.
+- Give full PowerShell commands that start from the project root, and say which folder they must run in
+  (`python -m app...` and `alembic` run inside `services\<name>`).
+- Start services only with `.\scripts\start_all.ps1` (a service started from the wrong folder runs the wrong app).
+  Other scripts: `start_monitoring.ps1`, `ff.ps1`, `trace.ps1`, `run_retention.ps1`, `setup_human_support.ps1`.
+- Data that should stay out of OneDrive (Prometheus data, cold storage) goes under `C:\financeflow\`.
+
+## Build status
+
+- [x] 0. Foundation: folders, venv, databases, shared packages, logs
+- [x] 1. Identity (incl. user admin and housekeeping)
+- [x] 2. Knowledge (incl. versions, access changes, retire and restore)
+- [x] 3. Chat core (guardrails, intent, about_me, retrieval, evidence, generation, validation)
+- [x] 4. Conversations (summaries, cross-chat memory, archive and cold storage)
+- [x] 5. Cache and fallback LLM
+- [x] 6. Human Support
+- [x] Observability: masking, metrics, Prometheus alerts, Grafana dashboard
+- [ ] 7. Audit
+- [ ] 8. RabbitMQ, MinIO, Nginx gateway and scaling
+- [ ] 9. Hardening (evaluation set, thresholds, traces, load test, security review, separate DB user for Human Support)
+
+Tests today: Identity 59, Knowledge 18, Chat 35, Human Support 6.
+
+## Open decisions (ask the owner, do not guess)
+
+- Groq data terms for finance documents (document text is sent to Groq's hosted API).
+- The local Ollama chat model for the last fallback (empty = no local fallback).
+- When cold-stored chat files may be erased (a compliance decision).
+- Where alerts are sent (rules exist; delivery is deferred).
+- `MIN_SCORE` (0.60) and `MEMORY_MIN_SIMILARITY` (0.60) values, from an evaluation set.
+- When to move from the demo setup (local folder, in-process ingestion, Chat reading support replies) to MinIO and RabbitMQ.
+
+## Working rules (all batches)
+- Read CLAUDE.md, DESIGN.md and docs/P2P_DESIGN.md before any change.
+- Never change existing behaviour, APIs or design without asking first.
+- Never put secrets in files you create (.env values, Groq key, JWT key, passwords).
+  Use *.example files with placeholder values only.
+- Every batch: first give a plan (files, tables, endpoints, tests) and wait for approval.
+- Every batch ends with: all tests passing, a list of files created/changed,
+  and manual test steps.
+- Keep internal names (ff_ databases, ff_* metrics, ff_auth, ff_observability).
+
+## P2P (from docs/P2P_DESIGN.md)
+- New service services/p2p, port 8005, database ff_p2p_db; new p2p worker for timers.
+- Hierarchy (reporting manager, reporting partner) lives ONLY in Identity;
+  P2P reads it through the Identity API.
+- Email: mail adapter with two modes, MAIL_MODE=simulator (local inbox page, default)
+  and MAIL_MODE=graph (Microsoft Graph, later).
+- Timers: P2P worker checks due timers every 5 minutes;
+  TIME_SCALE setting (1 = real time; e.g. 1440 = one day becomes one minute for demos).
+- Money decisions are always made by people; the bot never approves, selects or pays.
+- Every P2P action writes an outbox event in the same transaction (for the audit trail).
+- Ticket numbers: RT + 7 digits from a database sequence (RT0000001).
+- Agents and tools (docs/P2P_DESIGN.md section 10): 2 AI agents (Request agent in the
+  chat graph, Procurement agent in the P2P worker), 4 plain-code tools (Ticket, Mail,
+  Check, Knowledge) and a rules-based Supervisor (state machine + timer worker).
+- LangGraph only orders steps inside one agent run (one chat message, one document).
+  It never holds a purchase across days; the Supervisor does.
+- LangChain only inside AI steps: prompt templates, with_structured_output into
+  Pydantic models, PDF loader, embeddings.
+- ChatGroq / ChatOllama are called ONLY through the existing provider
+  (chat app/llm/provider.py), so there is one fallback chain and one token log.
+- The AI never chooses the next stage, approves, selects, matches or pays.
+- Middleware: every model call goes through one chain in the provider
+  (guard -> PII mask -> context builder -> retry/fallback -> model -> token log ->
+  output checks). Agents never call a model directly.
+- Infrastructure runs in Docker compose: nginx, postgres+pgvector, redis, rabbitmq,
+  minio, prometheus, grafana, and all services. Ollama stays on the host.
+- Context graph: every important decision writes a decision trace (decision_traces +
+  trace_links in ff_p2p_db) in the same transaction as its outbox event. Past
+  decisions are advice only. No Neo4j; plain PostgreSQL.
+- docs/P2P_DESIGN.md is the source of truth. Map every rule you implement to its
+  section, and end each plan with "Assumptions & open questions" instead of deciding
+  things the design does not state.
