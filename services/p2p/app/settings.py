@@ -30,6 +30,16 @@ class Settings(BaseSettings):
     jwt_issuer: str = "financeflow-identity"
     jwt_audience: str = "financeflow"
 
+    # Identity internal API (hierarchy, partners list). The key is the shared INTERNAL_SERVICE_KEY
+    # from the root .env (same value Identity checks). Section 3: hierarchy lives only in Identity.
+    identity_url: str = "http://127.0.0.1:8001"
+    identity_timeout_s: float = 5.0
+    internal_service_key: SecretStr
+
+    # CSV import of master data (Data admin pages, section 3)
+    csv_max_bytes: int = 1_000_000
+    csv_max_rows: int = 5000
+
     # Mail adapter (section 11): simulator = local inbox for demos; graph = Microsoft Graph (later)
     mail_mode: Literal["simulator", "graph"] = "simulator"
 

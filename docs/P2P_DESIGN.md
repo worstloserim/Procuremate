@@ -62,18 +62,18 @@ Employee, email, reporting manager, reporting partner
 From HR; finance keeps it current. Managers also have a reporting partner; partners are the top and have none. Stored only in Identity; P2P reads it through the Identity API
 Projects
 Project code, name, reporting partner (owner), status (active/closed), budget, spent, committed
-Available budget = budget − spent − committed (open POs)
+Available budget = budget − spent − committed (open POs). Stored as a budgets table with one row per project (amount, spent, committed); the data admin edits only the amount, which may not go below spent + committed. The owner must be an active user with the partner role, checked through Identity (GET /internal/partners for the list, GET /internal/users/{id}/hierarchy before saving)
 Tasks
 Task code, project code, name, status (active/closed)
 A task code is valid only under its own project
 Items catalogue
-Item code, name, description, unit, category, type (goods or repair service)
+Item code, name, description, unit, category, type (goods or repair service), status (active/inactive; items are made inactive, never deleted)
 Bot matches the requester's words to this list
 Vendors
-Name, contact person, quote email, accounts email, phone, GSTIN, PAN, address, payment terms, status, rating
-Bank details only in the secure finance system, never in chat or email
+Vendor code, name, contact person, quote email, accounts email, phone, GSTIN, PAN, address, payment terms (days), status (active/inactive), rating
+Bank details only in the secure finance system, never in chat or email. Vendor code (V0001, V0002 …) is made from a database sequence when left blank. GSTIN is unique when given; PAN is not unique. In a CSV upload, a row with no vendor code and no GSTIN whose name matches an existing vendor (ignoring case and extra spaces) is an error: give its vendor code
 Vendor–item mapping
-Vendor, item, latest price, usual lead time (days), warranty (services)
+Vendor, item, latest price, usual lead time (days), warranty (services), status (active/inactive; never deleted)
 Latest prices give the estimate; lead time answers "how long will it take"
 Delivery and penalty terms
 Penalty per day late (% of PO value), maximum penalty, grace days

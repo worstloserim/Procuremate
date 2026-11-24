@@ -76,6 +76,19 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
+# nginx looks up the service IPs once at start. When services are rebuilt but nginx is not
+# (its image came from cache), it keeps the old IPs and answers 502. So: always restart it.
+Compose restart nginx
+if ($LASTEXITCODE -ne 0) { Bad "nginx restart failed. Logs: docker compose logs nginx"; exit 1 }
+$nginxHealth = "missing"
+for ($i = 0; $i -lt 30; $i++) {
+    $nginxHealth = Get-ContainerHealth "nginx"
+    if ($nginxHealth -eq "healthy") { break }
+    Start-Sleep 2
+}
+if ($nginxHealth -eq "healthy") { Ok "nginx restarted (fresh service addresses) and healthy" }
+else { Bad "nginx is $nginxHealth after the restart. Logs: docker compose logs nginx"; exit 1 }
+
 # ---------- 3. Wait until healthy ----------
 Write-Host "`n3. Health" -ForegroundColor Cyan
 $allOk = $true
@@ -119,3 +132,6 @@ if ($Profile -eq "full") {
 }
 Write-Host "  Empty database? Create the admin and test policies: .\scripts\docker_seed.ps1 -AdminEmail you@company.com"
 if (-not $allOk) { exit 1 }
+# Success. Without this the script returns the exit code of its last docker call, which is -1
+# when Get-ContainerHealth's Select-Object -First 1 stops docker.exe early.
+exit 0

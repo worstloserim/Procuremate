@@ -24,6 +24,14 @@ def services_only(x_service_key: str | None = Header(default=None)) -> None:
         raise AdminError(403, "forbidden", "Only FinanceFlow services can call this.")
 
 
+@router.get("/partners", dependencies=[Depends(services_only)])
+async def partners(session: AsyncSession = Depends(get_session)) -> dict:
+    """Active users with an active 'partner' role (not revoked, not expired), for P2P's project owner
+    dropdown and CSV partner_email lookup (P1.3a). Only id, name and email."""
+    rows = await hierarchy_service.active_partners(session)
+    return {"partners": [{"id": str(u.id), "full_name": u.full_name, "email": u.email} for u in rows]}
+
+
 @router.get("/users/{user_id}/hierarchy", dependencies=[Depends(services_only)])
 async def user_hierarchy(user_id: uuid.UUID, session: AsyncSession = Depends(get_session)) -> dict:
     user = await admin_service.get_user(session, user_id)

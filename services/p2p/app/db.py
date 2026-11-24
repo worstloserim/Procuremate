@@ -13,6 +13,9 @@ def build_engine(settings: Settings) -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_pre_ping=True,
+        # Database errors must never carry PAN, GSTIN or emails into logs (rule 8): the error
+        # text keeps the SQL but shows "[SQL parameters hidden due to hide_parameters=True]".
+        hide_parameters=True,
         connect_args={
             "server_settings": {
                 "statement_timeout": str(settings.db_statement_timeout_ms),

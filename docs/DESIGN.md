@@ -132,6 +132,7 @@ cannot be revoked while active users name that person as partner (`409 partner_i
 | `GET /users/me` | Signed-in user | Own profile and roles, reporting manager and partner (name, email), `is_partner` |
 | `PUT /admin/users/{id}/hierarchy` | data_admin or finance_admin | Set or clear manager / partner (left out = keep, null = clear); nobody edits their own (`403 self_edit_forbidden`) |
 | `GET /internal/users/{id}/hierarchy` | Services (`X-Service-Key` = `INTERNAL_SERVICE_KEY`) | Hierarchy for P2P and its worker; blocked at the gateway |
+| `GET /internal/partners` | Services (`X-Service-Key`) | Active users with an active `partner` role (id, name, email): P2P's project owner dropdown and CSV `partner_email` lookup; blocked at the gateway |
 | `GET, POST /admin/users` | finance_admin | List, create users |
 | `POST /admin/users/{id}/disable` and `/enable` | finance_admin | Disabling also revokes refresh tokens; an admin cannot disable themselves |
 | `POST /admin/users/{id}/roles`, `DELETE .../roles/{role}` | finance_admin | Grant or revoke a role; an admin cannot remove their own finance_admin |

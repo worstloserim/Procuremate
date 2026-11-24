@@ -104,7 +104,7 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 82, Knowledge 34, Chat 62, Human Support 6, P2P 21, ff_auth 10, Docker files 40
+Tests today: Identity 84, Knowledge 34, Chat 62, Human Support 6, P2P 83, ff_auth 10, Docker files 43
 (`docker\tests`), frontend 17.
 
 ## Open decisions (ask the owner, do not guess)
@@ -163,8 +163,21 @@ Tests today: Identity 82, Knowledge 34, Chat 62, Human Support 6, P2P 21, ff_aut
 - Done in P1.2: hierarchy in Identity (users.reporting_manager_id / reporting_partner_id),
   roles data_admin, procurement, partner; P2P reads it from
   GET /internal/users/{id}/hierarchy with X-Service-Key (DESIGN.md section 4).
+- Done in P1.3a: P2P master data (migration p0002: projects, tasks, budgets, items, vendors,
+  vendor_items, vendor_code_seq) in `app/masterdata/` (fields.py, service.py, csv_import.py);
+  admin APIs /master/... (data_admin; vendors and vendor-items also procurement), CSV import
+  (all or nothing), GET /my/projects (partner); Identity GET /internal/partners; P2P's
+  `app/clients/identity.py` (fail closed: Identity down = 503, nothing saved). Every change
+  writes p2p.master_data_changed (old/new, PAN/GSTIN/phone masked) to the outbox; no decision
+  trace for master data. Frontend pages come in P1.3b; penalty_terms, finance_agents and
+  company details in P1.3c.
 
 ## P2P open items for later batches
 - P2P must refuse a purchase request when the requester has no reporting partner and is
   not a partner, with a clear message (for example "No reporting partner is set for you;
   please ask the data admin").
+- At approval time P2P must re-check through GET /internal/users/{id}/hierarchy that the
+  project owner is still an active partner. Identity cannot see P2P projects, so revoking the
+  partner role does not update them. If the owner is no longer an active partner, the request
+  goes to an exception route (finance support / data admin fixes the owner) instead of being
+  approved.

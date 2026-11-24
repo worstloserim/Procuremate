@@ -1,10 +1,12 @@
 from app.settings import Settings, get_settings
 
-REQUIRED = dict(database_url="postgresql+asyncpg://u:p@h:5432/ff_p2p_db", identity_jwks_url="http://x/jwks")
+REQUIRED = dict(database_url="postgresql+asyncpg://u:p@h:5432/ff_p2p_db", identity_jwks_url="http://x/jwks",
+                internal_service_key="test-key")
 
 
 def test_defaults_from_the_design(monkeypatch):
-    for key in ("MAIL_MODE", "P2P_TIMER_INTERVAL_SECONDS", "TIME_SCALE"):
+    for key in ("MAIL_MODE", "P2P_TIMER_INTERVAL_SECONDS", "TIME_SCALE", "IDENTITY_URL", "IDENTITY_TIMEOUT_S",
+                "CSV_MAX_BYTES", "CSV_MAX_ROWS"):
         monkeypatch.delenv(key, raising=False)
     s = Settings(_env_file=None, **REQUIRED)
     assert s.service_name == "p2p"
@@ -12,6 +14,8 @@ def test_defaults_from_the_design(monkeypatch):
     assert s.p2p_timer_interval_seconds == 300
     assert s.time_scale == 1
     assert s.jwt_issuer == "financeflow-identity" and s.jwt_audience == "financeflow"
+    assert s.identity_url == "http://127.0.0.1:8001" and s.identity_timeout_s == 5
+    assert (s.csv_max_bytes, s.csv_max_rows) == (1_000_000, 5000)
 
 
 def test_env_overrides(monkeypatch):

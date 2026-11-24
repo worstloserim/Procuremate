@@ -10,11 +10,12 @@ import pytest
 import pytest_asyncio
 from ff_auth import RoleGrant, UserPrincipal
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 from app.core.local_auth import auth
 from app.db import get_session
 from app.main import app
-from app.services.admin_service import create_user
+from app.services.admin_service import create_user, revoke_role
 
 PW = "Sahi-Password-12345"
 TEST_SERVICE_KEY = os.environ["INTERNAL_SERVICE_KEY"]  # the test value set in conftest.py
@@ -135,3 +136,33 @@ async def test_internal_hierarchy_needs_the_service_key(api, team):
     missing = await client.get(f"/internal/users/{uuid.uuid4()}/hierarchy",
                                headers={"X-Service-Key": TEST_SERVICE_KEY})
     assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_internal_partners_needs_the_service_key(api):
+    client = api()
+    assert (await client.get("/internal/partners")).status_code == 403
+    assert (await client.get("/internal/partners", headers={"X-Service-Key": "wrong"})).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_internal_partners_lists_only_active_partners(api, team, session):
+    async def partner(name):
+        return await create_user(session, email=f"{name}.p@company.com", full_name=name.title(),
+                                 password=PW, role_keys=["employee", "partner"])
+    revoked, expired, disabled = await partner("rekha"), await partner("esha"), await partner("dev")
+    await revoke_role(session, revoked.id, "partner", team["data_admin"].id)
+    await session.execute(text(
+        "UPDATE user_roles SET assigned_at = now() - interval '2 days', expires_at = now() - interval '1 day' "
+        "WHERE user_id = :id AND role_id = (SELECT id FROM roles WHERE role_key = 'partner')"), {"id": expired.id})
+    await session.execute(text("UPDATE users SET is_active = false WHERE id = :id"), {"id": disabled.id})
+    await session.flush()
+
+    r = await api().get("/internal/partners", headers={"X-Service-Key": TEST_SERVICE_KEY})
+    assert r.status_code == 200
+    ids = {p["id"] for p in r.json()["partners"]}
+    assert str(team["partner"].id) in ids                       # Priya: active partner
+    for left_out in (revoked, expired, disabled, team["ravi"], team["data_admin"]):
+        assert str(left_out.id) not in ids
+    priya = next(p for p in r.json()["partners"] if p["id"] == str(team["partner"].id))
+    assert priya == {"id": str(team["partner"].id), "full_name": "Priya", "email": "priya.api@company.com"}

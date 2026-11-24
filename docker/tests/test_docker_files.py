@@ -171,6 +171,42 @@ def test_nginx_blocks_identity_internal_and_identity_gets_the_service_key():
     assert env["INTERNAL_SERVICE_KEY"].startswith("${INTERNAL_SERVICE_KEY")
 
 
+def test_docker_up_restarts_nginx_after_up_and_waits_for_healthy():
+    # nginx keeps the service IPs it looked up at start; rebuilt services get new IPs (502 otherwise)
+    script = (ROOT / "scripts" / "docker_up.ps1").read_text(encoding="utf-8")
+    up = script.index("Compose @profileArgs @upArgs")
+    restart = script.index("Compose restart nginx")
+    wait = script.index('Get-ContainerHealth "nginx"')
+    health = script.index("3. Health")
+    assert up < restart < wait < health
+    assert 'Ok "nginx restarted' in script and '-eq "healthy"' in script[wait:health]
+
+
+def test_docker_up_exit_codes():
+    # success -> 0 (last line); every FAIL path -> 1, directly or through $allOk = $false
+    script = (ROOT / "scripts" / "docker_up.ps1").read_text(encoding="utf-8")
+    lines = [line.strip() for line in script.splitlines() if line.strip() and not line.strip().startswith("#")]
+    assert lines[-1] == "exit 0"
+    assert lines[-2] == "if (-not $allOk) { exit 1 }"
+    fails = [i for i, line in enumerate(lines) if re.search(r"\bBad [\"(]", line)]
+    assert len(fails) >= 9
+    for i in fails:
+        # "exit 1" on the same line or within the next two (a hint line may come first)
+        window = " ".join(lines[i:i + 3])
+        assert "exit 1" in window or "$allOk = $false" in window, lines[i]
+    assert "exit 0" not in "\n".join(lines[:-1])          # no early success exit
+
+
+def test_p2p_gets_the_service_key_and_the_identity_url():
+    # P1.3a: P2P checks project owners through Identity's internal API (no secret in the example file)
+    for name in ("p2p", "p2p_worker"):
+        env = COMPOSE["services"][name]["environment"]
+        assert env["INTERNAL_SERVICE_KEY"].startswith("${INTERNAL_SERVICE_KEY"), name
+    example = (ROOT / "services" / "p2p" / ".env.docker.example").read_text(encoding="utf-8")
+    assert "IDENTITY_URL=http://identity:8001" in example
+    assert "INTERNAL_SERVICE_KEY" not in example
+
+
 LF_FILES = [
     "docker/postgres/init.sh", "docker/migrate/migrate.sh", "docker/migrate/Dockerfile",
     "docker/nginx/Dockerfile", "docker/nginx/default.conf", "docker/nginx/proxy_headers.conf",
