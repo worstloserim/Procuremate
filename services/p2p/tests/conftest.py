@@ -24,11 +24,22 @@ class FakeIdentity:
     def __init__(self, people: dict | None = None, down: bool = False) -> None:
         self.people, self.down, self.calls = dict(people or {}), down, []
 
-    def add(self, email: str, *, partner: bool = True, active: bool = True) -> uuid.UUID:
+    def add(self, email: str, *, partner: bool = True, active: bool = True, agent: bool = False) -> uuid.UUID:
         user_id = uuid.uuid4()
         self.people[user_id] = {"user_id": str(user_id), "full_name": email.split("@")[0].title(),
-                                "email": email, "is_active": active, "is_partner": partner}
+                                "email": email, "is_active": active, "is_partner": partner,
+                                "is_finance_agent": agent}
         return user_id
+
+    def add_agent(self, email: str, *, active: bool = True) -> uuid.UUID:
+        return self.add(email, partner=False, active=active, agent=True)
+
+    async def finance_agents(self):
+        self.calls.append(("finance_agents",))
+        if self.down:
+            raise IdentityUnavailable("ConnectError")
+        return [{"id": p["user_id"], "full_name": p["full_name"], "email": p["email"]}
+                for p in self.people.values() if p["is_active"] and p.get("is_finance_agent")]
 
     async def hierarchy(self, user_id):
         self.calls.append(("hierarchy", user_id))

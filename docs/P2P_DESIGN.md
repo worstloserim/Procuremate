@@ -76,17 +76,17 @@ Vendor–item mapping
 Vendor, item, latest price, usual lead time (days), warranty (services), status (active/inactive; never deleted)
 Latest prices give the estimate; lead time answers "how long will it take"
 Delivery and penalty terms
-Penalty per day late (% of PO value), maximum penalty, grace days
-Printed in every PO
+Penalty per day late (% of PO value), maximum penalty (% of PO value), grace days
+Printed in every PO. One company default plus optional per-vendor overrides: a vendor with an active override gets its own terms, every other vendor gets the default (owner decision, 24 Nov). The per-day penalty may not be greater than the maximum. Overrides are made inactive, never deleted; the default is always active
 Finance agents
 Agent, active/away, P2P skill
-Used for ticket assignment by load
+Used for ticket assignment by load. P2P stores only the Identity user id; the agent must be an active user with the finance_support_agent role, checked through Identity (GET /internal/finance-agents for the list, GET /internal/users/{id}/hierarchy before saving or making active again)
 Company details
 Legal name, GSTIN, billing and delivery addresses, PO number format
-Used on POs
+Used on POs. The first delivery address is the default. PO number format parts: {YYYY}, {YY}, {MM}, {FY} (Indian financial year April–March, e.g. 2026-27) and {SEQ:n} (required once); default PO/{FY}/{SEQ:5} → PO/2026-27/00001
 Mailbox
 One shared Outlook mailbox for P2P
-All vendor emails go out from and come back to it
+All vendor emails go out from and come back to it. The address is kept on the Data admin page; the mail simulator stays until MAIL_MODE=graph is built
 4. End-to-end flow
 A purchase moves through 12 stages and pauses at 4 human checkpoints: partner approval, agent finalisation, user delivery confirmation, and agent payment.
 Read left to right, top row then bottom row. Every stage writes a work note on the ticket; only the user-facing ones also write a customer note and email the requester (section 5).
@@ -558,7 +558,7 @@ Match tolerance
 Payment reminder
 3 days before due
 Penalty for late delivery
-Set by client per vendor; printed in PO
+Set by client: company default plus optional per-vendor override (section 3); printed in PO
 Open questions for the client
 [ ] What prefixes do the finance tracking and exception tickets use?
 [ ] Above what value does finance head approval also apply?

@@ -34,10 +34,11 @@ def add_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(IdentityUnavailable)
     async def identity_down(request: Request, exc: IdentityUnavailable) -> JSONResponse:
-        # Fail closed: the partner check could not run, so nothing was saved.
+        # Fail closed: the partner or finance agent check could not run, so nothing was saved.
         log.warning("identity_unavailable", extra={"reason": str(exc)})
         return error_response(503, "identity_unavailable",
-                              "The partner check is temporarily unavailable. Nothing was saved; please try again.")
+                              "The check in Identity (partner or finance agent) is temporarily unavailable. "
+                              "Nothing was saved; please try again.")
 
     @app.exception_handler(RequestValidationError)
     async def bad_request(request: Request, exc: RequestValidationError) -> JSONResponse:

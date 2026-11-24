@@ -8,6 +8,7 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -117,6 +118,75 @@ def gstin(value) -> str:
     return s
 
 
+def percent(value) -> Decimal:
+    """A % of the PO value: more than 0, at most 100, at most 2 decimals (penalty terms, P1.3c)."""
+    try:
+        d = Decimal(str(value).replace("%", "").strip())
+    except InvalidOperation:
+        raise ValueError("must be a percentage such as 0.5") from None
+    if not d.is_finite() or d <= 0 or d > 100:
+        raise ValueError("must be more than 0 and at most 100")
+    if d != d.quantize(CENT):
+        raise ValueError("at most 2 decimals")
+    return d.quantize(CENT)
+
+
+def yes_no(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s in ("true", "yes", "1"):
+        return True
+    if s in ("false", "no", "0"):
+        return False
+    raise ValueError("must be yes or no")
+
+
+# ---------------------------------------------------------------- PO number format (company details)
+# Tokens: {YYYY} 2026, {YY} 26, {MM} 04, {FY} Indian financial year April-March (2026-27),
+# {SEQ:n} the PO sequence with n digits (1-9). {SEQ:n} is required exactly once, so two POs never get
+# the same number. Everything else must be letters, digits or / - _ .
+# The same rules are in frontend/src/lib/masterdata.js (poNumberPreview), so the page shows the preview.
+PO_TOKEN_RE = re.compile(r"\{([A-Z]+)(?::(\d+))?\}")
+PO_LITERAL_RE = re.compile(r"^[A-Za-z0-9/_.-]*$")
+PO_FORMAT_DEFAULT = "PO/{FY}/{SEQ:5}"
+
+
+def financial_year(on: date) -> str:
+    """April to March: 15 Mar 2026 -> 2025-26, 1 Apr 2026 -> 2026-27."""
+    start = on.year if on.month >= 4 else on.year - 1
+    return f"{start}-{(start + 1) % 100:02d}"
+
+
+def po_format(value) -> str:
+    s = str(value).strip()
+    if len(s) > 40:
+        raise ValueError("at most 40 characters")
+    seq = 0
+    for match in PO_TOKEN_RE.finditer(s):
+        name, digits = match.group(1), match.group(2)
+        if name == "SEQ":
+            if digits is None or not 1 <= int(digits) <= 9:
+                raise ValueError("write the sequence as {SEQ:n} with n from 1 to 9, for example {SEQ:5}")
+            seq += 1
+        elif name not in ("YYYY", "YY", "MM", "FY") or digits is not None:
+            raise ValueError(f"unknown part {match.group(0)}; use {{YYYY}}, {{YY}}, {{MM}}, {{FY}} or {{SEQ:n}}")
+    if seq != 1:
+        raise ValueError("must contain {SEQ:n} exactly once, for example PO/{FY}/{SEQ:5}")
+    if not PO_LITERAL_RE.match(PO_TOKEN_RE.sub("", s)):
+        raise ValueError("outside the {...} parts use only letters, digits, / - _ .")
+    return s
+
+
+def po_number(fmt: str, seq: int, on: date) -> str:
+    """The PO number for one sequence value and date. Phase 2 uses this when a PO is raised."""
+    def part(match: re.Match) -> str:
+        name, digits = match.group(1), match.group(2)
+        return {"YYYY": f"{on.year:04d}", "YY": f"{on.year % 100:02d}", "MM": f"{on.month:02d}",
+                "FY": financial_year(on)}.get(name) or f"{seq:0{int(digits)}d}"
+    return PO_TOKEN_RE.sub(part, fmt)
+
+
 def user_id(value) -> uuid.UUID:
     try:
         return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value).strip())
@@ -162,6 +232,30 @@ VENDOR_ITEM = {
     "lead_time_days": Field(whole(3650)),
     "warranty": Field(text(200)),
     "status": Field(one_of("active", "inactive"), default="active"),   # A1
+}
+# P1.3c. Both percentages are % of the PO value (owner decision, 24 Nov).
+PENALTY = {
+    "penalty_pct_per_day": Field(percent, required=True),
+    "max_penalty_pct": Field(percent, required=True),
+    "grace_days": Field(whole(365), default=0),
+    "status": Field(one_of("active", "inactive"), default="active"),
+}
+FINANCE_AGENT = {
+    "status": Field(one_of("active", "away"), default="active"),
+    "p2p_skill": Field(yes_no, default=True),
+}
+COMPANY = {
+    "legal_name": Field(text(), required=True),
+    "gstin": Field(gstin, required=True),
+    "billing_address": Field(text(500), required=True),
+    "po_number_format": Field(po_format, default=PO_FORMAT_DEFAULT),
+}
+DELIVERY_ADDRESS = {
+    "label": Field(text(60), required=True),
+    "address": Field(text(500), required=True),
+}
+MAILBOX = {
+    "address": Field(email, required=True),
 }
 
 

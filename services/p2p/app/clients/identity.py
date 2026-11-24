@@ -44,7 +44,8 @@ class IdentityClient:
         return response
 
     async def hierarchy(self, user_id: uuid.UUID) -> dict | None:
-        """{user_id, full_name, email, is_active, reporting_manager, reporting_partner, is_partner},
+        """{user_id, full_name, email, is_active, reporting_manager, reporting_partner, is_partner,
+        is_finance_agent},
         or None when Identity has no such user."""
         response = await self._get(f"/internal/users/{user_id}/hierarchy")
         if response.status_code == 404:
@@ -59,3 +60,10 @@ class IdentityClient:
         if response.status_code != 200:
             raise IdentityUnavailable(f"status {response.status_code}")
         return response.json()["partners"]
+
+    async def finance_agents(self) -> list[dict]:
+        """Active users with an active finance_support_agent role: [{id, full_name, email}] (P1.3c)."""
+        response = await self._get("/internal/finance-agents")
+        if response.status_code != 200:
+            raise IdentityUnavailable(f"status {response.status_code}")
+        return response.json()["finance_agents"]

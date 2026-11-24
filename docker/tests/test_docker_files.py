@@ -3,6 +3,8 @@
     .venv\\Scripts\\python.exe -m pytest docker\\tests -q
 """
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -205,6 +207,39 @@ def test_p2p_gets_the_service_key_and_the_identity_url():
     example = (ROOT / "services" / "p2p" / ".env.docker.example").read_text(encoding="utf-8")
     assert "IDENTITY_URL=http://identity:8001" in example
     assert "INTERNAL_SERVICE_KEY" not in example
+
+
+def _powershell() -> str | None:
+    return shutil.which("powershell.exe") or shutil.which("pwsh")
+
+
+@pytest.mark.skipif(_powershell() is None, reason="PowerShell is not installed")
+def test_missing_env_docker_keys_are_named_without_values(tmp_path):
+    # P1.3c: docker_up.ps1 stops when a .env.docker misses a key of its example (names only, never values)
+    example = tmp_path / "example.env"
+    target = tmp_path / "target.env"
+    example.write_text("# comment\nDATABASE_URL=placeholder\nIDENTITY_URL=http://identity:8001\n"
+                       "export MAIL_MODE=simulator\n\nLOG_LEVEL=INFO\n", encoding="utf-8")
+    target.write_text("DATABASE_URL=very-secret-value\n# IDENTITY_URL=commented-out\nLOG_LEVEL = DEBUG\n",
+                      encoding="utf-8")
+    script = (f". '{ROOT / 'scripts' / 'env_keys.ps1'}'; "
+              f"(Get-MissingEnvKeys '{example}' '{target}') -join ','; "
+              f"(Get-MissingEnvKeys '{example}' '{example}').Count")
+    out = subprocess.run([_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ["IDENTITY_URL,MAIL_MODE", "0"]
+    assert "very-secret-value" not in out.stdout + out.stderr
+
+
+def test_docker_up_checks_env_docker_keys_before_compose():
+    script = (ROOT / "scripts" / "docker_up.ps1").read_text(encoding="utf-8")
+    created = script.index('created from the example')
+    check = script.index("Get-MissingEnvKeys")
+    compose = script.index("Compose @profileArgs config --quiet")
+    assert created < check < compose
+    block = script[check:compose]
+    assert "Bad $problem" in block and "exit 1" in block and "is missing:" in block
 
 
 LF_FILES = [

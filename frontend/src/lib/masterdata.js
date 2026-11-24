@@ -7,6 +7,11 @@ export const TABS = [
   { id: "items", label: "Items", roles: ["data_admin"] },
   { id: "vendors", label: "Vendors", roles: ["data_admin", "procurement"] },
   { id: "vendor_items", label: "Vendor-items", roles: ["data_admin", "procurement"] },
+  // P1.3c
+  { id: "penalty_terms", label: "Penalty terms", roles: ["data_admin"] },
+  { id: "finance_agents", label: "Finance agents", roles: ["data_admin"] },
+  { id: "company", label: "Company", roles: ["data_admin"] },
+  { id: "mailbox", label: "Mailbox", roles: ["data_admin"] },
 ];
 
 export function tabsFor(roles) {
@@ -36,10 +41,14 @@ export function formBody(fields, values, original = null) {
   return body;
 }
 
-/** The status toggle: projects and tasks are closed / reopened, the rest made inactive / active. Never deleted. */
+/** The status toggle: projects and tasks are closed / reopened, finance agents away / active,
+ * the rest made inactive / active. Never deleted. */
 export function statusAction(entity, status) {
   if (entity === "project" || entity === "task") {
     return status === "active" ? { status: "closed", label: "Close" } : { status: "active", label: "Reopen" };
+  }
+  if (entity === "finance_agent") {
+    return status === "active" ? { status: "away", label: "Mark away" } : { status: "active", label: "Mark active" };
   }
   return status === "active"
     ? { status: "inactive", label: "Make inactive" }
@@ -77,6 +86,56 @@ export function partnerLabel(id, partners) {
   if (!partners) return `${String(id).slice(0, 8)}…`;
   const p = partners.find((x) => x.id === id);
   return p ? `${p.full_name} (${p.email})` : "not an active partner";
+}
+
+/** A finance agent row: "Name (email)", or why there is no name (P1.3c). */
+export function agentLabel(agent) {
+  if (agent.full_name) return `${agent.full_name} (${agent.email})`;
+  const id = `${String(agent.user_id).slice(0, 8)}…`;
+  if (agent.role_ok === false) return `${id} — not an active finance agent in Identity`;
+  return `${id} — name unavailable (Identity not reachable)`;
+}
+
+// ---------------------------------------------------------------- PO number format (company details)
+// Same rules as services/p2p/app/masterdata/fields.py (po_format, po_number). The backend checks again on save.
+const PO_TOKEN = /\{([A-Z]+)(?::(\d+))?\}/g;
+const PO_LITERAL = /^[A-Za-z0-9/_.-]*$/;
+export const PO_FORMAT_DEFAULT = "PO/{FY}/{SEQ:5}";
+
+/** Indian financial year, April to March: 31 Mar 2026 -> "2025-26", 1 Apr 2026 -> "2026-27". */
+export function financialYear(date) {
+  const start = date.getMonth() >= 3 ? date.getFullYear() : date.getFullYear() - 1;
+  return `${start}-${String((start + 1) % 100).padStart(2, "0")}`;
+}
+
+/** Why a PO number format is not allowed, or null when it is fine. */
+export function poFormatProblem(format) {
+  const s = String(format ?? "").trim();
+  if (s.length > 40) return "at most 40 characters";
+  let seq = 0;
+  for (const [whole, name, digits] of s.matchAll(PO_TOKEN)) {
+    if (name === "SEQ") {
+      if (digits === undefined || Number(digits) < 1 || Number(digits) > 9) {
+        return "write the sequence as {SEQ:n} with n from 1 to 9, for example {SEQ:5}";
+      }
+      seq += 1;
+    } else if (!["YYYY", "YY", "MM", "FY"].includes(name) || digits !== undefined) {
+      return `unknown part ${whole}; use {YYYY}, {YY}, {MM}, {FY} or {SEQ:n}`;
+    }
+  }
+  if (seq !== 1) return "must contain {SEQ:n} exactly once, for example PO/{FY}/{SEQ:5}";
+  if (!PO_LITERAL.test(s.replace(PO_TOKEN, ""))) return "outside the {...} parts use only letters, digits, / - _ .";
+  return null;
+}
+
+/** The PO number for a sequence value and date, or null when the format is not allowed. */
+export function poNumberPreview(format, seq, date) {
+  if (poFormatProblem(format)) return null;
+  const two = (n) => String(n).padStart(2, "0");
+  const parts = { YYYY: String(date.getFullYear()), YY: two(date.getFullYear() % 100), MM: two(date.getMonth() + 1),
+    FY: financialYear(date) };
+  return String(format).trim().replace(PO_TOKEN, (_, name, digits) =>
+    parts[name] ?? String(seq).padStart(Number(digits), "0"));
 }
 
 /** "Imported 12 rows: 3 created, 1 updated, 8 unchanged." */

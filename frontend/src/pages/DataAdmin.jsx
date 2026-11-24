@@ -3,7 +3,8 @@ import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import {
-  csvRowErrors, duplicateOf, fieldErrors, formBody, importSummary, inr, partnerLabel, statusAction, tabsFor,
+  agentLabel, csvRowErrors, duplicateOf, fieldErrors, formBody, importSummary, inr, partnerLabel, PO_FORMAT_DEFAULT,
+  poFormatProblem, poNumberPreview, statusAction, tabsFor,
 } from "../lib/masterdata.js";
 
 /**
@@ -11,6 +12,8 @@ import {
  * Every tab is the same small screen (EntityTab) driven by a config below: a table, an Add form, Edit,
  * a status toggle (never delete, rule 11) and CSV upload. Procurement sees only Vendors and Vendor-items;
  * the P2P service checks the role again on every call.
+ * P1.3c tabs: Penalty terms (default form + vendor overrides), Finance agents (an EntityTab), Company and
+ * Mailbox (one settings form each, at the end of this file).
  */
 
 const enc = encodeURIComponent;
@@ -169,7 +172,77 @@ const VENDOR_ITEMS = {
   imports: [{ entity: "vendor_items", label: "Vendor-items CSV" }],
 };
 
-const CONFIGS = { projects: PROJECTS, items: ITEMS, vendors: VENDORS, vendor_items: VENDOR_ITEMS };
+// ---------------------------------------------------------------- P1.3c: penalty terms, finance agents
+const PENALTY_FIELDS = [
+  { name: "penalty_pct_per_day", label: "Penalty per day late (% of PO value)", required: true, inputMode: "decimal", placeholder: "0.5" },
+  { name: "max_penalty_pct", label: "Maximum penalty (% of PO value)", required: true, inputMode: "decimal", placeholder: "10" },
+  { name: "grace_days", label: "Grace days", type: "number", placeholder: "0" },
+];
+const pct = (v) => `${v}%`;
+
+// Vendor overrides of the company default (owner decision, 24 Nov). The default is a separate form above.
+const VENDOR_TERMS = {
+  entity: "penalty_terms",
+  title: "Vendor overrides (these vendors get their own terms instead of the default)",
+  emptyText: "No overrides. Every vendor gets the company default.",
+  rowKey: (r) => r.vendor_code,
+  list: async () => (await call("p2p", "/master/penalty-terms")).vendors,
+  options: async () => ({ vendors: (await call("p2p", "/master/vendors")).vendors }),
+  fields: [
+    {
+      name: "vendor_code", label: "Vendor", required: true, createOnly: true, type: "select",
+      choices: (opt) => (opt.vendors || []).map((v) => choice(v.vendor_code, `${v.vendor_code} · ${v.name}${inactive(v)}`)),
+    },
+    ...PENALTY_FIELDS,
+  ],
+  columns: [
+    { label: "Vendor", value: (r) => <><b>{r.vendor_code}</b><div className="muted small">{r.vendor_name}</div></> },
+    { label: "Per day late", value: (r) => pct(r.penalty_pct_per_day) },
+    { label: "Maximum", value: (r) => pct(r.max_penalty_pct) },
+    { label: "Grace days", value: (r) => r.grace_days },
+    { label: "Status", value: statusPill },
+  ],
+  create: ({ vendor_code: code, ...body }) =>
+    call("p2p", `/master/penalty-terms/vendors/${enc(code ?? "")}`, { method: "PUT", json: body }),
+  update: (r, body) => call("p2p", `/master/penalty-terms/vendors/${enc(r.vendor_code)}`, { method: "PUT", json: body }),
+};
+
+const FINANCE_AGENTS = {
+  entity: "finance_agent",
+  title: "Finance agents (P2P tickets go to the active agent with the fewest open tickets)",
+  emptyText: "No finance agents yet. Add one.",
+  rowKey: (r) => r.user_id,
+  // p2p_skill as "true" / "false" text, so the Edit dropdown shows the saved choice
+  list: async () => (await call("p2p", "/master/finance-agents")).finance_agents
+    .map((r) => ({ ...r, p2p_skill: String(r.p2p_skill) })),
+  // Only people with the finance_support_agent role in Identity. If Identity is down, the dropdown is empty.
+  options: async () => ({ candidates: (await call("p2p", "/master/finance-agent-candidates")).candidates }),
+  fields: [
+    {
+      name: "user_id", label: "Agent", required: true, createOnly: true, type: "select",
+      choices: (opt) => (opt.candidates || []).map((c) => choice(c.id, `${c.full_name} (${c.email})`)),
+    },
+    { name: "p2p_skill", label: "P2P skill", type: "select", choices: [choice("true", "Yes"), choice("false", "No")] },
+  ],
+  columns: [
+    { label: "Agent", value: (r) => (r.role_ok === false ? <span className="error-text">{agentLabel(r)}</span> : agentLabel(r)) },
+    { label: "P2P skill", value: (r) => (r.p2p_skill === "true" ? "Yes" : "No") },
+    { label: "Status", value: statusPill },
+  ],
+  create: (body) => call("p2p", "/master/finance-agents", { method: "POST", json: body }),
+  update: (r, body) => call("p2p", `/master/finance-agents/${enc(r.user_id)}`, { method: "PUT", json: body }),
+};
+
+const CONFIGS = {
+  projects: PROJECTS, items: ITEMS, vendors: VENDORS, vendor_items: VENDOR_ITEMS, finance_agents: FINANCE_AGENTS,
+};
+
+function TabBody({ tab }) {
+  if (tab === "penalty_terms") return <PenaltyTermsTab />;
+  if (tab === "company") return <CompanyTab />;
+  if (tab === "mailbox") return <MailboxTab />;
+  return <EntityTab config={CONFIGS[tab]} />;
+}
 
 export default function DataAdmin({ user }) {
   const tabs = tabsFor(user.roles);
@@ -182,7 +255,7 @@ export default function DataAdmin({ user }) {
           <button key={t.id} className={`tab ${t.id === tab ? "on" : ""}`} onClick={() => setTab(t.id)}>{t.label}</button>
         ))}
       </div>
-      <EntityTab key={tab} config={CONFIGS[tab]} />
+      <TabBody key={tab} tab={tab} />
     </div>
   );
 }
@@ -264,7 +337,9 @@ function EntityTab({ config, nested = false }) {
         </thead>
         <tbody>
           {rows === null && <tr><td colSpan={span} className="muted">Loading…</td></tr>}
-          {rows?.length === 0 && <tr><td colSpan={span} className="muted">Nothing yet. Add one or upload a CSV.</td></tr>}
+          {rows?.length === 0 && (
+            <tr><td colSpan={span} className="muted">{config.emptyText ?? "Nothing yet. Add one or upload a CSV."}</td></tr>
+          )}
           {rows?.map((r) => {
             const key = config.rowKey(r);
             const kind = open?.key === key ? open.kind : null;
@@ -523,4 +598,199 @@ function TasksPanel({ projectCode }) {
   // useMemo: the same config object on every render, so EntityTab does not reload in a loop
   const config = useMemo(() => tasksConfig(projectCode), [projectCode]);
   return <EntityTab config={config} nested />;
+}
+
+// ---------------------------------------------------------------- P1.3c: one-record forms
+
+/** Load once, edit, save with PUT; shows field errors and "Saved" / "Nothing changed". */
+function useRecordForm(load, save) {
+  const [values, setValues] = useState(null);
+  const [extra, setExtra] = useState({});
+  const [error, setError] = useState(null);
+  const [message, setMessage] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    load().then(({ values: v, extra: x }) => { setValues(v); setExtra(x ?? {}); }).catch(setError);
+  }, [load]);
+
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const result = await save(values);
+      setMessage(result.action === "unchanged" ? "Nothing changed." : "Saved.");
+      if (result.extra) setExtra(result.extra);
+    } catch (err) {
+      setError(err);
+    }
+    setBusy(false);
+  }
+
+  const set = (name) => (e) => setValues((old) => ({ ...old, [name]: e.target.value }));
+  return { values, setValues, set, extra, error, message, busy, submit };
+}
+
+function FormFeedback({ form }) {
+  const errors = fieldErrors(form.error);
+  return (
+    <>
+      <ErrorNote error={form.error} />
+      {errors.length > 0 && <ul className="small error-list">{errors.map((e) => <li key={e}>{e}</li>)}</ul>}
+      {form.message && <div className="note">{form.message}</div>}
+    </>
+  );
+}
+
+function TextField({ label, value, onChange, required, wide, ...rest }) {
+  const id = useId();
+  return (
+    <div className={wide ? "wide-field" : ""}>
+      <label htmlFor={id}>{label}{required ? " *" : ""}</label>
+      {wide ? <textarea id={id} rows={2} value={value ?? ""} onChange={onChange} required={required} {...rest} />
+        : <input id={id} value={value ?? ""} onChange={onChange} required={required} {...rest} />}
+    </div>
+  );
+}
+
+const loadDefaultTerms = async () => {
+  const d = (await call("p2p", "/master/penalty-terms")).default;
+  return { values: { penalty_pct_per_day: d?.penalty_pct_per_day ?? "", max_penalty_pct: d?.max_penalty_pct ?? "",
+    grace_days: d?.grace_days ?? 0 }, extra: { exists: Boolean(d) } };
+};
+const saveDefaultTerms = async (v) => {
+  const r = await call("p2p", "/master/penalty-terms/default", { method: "PUT", json: v });
+  return { action: r.action, extra: { exists: true } };
+};
+
+function PenaltyTermsTab() {
+  const form = useRecordForm(loadDefaultTerms, saveDefaultTerms);
+  return (
+    <>
+      <form className="card" onSubmit={form.submit}>
+        <div className="card-head"><h2>Company default delivery and penalty terms</h2></div>
+        <p className="muted small">
+          Printed on every PO. Penalty for each day late, after the grace days, as a % of the PO value, up to the
+          maximum. A vendor override below replaces these for that vendor.
+          {form.extra.exists === false && <b> Not set yet: POs cannot carry penalty terms until you save them.</b>}
+        </p>
+        {form.values && (
+          <div className="form-grid">
+            {PENALTY_FIELDS.map((f) => (
+              <TextField key={f.name} label={f.label} required={f.required} value={form.values[f.name]}
+                onChange={form.set(f.name)} inputMode={f.inputMode ?? "numeric"} placeholder={f.placeholder} />
+            ))}
+          </div>
+        )}
+        <FormFeedback form={form} />
+        <button className="small" disabled={saveDisabled(form)}>{form.busy ? "Saving…" : "Save default terms"}</button>
+      </form>
+      <EntityTab config={VENDOR_TERMS} />
+    </>
+  );
+}
+
+const saveDisabled = (form) => form.busy || !form.values;   // still saving, or not loaded yet
+
+const loadCompany = async () => {
+  const r = await call("p2p", "/master/company");
+  const c = r.company;
+  return {
+    values: c ? { ...c, delivery_addresses: c.delivery_addresses.map((a) => ({ ...a })) } : {
+      legal_name: "", gstin: "", billing_address: "", po_number_format: r.po_format_default,
+      delivery_addresses: [{ label: "", address: "" }],
+    },
+  };
+};
+const saveCompany = async (v) => {
+  const r = await call("p2p", "/master/company", { method: "PUT", json: v });
+  return { action: r.action };
+};
+
+function CompanyTab() {
+  const form = useRecordForm(loadCompany, saveCompany);
+  const v = form.values;
+  const year = new Date().getFullYear();
+  const format = v?.po_number_format || PO_FORMAT_DEFAULT;
+  const problem = poFormatProblem(format);
+
+  const setAddress = (i, name) => (e) => form.setValues((old) => ({
+    ...old, delivery_addresses: old.delivery_addresses.map((a, j) => (j === i ? { ...a, [name]: e.target.value } : a)),
+  }));
+  const addAddress = () => form.setValues((old) => ({
+    ...old, delivery_addresses: [...old.delivery_addresses, { label: "", address: "" }],
+  }));
+  const removeAddress = (i) => form.setValues((old) => ({
+    ...old, delivery_addresses: old.delivery_addresses.filter((_, j) => j !== i),
+  }));
+
+  return (
+    <form className="card" onSubmit={form.submit}>
+      <div className="card-head"><h2>Company details (used on every PO)</h2></div>
+      {v && (
+        <>
+          <div className="form-grid">
+            <TextField label="Legal name" required value={v.legal_name} onChange={form.set("legal_name")} />
+            <TextField label="GSTIN" required value={v.gstin} onChange={form.set("gstin")} placeholder="27ABCDE1234F1Z5" />
+            <TextField label="PO number format" value={v.po_number_format} onChange={form.set("po_number_format")}
+              placeholder={PO_FORMAT_DEFAULT} />
+            <TextField label="Billing address" required wide value={v.billing_address} onChange={form.set("billing_address")} />
+          </div>
+          <p className="small">
+            {problem ? <span className="error-text">PO number format: {problem}</span> : (
+              <>First PO today: <b className="mono">{poNumberPreview(format, 1, new Date())}</b>
+                <span className="muted"> · on 31 Mar {year}: {poNumberPreview(format, 1, new Date(year, 2, 31))}
+                  {" "}· on 1 Apr {year}: {poNumberPreview(format, 1, new Date(year, 3, 1))}</span></>
+            )}
+            <br /><span className="muted">Parts: {"{YYYY} {YY} {MM} {FY} (April–March, e.g. 2026-27) {SEQ:n}"}</span>
+          </p>
+          <b className="small">Delivery addresses (the first one is the default)</b>
+          {v.delivery_addresses.map((a, i) => (
+            <div className="address-row" key={i}>
+              <input aria-label={`Label ${i + 1}`} placeholder="Pune office" value={a.label} onChange={setAddress(i, "label")} />
+              <textarea aria-label={`Address ${i + 1}`} rows={2} value={a.address} onChange={setAddress(i, "address")} />
+              <button type="button" className="ghost small" disabled={v.delivery_addresses.length === 1}
+                onClick={() => removeAddress(i)}>Remove</button>
+            </div>
+          ))}
+          <button type="button" className="ghost small" onClick={addAddress}>Add delivery address</button>
+        </>
+      )}
+      <FormFeedback form={form} />
+      <div className="row"><button className="small" disabled={saveDisabled(form)}>{form.busy ? "Saving…" : "Save company details"}</button></div>
+    </form>
+  );
+}
+
+const loadMailbox = async () => {
+  const r = await call("p2p", "/master/mailbox");
+  return { values: { address: r.mailbox?.address ?? "" }, extra: { mode: r.mail_mode } };
+};
+const saveMailbox = async (v) => {
+  const r = await call("p2p", "/master/mailbox", { method: "PUT", json: v });
+  return { action: r.action, extra: { mode: r.mail_mode } };
+};
+
+function MailboxTab() {
+  const form = useRecordForm(loadMailbox, saveMailbox);
+  return (
+    <form className="card" onSubmit={form.submit}>
+      <div className="card-head"><h2>P2P mailbox</h2></div>
+      <p className="muted small">
+        The one shared mailbox: every vendor email goes out from it and comes back to it.
+        Mail mode (server setting): <b>{form.extra.mode ?? "…"}</b>
+        {form.extra.mode === "simulator" && " — emails stay in the local simulator inbox for now."}
+      </p>
+      {form.values && (
+        <div className="form-grid">
+          <TextField label="Mailbox address" required type="email" value={form.values.address}
+            onChange={form.set("address")} placeholder="p2p@company.com" />
+        </div>
+      )}
+      <FormFeedback form={form} />
+      <button className="small" disabled={saveDisabled(form)}>{form.busy ? "Saving…" : "Save mailbox"}</button>
+    </form>
+  );
 }

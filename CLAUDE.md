@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 84, Knowledge 34, Chat 62, Human Support 6, P2P 90, ff_auth 10, Docker files 43
-(`docker\tests`), frontend 25.
+Tests today: Identity 87, Knowledge 34, Chat 62, Human Support 6, P2P 125, ff_auth 10, Docker files 45
+(`docker\tests`), frontend 29.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -176,6 +176,16 @@ Tests today: Identity 84, Knowledge 34, Chat 62, Human Support 6, P2P 90, ff_aut
   `lib/masterdata.js`, Data admin and Procurement login choices land on Data admin, 5th status
   dot (P2P). Backend: POST /master/vendors with no code and no GSTIN and a matching name gives
   409 possible_duplicate until `confirm_new: true`; that event carries confirmed_duplicate_of.
+- Done in P1.3c: migration p0003 (penalty_terms: one company default with vendor_id NULL plus
+  optional per-vendor overrides, both % of PO value, per-day <= maximum; finance_agents: Identity
+  user id only, active/away, p2p_skill). Company details and the mailbox are rows 'company' and
+  'mailbox' of the settings table (`app/masterdata/settings_data.py`). PO number format parts
+  {YYYY} {YY} {MM} {FY} (April-March) {SEQ:n}; `fields.po_number()` builds the number (Phase 2).
+  APIs /master/penalty-terms, /master/finance-agents (+ -candidates), /master/company,
+  /master/mailbox (all data_admin). Identity GET /internal/finance-agents and is_finance_agent in
+  the internal hierarchy answer; adding an agent or making one active again is checked there
+  (fail closed). Frontend tabs Penalty terms, Finance agents, Company, Mailbox. docker_up.ps1
+  stops when a services\*\.env.docker misses a key of its example (`scripts/env_keys.ps1`, names only).
 
 ## P2P open items for later batches
 - P2P must refuse a purchase request when the requester has no reporting partner and is
@@ -186,3 +196,9 @@ Tests today: Identity 84, Knowledge 34, Chat 62, Human Support 6, P2P 90, ff_aut
   partner role does not update them. If the owner is no longer an active partner, the request
   goes to an exception route (finance support / data admin fixes the owner) instead of being
   approved.
+- Phase 2 decides whether the PO sequence restarts each financial year (relevant when the
+  format uses {FY}). Each PO must also store a copy of its penalty terms and company details,
+  so later edits do not change old POs.
+- At ticket assignment P2P must re-check through Identity that the chosen finance agent still
+  holds the finance_support_agent role (a revoked role does not update finance_agents); skip
+  agents that fail the check.

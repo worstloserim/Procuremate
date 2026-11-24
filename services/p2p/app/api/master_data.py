@@ -3,6 +3,8 @@
 Roles (deny by default, ff_auth require_role):
   projects, tasks, budgets, items   data_admin
   vendors, vendor-item mappings     data_admin, procurement (section 2: procurement adds vendors and mappings)
+  penalty terms, finance agents,    data_admin (P1.3c)
+  company details, mailbox
 Through the gateway the path is /api/p2p/master/... (Vite and Nginx remove /api/p2p).
 Each write commits once: the change and its outbox audit event together (rule 10).
 """
@@ -19,6 +21,8 @@ from app.core.auth import auth
 from app.db import get_session
 from app.masterdata import csv_import
 from app.masterdata import service as S
+from app.masterdata import settings_data as C
+from app.settings import get_settings
 
 router = APIRouter(prefix="/master", tags=["master data"])
 data_admin = auth.require_role("data_admin")
@@ -247,6 +251,125 @@ async def update_vendor_item(vendor_code: str, item_code: str, body: VendorItemF
                                                                _given(body))
     await session.commit()
     return {"action": action, "vendor_item": S.vendor_item_view(mapping, vendor, item)}
+
+
+# ---------------------------------------------------------------- penalty terms (P1.3c, data_admin)
+class PenaltyFields(Body):
+    penalty_pct_per_day: Decimal | str | None = None
+    max_penalty_pct: Decimal | str | None = None
+    grace_days: int | str | None = None
+    status: str | None = None
+
+
+@router.get("/penalty-terms")
+async def list_penalty_terms(user: UserPrincipal = Depends(data_admin),
+                             session: AsyncSession = Depends(get_session)) -> dict:
+    return await S.list_penalty_terms(session)
+
+
+@router.put("/penalty-terms/default")
+async def set_default_terms(body: PenaltyFields, user: UserPrincipal = Depends(data_admin),
+                            session: AsyncSession = Depends(get_session)) -> dict:
+    terms, vendor, action = await S.set_penalty_terms(session, user.user_id, None, _given(body))
+    await session.commit()
+    return {"action": action, "penalty_terms": S.penalty_view(terms, vendor)}
+
+
+@router.put("/penalty-terms/vendors/{vendor_code}")
+async def set_vendor_terms(vendor_code: str, body: PenaltyFields, user: UserPrincipal = Depends(data_admin),
+                           session: AsyncSession = Depends(get_session)) -> dict:
+    terms, vendor, action = await S.set_penalty_terms(session, user.user_id, vendor_code, _given(body))
+    await session.commit()
+    return {"action": action, "penalty_terms": S.penalty_view(terms, vendor)}
+
+
+# ---------------------------------------------------------------- finance agents (P1.3c, data_admin)
+class AgentFields(Body):
+    status: str | None = None
+    p2p_skill: bool | str | None = None
+
+
+class AgentCreate(AgentFields):
+    user_id: str
+
+
+@router.get("/finance-agents")
+async def list_agents(user: UserPrincipal = Depends(data_admin), session: AsyncSession = Depends(get_session),
+                      identity: IdentityClient = Depends(get_identity)) -> dict:
+    return await S.list_agents(session, identity)
+
+
+@router.get("/finance-agent-candidates")
+async def agent_candidates(user: UserPrincipal = Depends(data_admin),
+                           identity: IdentityClient = Depends(get_identity)) -> dict:
+    """People who hold the finance_support_agent role in Identity (the Add agent dropdown)."""
+    return {"candidates": await identity.finance_agents()}
+
+
+@router.post("/finance-agents", status_code=201)
+async def create_agent(body: AgentCreate, user: UserPrincipal = Depends(data_admin),
+                       session: AsyncSession = Depends(get_session),
+                       identity: IdentityClient = Depends(get_identity)) -> dict:
+    agent, action = await S.create_agent(session, identity, user.user_id, body.model_dump())
+    await session.commit()
+    return {"action": action, "finance_agent": S.agent_view(agent, None)}
+
+
+@router.put("/finance-agents/{user_id}")
+async def update_agent(user_id: str, body: AgentFields, user: UserPrincipal = Depends(data_admin),
+                       session: AsyncSession = Depends(get_session),
+                       identity: IdentityClient = Depends(get_identity)) -> dict:
+    agent, action = await S.update_agent(session, identity, user.user_id, user_id, _given(body))
+    await session.commit()
+    return {"action": action, "finance_agent": S.agent_view(agent, None)}
+
+
+# ---------------------------------------------------------------- company details and mailbox (P1.3c)
+class DeliveryAddress(Body):
+    label: str | None = None
+    address: str | None = None
+
+
+class CompanyBody(Body):
+    legal_name: str | None = None
+    gstin: str | None = None
+    billing_address: str | None = None
+    delivery_addresses: list[DeliveryAddress] = []
+    po_number_format: str | None = None
+
+
+class MailboxBody(Body):
+    address: str | None = None
+
+
+@router.get("/company")
+async def get_company(user: UserPrincipal = Depends(data_admin),
+                      session: AsyncSession = Depends(get_session)) -> dict:
+    return C.company_view(await C.get_value(session, C.COMPANY))
+
+
+@router.put("/company")
+async def put_company(body: CompanyBody, user: UserPrincipal = Depends(data_admin),
+                      session: AsyncSession = Depends(get_session)) -> dict:
+    value = C.clean_company(body.model_dump())
+    action = await C.save(session, user.user_id, C.COMPANY, value)
+    await session.commit()
+    return {"action": action, **C.company_view(value)}
+
+
+@router.get("/mailbox")
+async def get_mailbox(user: UserPrincipal = Depends(data_admin),
+                      session: AsyncSession = Depends(get_session)) -> dict:
+    return {"mailbox": await C.get_value(session, C.MAILBOX), "mail_mode": get_settings().mail_mode}
+
+
+@router.put("/mailbox")
+async def put_mailbox(body: MailboxBody, user: UserPrincipal = Depends(data_admin),
+                      session: AsyncSession = Depends(get_session)) -> dict:
+    value = C.clean_mailbox(body.model_dump())
+    action = await C.save(session, user.user_id, C.MAILBOX, value)
+    await session.commit()
+    return {"action": action, "mailbox": value, "mail_mode": get_settings().mail_mode}
 
 
 # ---------------------------------------------------------------- CSV import

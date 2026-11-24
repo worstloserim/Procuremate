@@ -27,6 +27,20 @@ foreach ($name in $services.Keys) {
     if (-not (Test-Path $target)) { Copy-Item $example $target; Ok "services\$name\.env.docker created from the example" }
 }
 
+# An older .env.docker may miss a key that was added to the example later (P1.3c). Key names only, never values.
+. (Join-Path $PSScriptRoot "env_keys.ps1")
+$keyProblems = @()
+foreach ($name in $services.Keys) {
+    $missing = Get-MissingEnvKeys (Join-Path $root "services\$name\.env.docker.example") (Join-Path $root "services\$name\.env.docker")
+    if ($missing.Count -gt 0) { $keyProblems += "services\$name\.env.docker is missing: $($missing -join ', ')" }
+}
+if ($keyProblems.Count -gt 0) {
+    foreach ($problem in $keyProblems) { Bad $problem }
+    Write-Host "        Copy the missing lines from the matching .env.docker.example, then run this script again." -ForegroundColor Yellow
+    exit 1
+}
+Ok "every services\*\.env.docker has all the keys of its example"
+
 # compose checks that every needed key is in the root .env (it prints only errors, never values)
 Compose @profileArgs config --quiet
 if ($LASTEXITCODE -ne 0) { Bad "docker-compose.yml or the root .env has a problem (see the message above)."; exit 1 }

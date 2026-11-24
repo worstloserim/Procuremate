@@ -41,18 +41,23 @@ async def has_active_role(session: AsyncSession, user_id: uuid.UUID, role_key: s
     return found is not None
 
 
-async def active_partners(session: AsyncSession) -> list[User]:
-    """Active users holding an active 'partner' role (same rule as has_active_role), by name."""
+async def active_users_with_role(session: AsyncSession, role_key: str) -> list[User]:
+    """Active users holding an active grant of role_key (same rule as has_active_role), by name."""
     active_grant = (
         select(UserRole.user_id)
         .join(Role, Role.id == UserRole.role_id)
-        .where(Role.role_key == "partner", UserRole.revoked_at.is_(None),
+        .where(Role.role_key == role_key, UserRole.revoked_at.is_(None),
                or_(UserRole.expires_at.is_(None), UserRole.expires_at > _now()))
     )
     users = await session.scalars(
         select(User).where(User.is_active.is_(True), User.id.in_(active_grant)).order_by(User.full_name)
     )
     return list(users.all())
+
+
+async def active_partners(session: AsyncSession) -> list[User]:
+    """Active users holding an active 'partner' role, by name."""
+    return await active_users_with_role(session, "partner")
 
 
 async def _active_target(session: AsyncSession, target_id: uuid.UUID, what: str) -> User:

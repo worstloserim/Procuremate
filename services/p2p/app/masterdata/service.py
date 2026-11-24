@@ -2,7 +2,9 @@
 
 Every change writes p2p.master_data_changed to the outbox in the SAME transaction (rule 10). Nothing here
 commits: the API route or the CSV import commits once, so the change and its event are saved together.
-Nothing is deleted (rule 11): projects and tasks are closed, items, vendors and mappings made inactive.
+Nothing is deleted (rule 11): projects and tasks are closed, items, vendors, mappings and vendor penalty
+terms made inactive, finance agents marked away.
+Company details and the mailbox are in app/masterdata/settings_data.py.
 
 Three kinds of functions per entity:
   create_*  API POST: check fields, 409 if the code exists with other values (same values: return it, rule 12)
@@ -17,10 +19,10 @@ from decimal import Decimal
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients.identity import IdentityClient
+from app.clients.identity import IdentityClient, IdentityUnavailable
 from app.events.publisher import publish
 from app.masterdata import fields as F
-from app.models import Budget, Item, Project, Task, Vendor, VendorItem
+from app.models import Budget, FinanceAgent, Item, PenaltyTerms, Project, Task, Vendor, VendorItem
 
 log = logging.getLogger("p2p.masterdata")
 
@@ -30,6 +32,8 @@ BUDGET_FIELDS = ("amount", "spent", "committed")
 ITEM_FIELDS = tuple(F.ITEM)
 VENDOR_FIELDS = tuple(F.VENDOR)
 VENDOR_ITEM_FIELDS = tuple(F.VENDOR_ITEM)
+PENALTY_FIELDS = tuple(F.PENALTY)
+AGENT_FIELDS = tuple(F.FINANCE_AGENT)
 MASKED = {"pan", "gstin", "phone"}   # last 4 characters only in audit events (section 13)
 ZERO = Decimal("0.00")
 
@@ -438,6 +442,128 @@ async def upsert_vendor_item(session, actor, vendor: Vendor, item: Item, values:
         values = {**values, "price_updated_at": _now()}   # the estimate uses the latest price (stage 1)
     return mapping, await _save(session, actor, "vendor_item", code, mapping, values, VENDOR_ITEM_FIELDS,
                                 is_new=False)
+
+
+# ---------------------------------------------------------------- penalty terms (P1.3c)
+# One company default (vendor_id NULL) plus optional per-vendor overrides (owner decision, 24 Nov).
+# Both percentages are % of the PO value. Printed on every PO (Phase 2).
+DEFAULT_TERMS = "DEFAULT"   # the "code" of the default row in audit events and URLs
+
+
+async def find_penalty_terms(session: AsyncSession, vendor_id: uuid.UUID | None) -> PenaltyTerms | None:
+    where = PenaltyTerms.vendor_id.is_(None) if vendor_id is None else PenaltyTerms.vendor_id == vendor_id
+    return await session.scalar(select(PenaltyTerms).where(where))
+
+
+async def set_penalty_terms(session, actor, vendor_code: str | None, raw: dict) -> tuple[PenaltyTerms, Vendor | None, str]:
+    """PUT: creates the row (all required fields) or updates the given fields. vendor_code None = the default."""
+    vendor = await get_vendor(session, vendor_code) if vendor_code else None
+    terms = await find_penalty_terms(session, vendor.id if vendor else None)
+    is_new = terms is None
+    values = _clean(F.PENALTY, raw, partial=not is_new)
+    if vendor is None and values.get("status") == "inactive":
+        raise MasterDataError(422, "invalid_fields", "Some fields are not valid.", field="status",
+                              details={"errors": [{"field": "status",
+                                                   "message": "the company default is always active"}]})
+    per_day = values.get("penalty_pct_per_day", terms.penalty_pct_per_day if terms else None)
+    maximum = values.get("max_penalty_pct", terms.max_penalty_pct if terms else None)
+    if per_day > maximum:   # addition 1 (owner, 24 Nov)
+        raise MasterDataError(
+            422, "invalid_fields", "Some fields are not valid.", field="penalty_pct_per_day",
+            details={"errors": [{"field": "penalty_pct_per_day",
+                                 "message": f"must not be greater than the maximum penalty ({maximum}%)"}]})
+    code = vendor.vendor_code if vendor else DEFAULT_TERMS
+    if is_new:
+        terms = PenaltyTerms(vendor_id=vendor.id if vendor else None, **values)
+        return terms, vendor, await _save(session, actor, "penalty_terms", code, terms, {}, PENALTY_FIELDS,
+                                          is_new=True)
+    return terms, vendor, await _save(session, actor, "penalty_terms", code, terms, values, PENALTY_FIELDS,
+                                      is_new=False)
+
+
+async def terms_for_vendor(session: AsyncSession, vendor_id: uuid.UUID) -> PenaltyTerms | None:
+    """The terms a PO to this vendor gets: its active override, else the company default (None = not set)."""
+    own = await find_penalty_terms(session, vendor_id)
+    if own is not None and own.status == "active":
+        return own
+    return await find_penalty_terms(session, None)
+
+
+def penalty_view(terms: PenaltyTerms, vendor: Vendor | None) -> dict:
+    return {"vendor_code": vendor.vendor_code if vendor else None, "vendor_name": vendor.name if vendor else None,
+            **{n: _plain(getattr(terms, n)) for n in PENALTY_FIELDS}}
+
+
+async def list_penalty_terms(session: AsyncSession) -> dict:
+    default = await find_penalty_terms(session, None)
+    rows = await session.execute(select(PenaltyTerms, Vendor).join(Vendor, Vendor.id == PenaltyTerms.vendor_id)
+                                 .order_by(Vendor.vendor_code))
+    return {"default": penalty_view(default, None) if default else None,
+            "vendors": [penalty_view(t, v) for t, v in rows.all()]}
+
+
+# ---------------------------------------------------------------- finance agents (P1.3c)
+async def check_agent(identity: IdentityClient, user_id: uuid.UUID) -> None:
+    """Must be an active user with the finance_support_agent role, checked in Identity (section 3).
+    IdentityUnavailable is NOT caught: the route answers 503 and nothing is saved (fail closed)."""
+    person = await identity.hierarchy(user_id)
+    if person is None or not person.get("is_active") or not person.get("is_finance_agent"):
+        raise MasterDataError(422, "not_finance_agent",
+                              "This person must be an active user with the finance support agent role.",
+                              field="user_id")
+
+
+async def get_agent(session: AsyncSession, user_id: uuid.UUID) -> FinanceAgent:
+    agent = await session.get(FinanceAgent, user_id)
+    if agent is None:
+        raise MasterDataError(404, "agent_not_found", "This person is not in the finance agents list.")
+    return agent
+
+
+async def create_agent(session, identity, actor, raw: dict) -> tuple[FinanceAgent, str]:
+    user = _clean({"user_id": F.Field(F.user_id, required=True)}, raw)["user_id"]
+    values = _clean(F.FINANCE_AGENT, raw)
+    existing = await session.get(FinanceAgent, user)
+    if existing is not None:
+        if _same(existing, values):
+            return existing, "unchanged"
+        raise _conflict("Finance agent", str(user))
+    await check_agent(identity, user)
+    agent = FinanceAgent(user_id=user, **values)
+    return agent, await _save(session, actor, "finance_agent", str(user), agent, {}, AGENT_FIELDS, is_new=True)
+
+
+async def update_agent(session, identity, actor, user_id: str, raw: dict) -> tuple[FinanceAgent, str]:
+    agent = await get_agent(session, _clean({"user_id": F.Field(F.user_id, required=True)},
+                                            {"user_id": user_id})["user_id"])
+    values = _clean(F.FINANCE_AGENT, raw, partial=True)
+    if values.get("status") == "active" and agent.status != "active":
+        await check_agent(identity, agent.user_id)   # back from away: the role must still be there
+    return agent, await _save(session, actor, "finance_agent", str(agent.user_id), agent, values, AGENT_FIELDS,
+                              is_new=False)
+
+
+def agent_view(agent: FinanceAgent, person: dict | None) -> dict:
+    """person: from Identity's finance agents list, or None (role gone, or Identity not reachable)."""
+    return {"user_id": str(agent.user_id), "status": agent.status, "p2p_skill": agent.p2p_skill,
+            "full_name": person["full_name"] if person else None, "email": person["email"] if person else None}
+
+
+async def list_agents(session: AsyncSession, identity: IdentityClient) -> dict:
+    """Names come from Identity. Reading does not need to fail closed: when Identity is down the list still
+    shows (names empty, identity_available false); role_ok is then unknown (None)."""
+    agents = (await session.scalars(select(FinanceAgent).order_by(FinanceAgent.created_at))).all()
+    try:
+        people = {p["id"]: p for p in await identity.finance_agents()}
+        available = True
+    except IdentityUnavailable:
+        people, available = {}, False
+        log.warning("identity_unavailable", extra={"purpose": "finance_agent_names"})
+    views = []
+    for agent in agents:
+        person = people.get(str(agent.user_id))
+        views.append({**agent_view(agent, person), "role_ok": (person is not None) if available else None})
+    return {"finance_agents": views, "identity_available": available}
 
 
 # ---------------------------------------------------------------- views (JSON for the API)

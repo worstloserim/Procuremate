@@ -3,15 +3,55 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ApiError } from "../src/lib/api.js";
 import {
-  csvRowErrors, duplicateOf, fieldErrors, formBody, importSummary, inr, partnerLabel, statusAction, tabsFor,
+  agentLabel, csvRowErrors, duplicateOf, fieldErrors, financialYear, formBody, importSummary, inr, partnerLabel,
+  poFormatProblem, poNumberPreview, statusAction, tabsFor,
 } from "../src/lib/masterdata.js";
 
-test("procurement sees only the Vendors and Vendor-items tabs; data_admin sees all four", () => {
+const ALL_TABS = ["projects", "items", "vendors", "vendor_items", "penalty_terms", "finance_agents", "company", "mailbox"];
+
+test("procurement sees only the Vendors and Vendor-items tabs; data_admin sees all eight", () => {
   const ids = (roles) => tabsFor(roles).map((t) => t.id);
-  assert.deepEqual(ids(["data_admin"]), ["projects", "items", "vendors", "vendor_items"]);
+  assert.deepEqual(ids(["data_admin"]), ALL_TABS);
   assert.deepEqual(ids(["procurement"]), ["vendors", "vendor_items"]);
-  assert.deepEqual(ids(["data_admin", "procurement"]), ["projects", "items", "vendors", "vendor_items"]);
+  assert.deepEqual(ids(["data_admin", "procurement"]), ALL_TABS);
   assert.deepEqual(ids(["employee", "partner"]), []);
+  assert.deepEqual(ids(["finance_support_agent"]), []);
+});
+
+test("financial year is April to March", () => {
+  assert.equal(financialYear(new Date(2026, 2, 31)), "2025-26");   // 31 March 2026
+  assert.equal(financialYear(new Date(2026, 3, 1)), "2026-27");    // 1 April 2026
+  assert.equal(financialYear(new Date(2027, 0, 15)), "2026-27");
+  assert.equal(financialYear(new Date(2099, 3, 1)), "2099-00");
+});
+
+test("PO number preview, March and April", () => {
+  assert.equal(poNumberPreview("PO/{FY}/{SEQ:5}", 1, new Date(2026, 2, 31)), "PO/2025-26/00001");
+  assert.equal(poNumberPreview("PO/{FY}/{SEQ:5}", 1, new Date(2026, 3, 1)), "PO/2026-27/00001");
+  assert.equal(poNumberPreview(" PO-{YYYY}{MM}-{SEQ:4} ", 42, new Date(2026, 10, 24)), "PO-202611-0042");
+  assert.equal(poNumberPreview("{YY}{SEQ:3}", 1234, new Date(2026, 0, 1)), "261234");
+  assert.equal(poNumberPreview("PO/{FY}", 1, new Date(2026, 3, 1)), null);
+});
+
+test("PO number format problems match the backend rules", () => {
+  assert.equal(poFormatProblem("PO/{FY}/{SEQ:5}"), null);
+  for (const bad of ["PO/{FY}", "PO/{SEQ}", "PO/{SEQ:0}", "PO/{SEQ:5}/{SEQ:5}", "PO/{DAY}/{SEQ:5}", "PO {SEQ:5}",
+    "PO/{FY:2}/{SEQ:5}", `${"X".repeat(41)}{SEQ:5}`]) {
+    assert.notEqual(poFormatProblem(bad), null, bad);
+  }
+  assert.match(poFormatProblem("PO/{DAY}/{SEQ:5}"), /unknown part \{DAY\}/);
+});
+
+test("finance agent toggle is away / active, and the label explains a missing name", () => {
+  assert.deepEqual(statusAction("finance_agent", "active"), { status: "away", label: "Mark away" });
+  assert.deepEqual(statusAction("finance_agent", "away"), { status: "active", label: "Mark active" });
+  const id = "12345678-aaaa-bbbb";
+  assert.equal(agentLabel({ user_id: id, full_name: "Anita", email: "anita@company.com", role_ok: true }),
+    "Anita (anita@company.com)");
+  assert.equal(agentLabel({ user_id: id, full_name: null, role_ok: false }),
+    "12345678… — not an active finance agent in Identity");
+  assert.equal(agentLabel({ user_id: id, full_name: null, role_ok: null }),
+    "12345678… — name unavailable (Identity not reachable)");
 });
 
 const FIELDS = [
