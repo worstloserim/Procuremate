@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { serviceHealth } from "../lib/api.js";
 
-const NAMES = { identity: "Identity", knowledge: "Knowledge", chat: "Chat", support: "Support" };
+const NAMES = { identity: "Identity", knowledge: "Knowledge", chat: "Chat", support: "Support", p2p: "P2P" };
 const CHECK_EVERY_MS = 30000;
 
 /** One dot per backend service, from its /health/ready. */

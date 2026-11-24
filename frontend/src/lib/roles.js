@@ -21,6 +21,8 @@ export const SCREENS = [
   { id: "documents", label: "Documents", roles: ["knowledge_admin"] },
   { id: "users", label: "Users", roles: ["finance_admin"] },
   { id: "retention", label: "Retention", roles: ["finance_admin", "auditor"] },
+  { id: "dataadmin", label: "Data admin", roles: ["data_admin", "procurement"] },
+  { id: "myprojects", label: "My projects", roles: ["partner"] },
   { id: "account", label: "My profile", roles: null },
 ];
 
@@ -30,12 +32,13 @@ export function screensFor(roles) {
 
 // "Login as Admin" choices (P2P_DESIGN section 8). The button only picks the first screen;
 // what the person can open still comes from the roles in the token.
-// pending: that role's own pages come in a later batch, so it starts on My profile for now.
+// pending: true = that role's own pages come in a later batch (none today; kept for later roles).
+// Procurement lands on Data admin too, where it sees only the Vendors and Vendor-items tabs.
 export const ADMIN_CHOICES = [
   { id: "finance_agent", label: "Finance agent", role: "finance_support_agent", screen: "desk" },
-  { id: "data_admin", label: "Data admin", role: "data_admin", screen: "account", pending: true },
+  { id: "data_admin", label: "Data admin", role: "data_admin", screen: "dataadmin" },
   { id: "auditor", label: "Auditor", role: "auditor", screen: "retention" },
-  { id: "procurement", label: "Procurement", role: "procurement", screen: "account", pending: true },
+  { id: "procurement", label: "Procurement", role: "procurement", screen: "dataadmin" },
 ];
 
 /** First screen after sign-in, plus a note to show (or null). choice: "user" or an ADMIN_CHOICES id. */

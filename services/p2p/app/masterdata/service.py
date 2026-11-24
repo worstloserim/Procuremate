@@ -68,9 +68,9 @@ def _same(obj, values: dict) -> bool:
 
 
 async def _save(session: AsyncSession, actor: uuid.UUID, entity: str, code: str, obj, values: dict,
-                names, *, is_new: bool) -> str:
+                names, *, is_new: bool, extra: dict | None = None) -> str:
     """Apply values, write ONE audit event with old/new values. Returns created | updated | unchanged.
-    An update that changes nothing writes no event."""
+    An update that changes nothing writes no event. extra: more fields for the event (codes only)."""
     old = None if is_new else snapshot(obj, names)
     for key, value in values.items():
         setattr(obj, key, value)
@@ -89,7 +89,7 @@ async def _save(session: AsyncSession, actor: uuid.UUID, entity: str, code: str,
         changed = [n for n in names if old[n] != new[n]]
         old, new = {n: old[n] for n in changed}, {n: new[n] for n in changed}
     publish(session, "p2p.master_data_changed", entity=entity, code=code, action=action,
-            old=_masked(old), new=_masked(new), changed_by=str(actor))
+            old=_masked(old), new=_masked(new), changed_by=str(actor), **(extra or {}))
     log.info("master_data_changed", extra={"entity": entity, "code": code, "action": action,
                                             "fields": len(new)})
     return action
@@ -351,7 +351,10 @@ async def _gstin_free(session, gstin: str | None, vendor_id: uuid.UUID | None) -
                               field="gstin")
 
 
-async def create_vendor(session, actor, raw: dict) -> tuple[Vendor, str]:
+async def create_vendor(session, actor, raw: dict, *, confirm_new: bool = False) -> tuple[Vendor, str]:
+    """API POST. With no vendor_code and no GSTIN, the name is the only way to spot a duplicate: a name that
+    matches an existing vendor (A9 normalisation, inactive vendors too) gives 409 possible_duplicate, until the
+    user confirms with confirm_new (the form's "Create anyway"). Then the audit event names the existing code."""
     values = _clean(F.VENDOR, raw)
     if values["vendor_code"]:
         existing = await find_vendor(session, values["vendor_code"])
@@ -360,7 +363,20 @@ async def create_vendor(session, actor, raw: dict) -> tuple[Vendor, str]:
                 return existing, "unchanged"
             raise _conflict("Vendor", values["vendor_code"])
     await _gstin_free(session, values["gstin"], None)
-    return await upsert_vendor(session, actor, values, None)
+    if values["vendor_code"] or values["gstin"]:
+        return await upsert_vendor(session, actor, values, None)
+
+    other = await vendor_by_name(session, values["name"])
+    if other is None:
+        return await upsert_vendor(session, actor, values, None)
+    if not confirm_new:
+        raise MasterDataError(409, "possible_duplicate", f"Vendor {other.vendor_code} ({other.name}) already exists.",
+                              field="name", details={"vendor_code": other.vendor_code, "name": other.name,
+                                                     "status": other.status})
+    vendor, action = await upsert_vendor(session, actor, values, None,
+                                         extra={"confirmed_duplicate_of": other.vendor_code})
+    log.info("vendor_duplicate_confirmed", extra={"code": vendor.vendor_code, "duplicate_of": other.vendor_code})
+    return vendor, action
 
 
 async def update_vendor(session, actor, code: str, raw: dict) -> tuple[Vendor, str]:
@@ -372,13 +388,14 @@ async def update_vendor(session, actor, code: str, raw: dict) -> tuple[Vendor, s
                                is_new=False)
 
 
-async def upsert_vendor(session, actor, values: dict, vendor: Vendor | None) -> tuple[Vendor, str]:
+async def upsert_vendor(session, actor, values: dict, vendor: Vendor | None, *,
+                        extra: dict | None = None) -> tuple[Vendor, str]:
     """vendor=None creates (with the next V#### when vendor_code is blank)."""
     if vendor is None:
         values = {**values, "vendor_code": values["vendor_code"] or await next_vendor_code(session)}
         vendor = Vendor(**values)
         return vendor, await _save(session, actor, "vendor", vendor.vendor_code, vendor, {}, VENDOR_FIELDS,
-                                   is_new=True)
+                                   is_new=True, extra=extra)
     values = {**values, "vendor_code": vendor.vendor_code}
     return vendor, await _save(session, actor, "vendor", vendor.vendor_code, vendor, values, VENDOR_FIELDS,
                                is_new=False)

@@ -9,8 +9,13 @@ import Documents from "./pages/Documents.jsx";
 import Users from "./pages/Users.jsx";
 import Retention from "./pages/Retention.jsx";
 import Account from "./pages/Account.jsx";
+import DataAdmin from "./pages/DataAdmin.jsx";
+import MyProjects from "./pages/MyProjects.jsx";
 
-const PAGES = { chat: Chat, desk: SupportDesk, documents: Documents, users: Users, retention: Retention, account: Account };
+const PAGES = {
+  chat: Chat, desk: SupportDesk, documents: Documents, users: Users, retention: Retention,
+  dataadmin: DataAdmin, myprojects: MyProjects, account: Account,
+};
 
 export default function App() {
   const [session, setSession] = useState(getSession());

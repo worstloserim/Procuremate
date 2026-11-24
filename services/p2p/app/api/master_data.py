@@ -93,6 +93,7 @@ class VendorFields(Body):
 
 class VendorCreate(VendorFields):
     vendor_code: str | None = None     # blank -> next V####
+    confirm_new: bool = False          # "Create anyway" after a 409 possible_duplicate
 
 
 class VendorItemFields(Body):
@@ -209,7 +210,8 @@ async def list_vendors(user: UserPrincipal = Depends(vendor_editor),
 @router.post("/vendors", status_code=201)
 async def create_vendor(body: VendorCreate, user: UserPrincipal = Depends(vendor_editor),
                         session: AsyncSession = Depends(get_session)) -> dict:
-    vendor, action = await S.create_vendor(session, user.user_id, body.model_dump())
+    vendor, action = await S.create_vendor(session, user.user_id, body.model_dump(exclude={"confirm_new"}),
+                                           confirm_new=body.confirm_new)
     await session.commit()
     return {"action": action, "vendor": S.vendor_view(vendor)}
 

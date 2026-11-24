@@ -87,6 +87,20 @@ test("JSON body and 204 replies", async () => {
   assert.equal(calls[0].body, '{"a":1}');
 });
 
+test("P2P calls go to /api/p2p and an error keeps its details and row errors", async () => {
+  fakeFetch(() => reply(200, { access_token: TOKEN_1, refresh_token: "r1", expires_in: 900 }));
+  await login("ravi@company.com", "x");
+  fakeFetch(() => reply(409, { code: "possible_duplicate", message: "Vendor V0003 (Acme) already exists.",
+    details: { vendor_code: "V0003", name: "Acme", status: "active" } }));
+  await assert.rejects(call("p2p", "/master/vendors", { method: "POST", json: { name: "acme" } }), (err) =>
+    err.status === 409 && err.code === "possible_duplicate" && err.details.vendor_code === "V0003" && err.errors === null);
+  assert.equal(calls[0].url, "/api/p2p/master/vendors");
+  fakeFetch(() => reply(422, { code: "csv_invalid", message: "The file was not imported.",
+    errors: [{ row: 3, column: "name", message: "is required" }] }));
+  await assert.rejects(call("p2p", "/master/import/items", { method: "POST" }), (err) =>
+    err.code === "csv_invalid" && err.errors[0].row === 3 && err.details === null);
+});
+
 test("an unreachable service gives a plain message", async () => {
   fakeFetch(() => new Response("", { status: 502 }));
   await assert.rejects(call("knowledge", "/documents"), (err) => err.status === 502 && /not reachable/.test(err.message));

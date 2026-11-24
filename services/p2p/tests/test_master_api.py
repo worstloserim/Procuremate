@@ -210,3 +210,20 @@ async def test_vendor_and_mapping_routes(api, session):
     assert r.status_code == 200 and r.json()["vendor_item"]["status"] == "inactive"
     r = await admin.put(f"/master/vendors/{v['vendor_code']}", json={"quote_email": "not-an-email"})
     assert r.status_code == 422 and r.json()["details"]["errors"][0]["field"] == "quote_email"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["data_admin", "procurement"])
+async def test_possible_duplicate_then_create_anyway(api, role):
+    client = api(role)
+    name = f"Acme Traders {tag()}"
+    first = (await client.post("/master/vendors", json={"name": name})).json()["vendor"]
+    r = await client.post("/master/vendors", json={"name": f" {name.lower()} "})
+    assert r.status_code == 409
+    body = r.json()
+    assert body["code"] == "possible_duplicate" and body["details"]["vendor_code"] == first["vendor_code"]
+    assert body["message"] == f"Vendor {first['vendor_code']} ({name}) already exists."
+    r = await client.post("/master/vendors", json={"name": f" {name.lower()} ", "confirm_new": True})
+    assert r.status_code == 201 and r.json()["vendor"]["vendor_code"] != first["vendor_code"]
+    r = await client.post("/master/vendors", json={"name": name, "confirm_new": "maybe"})
+    assert r.status_code == 422                                       # still a checked field

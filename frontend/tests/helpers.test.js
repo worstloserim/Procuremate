@@ -26,18 +26,20 @@ test("menu follows the roles", () => {
   assert.deepEqual(ids(["auditor"]), ["chat", "retention", "account"]);
 });
 
-test("the new P2P roles are known and get the normal pages until their own pages exist", () => {
+test("the P2P roles get their pages: Data admin for data_admin and procurement, My projects for partners", () => {
   for (const role of ["data_admin", "procurement", "partner"]) assert.ok(ALL_ROLES.includes(role));
   const ids = (roles) => screensFor(roles).map((s) => s.id);
-  assert.deepEqual(ids(["employee", "partner"]), ["chat", "account"]);
-  assert.deepEqual(ids(["procurement"]), ["chat", "account"]);
+  assert.deepEqual(ids(["data_admin"]), ["chat", "dataadmin", "account"]);
+  assert.deepEqual(ids(["procurement"]), ["chat", "dataadmin", "account"]);
+  assert.deepEqual(ids(["employee", "partner"]), ["chat", "myprojects", "account"]);
+  assert.ok(!ids(["employee"]).includes("dataadmin") && !ids(["employee"]).includes("myprojects"));
 });
 
 test("the Admin choice picks the first screen only when the token has that role", () => {
   assert.deepEqual(startScreen("finance_agent", ["finance_support_agent"]), { screen: "desk", notice: null });
   assert.deepEqual(startScreen("auditor", ["auditor"]), { screen: "retention", notice: null });
-  assert.equal(startScreen("data_admin", ["data_admin"]).screen, "account");
-  assert.match(startScreen("data_admin", ["data_admin"]).notice, /later batch/);
+  assert.deepEqual(startScreen("data_admin", ["data_admin"]), { screen: "dataadmin", notice: null });
+  assert.deepEqual(startScreen("procurement", ["procurement"]), { screen: "dataadmin", notice: null });
   assert.deepEqual(startScreen("user", ["employee"]), { screen: "chat", notice: null });
 });
 

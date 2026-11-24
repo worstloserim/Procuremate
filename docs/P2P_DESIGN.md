@@ -71,7 +71,7 @@ Item code, name, description, unit, category, type (goods or repair service), st
 Bot matches the requester's words to this list
 Vendors
 Vendor code, name, contact person, quote email, accounts email, phone, GSTIN, PAN, address, payment terms (days), status (active/inactive), rating
-Bank details only in the secure finance system, never in chat or email. Vendor code (V0001, V0002 …) is made from a database sequence when left blank. GSTIN is unique when given; PAN is not unique. In a CSV upload, a row with no vendor code and no GSTIN whose name matches an existing vendor (ignoring case and extra spaces) is an error: give its vendor code
+Bank details only in the secure finance system, never in chat or email. Vendor code (V0001, V0002 …) is made from a database sequence when left blank. GSTIN is unique when given; PAN is not unique. In a CSV upload, a row with no vendor code and no GSTIN whose name matches an existing vendor (ignoring case and extra spaces) is an error: give its vendor code. In the form, the same case is refused as a possible duplicate ("Vendor V0003 already exists", inactive vendors included) until the user confirms with Create anyway; the audit event of that new vendor names the existing vendor code (confirmed_duplicate_of)
 Vendor–item mapping
 Vendor, item, latest price, usual lead time (days), warranty (services), status (active/inactive; never deleted)
 Latest prices give the estimate; lead time answers "how long will it take"

@@ -259,6 +259,61 @@ async def test_vendor_audit_masks_pan_gstin_and_phone(session):
     assert action == "updated"            # a change hidden by the mask is still seen as a change
 
 
+# ---------------------------------------------------------------- possible duplicate (form only, P1.3b)
+async def counts(session) -> tuple[int, int]:
+    return (await session.scalar(select(func.count()).select_from(Vendor)),
+            await session.scalar(select(func.count()).select_from(OutboxEvent)))
+
+
+@pytest.mark.asyncio
+async def test_same_name_without_code_or_gstin_is_a_possible_duplicate(session):
+    word = uuid.uuid4().hex[:6]
+    first, _ = await S.create_vendor(session, ACTOR, {"name": f"Acme {word} Traders"})
+    before = await counts(session)
+    with pytest.raises(S.MasterDataError) as error:
+        await S.create_vendor(session, ACTOR, {"name": f"  acme   {word.upper()}  TRADERS "})
+    assert (error.value.status, error.value.code) == (409, "possible_duplicate")
+    assert error.value.details == {"vendor_code": first.vendor_code, "name": first.name, "status": "active"}
+    assert first.vendor_code in error.value.message
+    assert await counts(session) == before                            # nothing saved, no event
+
+
+@pytest.mark.asyncio
+async def test_create_anyway_makes_a_new_vendor_and_the_event_names_the_existing_code(session):
+    name = f"Dup Vendor {uuid.uuid4().hex[:6]}"
+    first, _ = await S.create_vendor(session, ACTOR, {"name": name})
+    second, action = await S.create_vendor(session, ACTOR, {"name": name.lower()}, confirm_new=True)
+    assert action == "created" and second.vendor_code != first.vendor_code
+    assert int(second.vendor_code[1:]) > int(first.vendor_code[1:])
+    assert (await events_for(session, second.vendor_code))[0].payload["confirmed_duplicate_of"] == first.vendor_code
+    assert "confirmed_duplicate_of" not in (await events_for(session, first.vendor_code))[0].payload
+
+
+@pytest.mark.asyncio
+async def test_confirm_new_without_a_match_adds_nothing_to_the_event(session):
+    v, _ = await S.create_vendor(session, ACTOR, {"name": f"Fresh {uuid.uuid4().hex[:6]}"}, confirm_new=True)
+    assert "confirmed_duplicate_of" not in (await events_for(session, v.vendor_code))[0].payload
+
+
+@pytest.mark.asyncio
+async def test_no_name_check_with_a_gstin_or_a_typed_code(session):
+    name = f"Named Vendor {uuid.uuid4().hex[:6]}"
+    await S.create_vendor(session, ACTOR, {"name": name})
+    _, action = await S.create_vendor(session, ACTOR, {"name": name, "gstin": new_gstin()})
+    assert action == "created"
+    _, action = await S.create_vendor(session, ACTOR, {"name": name, "vendor_code": code("VX")})
+    assert action == "created"
+
+
+@pytest.mark.asyncio
+async def test_an_inactive_vendor_with_the_same_name_also_counts(session):
+    name = f"Old Vendor {uuid.uuid4().hex[:6]}"
+    old, _ = await S.create_vendor(session, ACTOR, {"name": name, "status": "inactive"})
+    with pytest.raises(S.MasterDataError) as error:
+        await S.create_vendor(session, ACTOR, {"name": name})
+    assert error.value.details["vendor_code"] == old.vendor_code and error.value.details["status"] == "inactive"
+
+
 # ---------------------------------------------------------------- vendor-item mapping
 @pytest.mark.asyncio
 async def test_mapping_price_change_sets_price_updated_at(session):

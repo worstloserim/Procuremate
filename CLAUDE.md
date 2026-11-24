@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 84, Knowledge 34, Chat 62, Human Support 6, P2P 83, ff_auth 10, Docker files 43
-(`docker\tests`), frontend 17.
+Tests today: Identity 84, Knowledge 34, Chat 62, Human Support 6, P2P 90, ff_auth 10, Docker files 43
+(`docker\tests`), frontend 25.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -169,8 +169,13 @@ Tests today: Identity 84, Knowledge 34, Chat 62, Human Support 6, P2P 83, ff_aut
   (all or nothing), GET /my/projects (partner); Identity GET /internal/partners; P2P's
   `app/clients/identity.py` (fail closed: Identity down = 503, nothing saved). Every change
   writes p2p.master_data_changed (old/new, PAN/GSTIN/phone masked) to the outbox; no decision
-  trace for master data. Frontend pages come in P1.3b; penalty_terms, finance_agents and
-  company details in P1.3c.
+  trace for master data. penalty_terms, finance_agents and company details come in P1.3c.
+- Done in P1.3b: frontend `pages/DataAdmin.jsx` (tabs Projects with budget and tasks, Items,
+  Vendors, Vendor-items; add/edit, status toggle, CSV upload with row errors; procurement sees
+  only Vendors and Vendor-items), `pages/MyProjects.jsx` (partner), helpers in
+  `lib/masterdata.js`, Data admin and Procurement login choices land on Data admin, 5th status
+  dot (P2P). Backend: POST /master/vendors with no code and no GSTIN and a matching name gives
+  409 possible_duplicate until `confirm_new: true`; that event carries confirmed_duplicate_of.
 
 ## P2P open items for later batches
 - P2P must refuse a purchase request when the requester has no reporting partner and is

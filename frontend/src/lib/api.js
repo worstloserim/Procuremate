@@ -7,16 +7,20 @@ export const SERVICES = {
   knowledge: "/api/knowledge",
   chat: "/api/chat",
   support: "/api/support",
+  p2p: "/api/p2p",
 };
 
 const STORE_KEY = "ff_session";
 
 export class ApiError extends Error {
-  constructor(status, message, code = null, requestId = null) {
+  constructor(status, message, code = null, requestId = null, body = {}) {
     super(message);
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    // Extra parts of the error body some pages use (P2P: details, and the CSV row list in errors).
+    this.details = body?.details ?? null;
+    this.errors = body?.errors ?? null;
   }
 }
 
@@ -106,7 +110,7 @@ async function readError(response) {
   if (!message && response.status >= 500) message = "The service is not reachable right now. Please try again.";
   if (!message) message = `Request failed (${response.status}).`;
   return new ApiError(response.status, message, body.code ?? null,
-    body.request_id ?? response.headers.get("x-request-id"));
+    body.request_id ?? response.headers.get("x-request-id"), body);
 }
 
 // ---------- sign in, refresh, sign out ----------
