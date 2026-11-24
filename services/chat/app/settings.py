@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     knowledge_timeout_s: float = 8.0
     support_url: str = "http://127.0.0.1:8004"
     support_timeout_s: float = 5.0
+    p2p_url: str = "http://127.0.0.1:8005"   # P2P's own address: /internal is not routed by the gateway
+    p2p_timeout_s: float = 5.0
     internal_service_key: SecretStr     # root .env, same value as Human Support: only Chat creates requests
     escalation_offer_hours: int = 24    # design: ESCALATION_OFFER_HOURS
     stream_word_delay_ms: int = 30      # /v1/chat/stream: pause between words of the checked answer
@@ -42,7 +44,8 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr
     groq_light_model: str = "openai/gpt-oss-20b"
     groq_heavy_model: str = "openai/gpt-oss-120b"
-    groq_timeout_s: float = 30.0
+    groq_timeout_s: float = 30.0          # heavy tier (generate)
+    groq_light_timeout_s: float = 10.0    # light tier (contextualize, classify, purchase extraction): then fallback
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = ""  # e.g. llama3.2:3b after `ollama pull`; empty = no local fallback
     prompt_version: str = "answer-v2"

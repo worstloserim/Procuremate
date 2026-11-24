@@ -139,6 +139,14 @@ td { padding: 10px 8px; border-bottom: 1px solid var(--line); vertical-align: to
 .escalation.sent { background: var(--info-soft); color: var(--info); }
 .escalation.done { background: var(--brand-soft); color: var(--brand); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.choices { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; white-space: normal; }
+/* P2P tickets (Batch P1.5) */
+.ticket { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; background: var(--card); }
+.ticket-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
+.notes { list-style: none; padding: 0; margin: 8px 0 0; }
+.notes li { padding: 6px 0; border-top: 1px dashed var(--line); font-size: 14px; white-space: pre-wrap; }
+.notes li small { display: block; color: var(--muted); font-size: 12px; }
+.notes li.work { background: var(--warn-soft); padding: 6px 8px; border-radius: 6px; margin-top: 4px; border-top: 0; }
 .ask { display: flex; gap: 10px; }
 .ask textarea { height: 48px; resize: none; }
 

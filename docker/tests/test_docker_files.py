@@ -209,6 +209,26 @@ def test_p2p_gets_the_service_key_and_the_identity_url():
     assert "INTERNAL_SERVICE_KEY" not in example
 
 
+def test_index_html_is_never_cached_but_hashed_assets_are():
+    # P1.5 bug E: after a rebuild the browser must load the new index.html (and so the new bundle)
+    conf = (ROOT / "docker" / "nginx" / "default.conf").read_text(encoding="utf-8")
+    root_block = conf[conf.index("location / {"):]
+    root_block = root_block[: root_block.index("}")]
+    assert 'add_header Cache-Control "no-cache";' in root_block and "try_files $uri /index.html;" in root_block
+    assets = conf[conf.index("location /assets/ {"):]
+    assert "expires 7d;" in assets[: assets.index("}")]
+
+
+def test_chat_reaches_p2p_directly_with_the_service_key():
+    # P1.5: the Request agent calls P2P's /internal APIs on the container name (the gateway blocks /internal)
+    example = (ROOT / "services" / "chat" / ".env.docker.example").read_text(encoding="utf-8")
+    assert "P2P_URL=http://p2p:8005" in example
+    assert "INTERNAL_SERVICE_KEY" not in example
+    assert COMPOSE["services"]["chat"]["environment"]["INTERNAL_SERVICE_KEY"].startswith("${INTERNAL_SERVICE_KEY")
+    native = (ROOT / "services" / "chat" / ".env.example").read_text(encoding="utf-8")
+    assert "P2P_URL=http://127.0.0.1:8005" in native
+
+
 def _powershell() -> str | None:
     return shutil.which("powershell.exe") or shutil.which("pwsh")
 

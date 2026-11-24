@@ -15,7 +15,7 @@ from app.db import SessionLocal
 from app.llm import usage
 from app.llm.embeddings import MemoryEmbedder, to_pgvector
 from app.llm.provider import AllModelsFailed, LLMClient
-from app.models import ConversationSummary, Message
+from app.models import ROLE_RANK, ConversationSummary, Message
 from app.pipeline.prompts import SUMMARY_SYSTEM
 from app.settings import get_settings
 
@@ -42,10 +42,19 @@ INSERT_SUMMARY = text(
 async def recent_turns(session: AsyncSession, conversation_id: uuid.UUID, limit: int) -> list[dict]:
     rows = (await session.scalars(
         select(Message).where(Message.conversation_id == conversation_id)
-        .order_by(Message.created_at.desc()).limit(limit)
+        .order_by(Message.created_at.desc(), ROLE_RANK.desc()).limit(limit)
     )).all()
     return [{"role": m.role, "content": m.content} for m in reversed(rows)
             if m.content != "[blocked message]"]
+
+
+async def open_p2p_step(session: AsyncSession, conversation_id: uuid.UUID) -> dict | None:
+    """The purchase step the bot left open on its LAST answer in this chat (c0005), or None.
+    Only the last answer counts: once the bot answered something else, the dialog is over."""
+    return await session.scalar(
+        select(Message.p2p_step).where(Message.conversation_id == conversation_id, Message.role == "assistant")
+        .order_by(Message.created_at.desc()).limit(1)
+    )
 
 
 async def latest_summary(session: AsyncSession, conversation_id: uuid.UUID) -> ConversationSummary | None:
@@ -118,7 +127,7 @@ async def _summarize(
             return
         new_messages = (await session.scalars(
             select(Message).where(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at).offset(covered)
+            .order_by(Message.created_at, ROLE_RANK).offset(covered)
         )).all()
         transcript = "\n".join(f"{m.role}: {m.content[:600]}" for m in new_messages)
         earlier = f"Earlier summary:\n{previous.content}\n\n" if previous else ""

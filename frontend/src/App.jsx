@@ -11,10 +11,12 @@ import Retention from "./pages/Retention.jsx";
 import Account from "./pages/Account.jsx";
 import DataAdmin from "./pages/DataAdmin.jsx";
 import MyProjects from "./pages/MyProjects.jsx";
+import MyRequests from "./pages/MyRequests.jsx";
+import P2PTickets from "./pages/P2PTickets.jsx";
 
 const PAGES = {
-  chat: Chat, desk: SupportDesk, documents: Documents, users: Users, retention: Retention,
-  dataadmin: DataAdmin, myprojects: MyProjects, account: Account,
+  chat: Chat, myrequests: MyRequests, desk: SupportDesk, p2ptickets: P2PTickets, documents: Documents,
+  users: Users, retention: Retention, dataadmin: DataAdmin, myprojects: MyProjects, account: Account,
 };
 
 export default function App() {

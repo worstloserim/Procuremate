@@ -2,6 +2,7 @@
 from app.cache.answer_cache import AnswerCache, NoopCache, RedisAnswerCache
 from app.clients.identity import IdentityClient
 from app.clients.knowledge import KnowledgeClient
+from app.clients.p2p import P2PClient
 from app.clients.support import SupportClient
 from app.llm.embeddings import MemoryEmbedder
 from app.llm.provider import LLMClient
@@ -25,6 +26,6 @@ llm = LLMClient(guard)  # the same guard rules run inside the model-call middlew
 embedder = MemoryEmbedder()
 pipeline = ChatPipeline(
     settings=settings, llm=llm, knowledge=KnowledgeClient(), cache=cache, guard=guard,
-    identity=IdentityClient(),
+    identity=IdentityClient(), p2p=P2PClient(),
 )  # the graph is built once, at start-up (design)
 support = SupportClient()  # Human Support (handoffs)

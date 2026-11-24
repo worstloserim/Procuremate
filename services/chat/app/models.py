@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (TIMESTAMP, BigInteger, Boolean, ForeignKey, Identity, Integer, Numeric, String, Text,
-                        text)
+                        case, text)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -57,7 +57,15 @@ class Message(Base):
     escalation_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     handoff_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     handoff_status: Mapped[str | None] = mapped_column(String(20))
+    # P2P purchase dialog (c0005): the open step, slots, item choices and reply buttons ("actions").
+    # Set on the assistant message; the next message of the chat continues from it. NULL = no open step.
+    p2p_step: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+
+
+# Tie-break for every ORDER BY on messages (P1.5 bug E): rows with the same created_at keep the turn order,
+# the question before the answer before a support reply.
+ROLE_RANK = case({"user": 0, "assistant": 1}, value=Message.role, else_=2)
 
 
 class ConversationSummary(Base):

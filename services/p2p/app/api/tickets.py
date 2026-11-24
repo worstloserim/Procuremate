@@ -1,7 +1,7 @@
 """Ticket APIs for finance agents and procurement (docs/P2P_DESIGN.md sections 2, 5, 8, 12; Batch P1.4).
 
 Roles (deny by default):
-  finance_support_agent   every P2P ticket: list, detail, work and customer notes, reassign
+  finance_support_agent   every P2P ticket: list, detail, work and customer notes, reassign (+ GET /tickets/agents)
   procurement             procurement (PT) tickets only: list, detail, work notes
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
@@ -11,13 +11,14 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query
 from ff_auth import AuthError, UserPrincipal
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.master_data import get_identity
 from app.clients.identity import IdentityClient
 from app.core.auth import auth
 from app.db import get_session
-from app.models import Ticket
+from app.models import FinanceAgent, Ticket
 from app.tickets import views as V
 from app.tools import ticket as T
 from app.tools.errors import PurchaseError, commit_or_keep
@@ -64,6 +65,22 @@ async def list_tickets(ticket_type: Literal["rt", "procurement"] | None = Query(
     tickets = await V.list_tickets(session, ticket_type=ticket_type, status=status,
                                    agent_id=user.user_id if mine else None, include_closed=include_closed)
     return {"tickets": tickets}
+
+
+@router.get("/agents")
+async def reassign_choices(user: UserPrincipal = Depends(agent_only),
+                           session: AsyncSession = Depends(get_session),
+                           identity: IdentityClient = Depends(get_identity)) -> dict:
+    """Who a ticket can be reassigned to (Batch P1.5): active finance agents with the P2P skill whose
+    finance_support_agent role Identity still confirms. Identity down -> 503 (fail closed): a list we cannot
+    check is not offered. The reassign itself is checked again in T.reassign. Read only: no outbox event."""
+    people = {p["id"]: p for p in await identity.finance_agents()}   # IdentityUnavailable -> 503
+    agents = (await session.scalars(select(FinanceAgent).where(FinanceAgent.status == "active",
+                                                               FinanceAgent.p2p_skill.is_(True))
+                                    .order_by(FinanceAgent.created_at))).all()
+    return {"agents": [{"user_id": str(a.user_id), "full_name": people[str(a.user_id)]["full_name"],
+                        "email": people[str(a.user_id)]["email"]}
+                       for a in agents if str(a.user_id) in people]}
 
 
 @router.get("/{number}")

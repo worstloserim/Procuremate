@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import SessionLocal, engine
 from app.events.publisher import publish
 from app.llm import usage
-from app.models import Conversation, ConversationSummary, Message, MessageFeedback, OutboxEvent
+from app.models import ROLE_RANK, Conversation, ConversationSummary, Message, MessageFeedback, OutboxEvent
 from app.settings import get_settings
 
 log = logging.getLogger("chat.jobs")
@@ -45,7 +45,7 @@ async def archive_inactive(session: AsyncSession, now: datetime, *, dry_run: boo
 
 async def _export(session: AsyncSession, conversation: Conversation) -> dict:
     messages = (await session.scalars(
-        select(Message).where(Message.conversation_id == conversation.id).order_by(Message.created_at)
+        select(Message).where(Message.conversation_id == conversation.id).order_by(Message.created_at, ROLE_RANK)
     )).all()
     summaries = (await session.scalars(
         select(ConversationSummary).where(ConversationSummary.conversation_id == conversation.id)

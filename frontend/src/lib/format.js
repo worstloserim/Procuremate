@@ -46,7 +46,16 @@ export function messageToItem(m) {
     feedback: m.feedback,
     request_id: m.request_id,
     escalation: m.escalation,
+    actions: m.actions || [],
   };
+}
+
+/** Reply buttons are shown only on the newest answer of the chat (an older step is no longer open). */
+export function actionsFor(items, index) {
+  const item = items[index];
+  if (!item || item.kind !== "answer" || !item.actions?.length) return [];
+  const newerAnswer = items.slice(index + 1).some((i) => i.kind === "answer" || i.kind === "user");
+  return newerAnswer ? [] : item.actions;
 }
 
 /** True while a question is with finance support (then the chat reloads to fetch the reply). */

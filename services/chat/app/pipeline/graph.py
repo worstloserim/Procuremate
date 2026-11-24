@@ -1,9 +1,16 @@
 """The question pipeline as one LangGraph run per question (design: Chat > Pipeline).
 
-input_guard -> contextualize -> classify -> cache_lookup
+input_guard -> classify -> contextualize -> cache_lookup
    -> (hit)  cache_validate -> respond
    -> (miss) retrieve -> evidence_check -> generate -> output_validate -> cache_store -> respond
 Any step can end early with a status; the respond node turns a status into a message.
+classify reads the ORIGINAL message (last 2 turns as context); contextualize (the rewrite for search and the cache
+key) runs only for finance questions (P1.5 fixes D1 and D5: right intent, one model call less elsewhere).
+
+P2P Request agent (Batch P1.5, docs/P2P_DESIGN.md section 10), never cached:
+   input_guard -(open purchase step)-> purchase -> respond   (or, when the employee changed the topic,
+                                                              purchase -> classify -> ... as above)
+   classify: purchase_request -> purchase | ticket_status -> p2p_status | my_projects -> p2p_projects
 """
 import json
 import logging
@@ -17,10 +24,12 @@ from langgraph.graph import END, START, StateGraph
 from app.cache.answer_cache import AnswerCache, cache_key
 from app.clients.identity import IdentityClient
 from app.clients.knowledge import KnowledgeClient, KnowledgeUnavailable
+from app.clients.p2p import P2PClient
 from app.llm import usage
 from app.llm.provider import AllModelsFailed, LLMClient
 from app.pipeline.guards import InputGuard
 from app.pipeline import steps
+from app.pipeline.p2p_agent import RequestAgent
 from app.pipeline.prompts import ANSWER_SYSTEM, INTENT_SYSTEM, REWRITE_SYSTEM, build_context
 from app.pipeline.validate import validate_answer
 from app.settings import Settings
@@ -37,7 +46,11 @@ MESSAGES = {
                    "version yet, so please contact the finance team directly.",
     "SERVICE_ERROR": "The assistant is temporarily unavailable. Please try again in a minute.",
 }
-INTENTS = {"finance_question", "greeting", "about_me", "out_of_scope", "unsafe", "needs_human"}
+INTENTS = {"finance_question", "greeting", "about_me", "out_of_scope", "unsafe", "needs_human",
+           "purchase_request", "ticket_status", "my_projects"}
+P2P_NODES = {"purchase_request": "purchase", "ticket_status": "p2p_status", "my_projects": "p2p_projects"}
+CLASSIFY_CONTEXT_TURNS = 2      # classify sees the last 2 messages as context (fix D1)
+CLASSIFY_CONTEXT_CHARS = 200
 ROLE_NAMES = {
     "employee": "Finance Employee", "finance_support_agent": "Finance Support Agent",
     "finance_admin": "Finance Administrator", "knowledge_admin": "Knowledge Administrator",
@@ -50,6 +63,7 @@ class ChatState(TypedDict, total=False):
     principal: UserPrincipal
     history: list[dict]
     memory: str
+    summary: str | None          # this chat's latest summary only (memory also holds other chats)
     clean_question: str
     standalone_question: str
     intent_label: str
@@ -71,6 +85,12 @@ class ChatState(TypedDict, total=False):
     generate_tokens: int | None   # exact total tokens of the generate call (saved by a later cache hit)
     generate_cost: float | None
     from_cache: bool
+    # P2P Request agent (c0005 messages.p2p_step)
+    p2p_step: dict | None        # in: the open purchase step from the chat's last answer
+    p2p_next: dict | None        # out: the step to save on this answer (None = no open step)
+    p2p_left: bool               # the employee changed the topic: continue the normal way
+    actions: list[dict]          # reply buttons [{label, reply}]
+    fixed_answer: bool           # respond keeps this answer (P2P text) even when the status is not ANSWERED
 
 
 def _citation(n: int, source: dict) -> dict:
@@ -89,9 +109,11 @@ class ChatPipeline:
     def __init__(
         self, *, settings: Settings, llm: LLMClient, knowledge: KnowledgeClient,
         cache: AnswerCache, guard: InputGuard, identity: IdentityClient | None = None,
+        p2p: P2PClient | None = None,
     ) -> None:
         self.s, self.llm, self.knowledge, self.cache, self.guard = settings, llm, knowledge, cache, guard
         self.identity = identity
+        self.agent = RequestAgent(llm, p2p)
         self.graph = self._build()
 
     # ---------- nodes ----------
@@ -126,11 +148,17 @@ class ChatPipeline:
         return {"standalone_question": rewritten}
 
     async def classify(self, state: ChatState) -> dict:
+        """Intent of the employee's ORIGINAL message (fix D1): a rewrite may add context but must never turn
+        "I need 2 laptops" into a policy question. The last turns are given as context only."""
+        question = state["clean_question"]
+        recent = "\n".join(f"{m['role']}: {' '.join(str(m['content']).split())[:CLASSIFY_CONTEXT_CHARS]}"
+                           for m in (state.get("history") or [])[-CLASSIFY_CONTEXT_TURNS:])
+        system = INTENT_SYSTEM + (f"\n\nEarlier in this chat (context only; classify the latest message):\n{recent}"
+                                  if recent else "")
         try:
             result = await self.llm.complete(
-                [{"role": "system", "content": INTENT_SYSTEM},
-                 {"role": "user", "content": state["standalone_question"]}],
-                tier="light", json_mode=True, max_tokens=400, user_input=state["standalone_question"],
+                [{"role": "system", "content": system}, {"role": "user", "content": question}],
+                tier="light", json_mode=True, max_tokens=400, user_input=question,
             )
         except AllModelsFailed:
             return {"status": "SERVICE_ERROR", "reason": "LLM_UNAVAILABLE"}
@@ -165,6 +193,19 @@ class ChatPipeline:
                   "You can see answers only from finance documents shared with these roles.")
         return {"status": "ANSWERED", "answer": answer, "citations": [], "from_cache": False,
                 "model": "profile"}
+
+    # ---------- P2P Request agent (app/pipeline/p2p_agent.py) ----------
+    async def purchase(self, state: ChatState) -> dict:
+        """New purchase request, or the employee's answer to the open purchase step. The AI step gets the same
+        context as contextualize: recent turns of this chat and its summary (plus the current slots)."""
+        return await self.agent.purchase(state["principal"], state["clean_question"], state.get("p2p_step"),
+                                         history=state.get("history"), summary=state.get("summary"))
+
+    async def p2p_status(self, state: ChatState) -> dict:
+        return await self.agent.status(state["principal"], state["clean_question"])
+
+    async def p2p_projects(self, state: ChatState) -> dict:
+        return await self.agent.projects(state["principal"])
 
     async def cache_lookup(self, state: ChatState) -> dict:
         if not (self.s.cache_enabled and state.get("cacheable")):
@@ -251,7 +292,7 @@ class ChatPipeline:
 
     async def respond(self, state: ChatState) -> dict:
         status = state.get("status") or "SERVICE_ERROR"
-        if status != "ANSWERED":
+        if status != "ANSWERED" and not state.get("fixed_answer"):
             return {"status": status, "answer": MESSAGES[status], "citations": []}
         return {"status": status}
 
@@ -274,23 +315,41 @@ class ChatPipeline:
         return run
 
     @staticmethod
+    def _after_classify(state: ChatState) -> str:
+        if state.get("status"):
+            return "respond"
+        label = state.get("intent_label")
+        if label == "about_me":
+            return "about_me"
+        return P2P_NODES.get(label, "contextualize")
+
+    @staticmethod
     def _stop_or(next_node: str):
         return lambda state: "respond" if state.get("status") else next_node
 
     def _build(self):
         g = StateGraph(ChatState)
-        for name in ["input_guard", "contextualize", "classify", "about_me", "cache_lookup", "cache_validate",
-                     "retrieve", "evidence_check", "generate", "output_validate", "cache_store", "respond"]:
+        for name in ["input_guard", "contextualize", "classify", "about_me", "purchase", "p2p_status",
+                     "p2p_projects", "cache_lookup", "cache_validate", "retrieve", "evidence_check", "generate",
+                     "output_validate", "cache_store", "respond"]:
             g.add_node(name, self._timed(name, getattr(self, name)))
         g.add_edge(START, "input_guard")
-        g.add_conditional_edges("input_guard", self._stop_or("contextualize"), ["contextualize", "respond"])
-        g.add_edge("contextualize", "classify")
         g.add_conditional_edges(
-            "classify",
-            lambda s: "respond" if s.get("status") else ("about_me" if s.get("intent_label") == "about_me" else "cache_lookup"),
-            ["about_me", "cache_lookup", "respond"],
+            "input_guard",
+            lambda s: "respond" if s.get("status") else ("purchase" if s.get("p2p_step") else "classify"),
+            ["purchase", "classify", "respond"],
         )
+        g.add_conditional_edges("classify", self._after_classify,
+                                ["about_me", "purchase", "p2p_status", "p2p_projects", "contextualize", "respond"])
+        g.add_edge("contextualize", "cache_lookup")   # the rewrite is needed only for search and the cache key
         g.add_edge("about_me", "respond")
+        g.add_conditional_edges(   # p2p_left: the employee asked something else, answer it the normal way
+            "purchase",
+            lambda s: "respond" if s.get("status") else ("classify" if s.get("p2p_left") else "respond"),
+            ["classify", "respond"],
+        )
+        g.add_edge("p2p_status", "respond")
+        g.add_edge("p2p_projects", "respond")
         g.add_conditional_edges(
             "cache_lookup", lambda s: "cache_validate" if s.get("cached") else "retrieve",
             ["cache_validate", "retrieve"],
@@ -306,9 +365,9 @@ class ChatPipeline:
 
     async def run(
         self, principal: UserPrincipal, question: str, *, history: list[dict] | None = None,
-        memory: str = "",
+        memory: str = "", p2p_step: dict | None = None, summary: str | None = None,
     ) -> ChatState:
         return await self.graph.ainvoke({
             "question": question, "principal": principal, "history": history or [],
-            "memory": memory, "from_cache": False,
+            "memory": memory, "from_cache": False, "p2p_step": p2p_step, "summary": summary,
         })

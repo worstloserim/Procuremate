@@ -6,6 +6,7 @@ Every call goes through ONE middleware chain (docs/P2P_DESIGN.md section 10 "Mid
   1. input guard      the employee's text (user_input) must pass the existing guard rules
   2. PII masking      the same text is masked with the existing guard's PII rules
   3. retry/fallback   the existing chain of models, one attempt each, next model on failure
+                      (a light-tier Groq attempt that takes longer than GROQ_LIGHT_TIMEOUT_S counts as a failure)
      for each model:
   4. model call       Groq or Ollama
   5. token+cost log   exact tokens from the provider's usage data -> llm_usage row (app/llm/usage.py)
@@ -15,6 +16,7 @@ Steps 1-2 only touch the text the caller marks as user_input, never system promp
 The pipeline already guards and masks that text, so today they change nothing; they are the one place
 future agents (P2P) get the same protection.
 """
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -145,11 +147,15 @@ class LLMClient:
     ) -> LLMResult:
         self._input_guard(user_input)                       # 1
         messages = self._mask_pii(messages, user_input)     # 2
+        # Light-tier requests (contextualize, classify, purchase extraction) give each Groq attempt at most
+        # GROQ_LIGHT_TIMEOUT_S, then the fallback runs; heavy-tier requests keep the client's GROQ_TIMEOUT_S.
+        limit = self._settings.groq_light_timeout_s if tier == "light" else None
         for provider, model in self._chain(tier):           # 3 fallback
             start = time.perf_counter()
             try:                                            # 4 model call
                 if provider == "groq":
-                    text, used = await self._call_groq(model, messages, json_mode, max_tokens)
+                    text, used = await asyncio.wait_for(self._call_groq(model, messages, json_mode, max_tokens),
+                                                        timeout=limit)
                 else:
                     text, used = await self._call_ollama(model, messages, json_mode, max_tokens)
             except Exception as error:  # timeouts, rate limits, 5xx, bad key: try the next one

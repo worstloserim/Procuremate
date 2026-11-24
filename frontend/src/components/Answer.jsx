@@ -4,7 +4,7 @@ import { HANDOFF_LABELS, citationText, splitMarkers, statusTone } from "../lib/f
 import ErrorNote from "./ErrorNote.jsx";
 
 /** One assistant answer: text with [S#] markers, status pills, feedback, escalation offer, sources. */
-export default function Answer({ answer, onEscalated }) {
+export default function Answer({ answer, actions = [], onAction, onEscalated }) {
   const [feedback, setFeedback] = useState(answer.feedback ?? null);
 
   async function rate(rating) {
@@ -41,6 +41,16 @@ export default function Answer({ answer, onEscalated }) {
           </span>
         )}
       </div>
+      {actions.length > 0 && onAction && (
+        // Purchase request choices (P2P): a button just sends its reply as the next chat message.
+        <div className="choices">
+          {actions.map((a) => (
+            <button key={a.reply} type="button" className="ghost small" onClick={() => onAction(a.reply)}>
+              {a.label}
+            </button>
+          ))}
+        </div>
+      )}
       {answer.escalation && <Escalation offer={answer.escalation} onEscalated={onEscalated} />}
       {answer.citations?.length > 0 && (
         <ul className="cites">

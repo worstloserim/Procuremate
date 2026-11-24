@@ -296,6 +296,33 @@ async def check_request_codes(session: AsyncSession, identity: IdentityClient, r
             "budget_ok": None if budget is None else budget.ok, "text": text}
 
 
+# ---------------------------------------------------------------- stage 1: change the delivery address
+DELIVERY = {"delivery_location": F.Field(F.text(300), required=True)}
+CHANGEABLE = ("draft", "codes_ok", "on_hold_budget")
+
+
+async def change_delivery(session: AsyncSession, identity: IdentityClient, requester_id: uuid.UUID,
+                          requisition_id: uuid.UUID, raw: dict) -> dict:
+    """The requester changes the delivery address until the RT ticket is raised (P1.5 fix, section 4 stage 1).
+    Same field rule as stage 1. The audit event names the field, never the address (it can be a home address);
+    the address is never logged either. Codes and status stay as they are."""
+    req = await _own(session, requester_id, requisition_id)
+    if req.status == "submitted":
+        raise PurchaseError(409, "already_submitted", "This request is already raised as a ticket; finance support "
+                                                      "will update the address on the ticket.")
+    if req.status not in CHANGEABLE:
+        raise PurchaseError(409, "conflict", "The delivery address of this request cannot be changed.")
+    values = _clean(DELIVERY, raw)
+    await _requester(session, identity, requester_id)
+    if values["delivery_location"] != req.delivery_location:
+        req.delivery_location, req.updated_at = values["delivery_location"], _now()
+        publish(session, "p2p.request_updated", requisition_id=str(req.id), requester_id=str(requester_id),
+                field="delivery_location")
+        log.info("request_updated", extra={"field": "delivery_location"})
+    await session.flush()
+    return {**await request_view(session, req), "text": f"Delivery address updated to {req.delivery_location}."}
+
+
 # ---------------------------------------------------------------- stage 4: raise the tickets
 async def _ticket_answer(session: AsyncSession, req: Requisition, created: bool) -> dict:
     tickets = {t.ticket_type: t for t in (await session.scalars(

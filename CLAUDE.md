@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 87, Knowledge 34, Chat 62, Human Support 6, P2P 160, ff_auth 10, Docker files 45
-(`docker\tests`), frontend 29.
+Tests today: Identity 87, Knowledge 34, Chat 211, Human Support 6, P2P 171, ff_auth 10, Docker files 47
+(`docker\tests`), frontend 36.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -205,7 +205,36 @@ Tests today: Identity 87, Knowledge 34, Chat 62, Human Support 6, P2P 160, ff_au
   through `commit_or_keep`. Customer notes are stored with email_status 'queued'; the mail
   batch sends them. Traces: estimate_shown, ticket_assigned, ticket_reassigned.
 
+- Done in P1.5: Request agent in the Chat graph (DESIGN.md 6.7): intents purchase_request,
+  ticket_status, my_projects; nodes purchase, p2p_status, p2p_projects (`app/pipeline/p2p_agent.py`);
+  the one AI step `app/pipeline/p2p_extract.py` (ChatPromptTemplate + PydanticOutputParser around
+  provider.complete(json_mode), one retry, owner decision 24 Nov); `app/clients/p2p.py` calls P2P
+  directly on P2P_URL (token + X-Service-Key on /internal + X-Request-ID). The open step lives in
+  messages.p2p_step (Chat migration c0005), never in LangGraph; replies carry `actions` buttons.
+  P2P GET /tickets/agents (finance_support_agent; Identity down = 503) for the Reassign list.
+  Frontend: `pages/MyRequests.jsx` (everyone), `pages/P2PTickets.jsx` (agents: all tickets, notes,
+  reassign; procurement: PT tickets, work notes), helpers `lib/p2p.js`, chat reply buttons.
+  Manual-test fixes: word search with simple singulars in /internal/items/search; delivery address
+  change at any step before the ticket (intent change_address, PATCH /internal/requests/{id}/delivery,
+  event p2p.request_updated without the address); the AI step gets the chat summary, last 6 messages
+  and current slots as context. Second round: classify runs first on the ORIGINAL message (last 2
+  turns as context) and contextualize only for finance questions; Hinglish dates/quantities in the
+  prompt plus fallbacks in `app/pipeline/hinglish.py`; purchase facts never mean "other"; delivery-time
+  side questions answered from P2P lead time; lead-time warning step confirm_date; button replies
+  skip the model. D6: extraction fills fields only from the latest message; codes win over an
+  address; same address = no-op. D7: GROQ_LIGHT_TIMEOUT_S (default 10 s) per light-tier Groq
+  attempt, then fallback; heavy tier keeps GROQ_TIMEOUT_S (30 s). Bug E: confirm_date replies
+  (button, readable date, later words, keep words with a negation guard, then extraction; never the
+  same warning twice; codes kept and checked after the estimate); messages ordered by created_at then
+  role (question saved with the request's arrival time); nginx sends index.html with no-cache.
+  Round 2: F (a later/new date in need_codes or need_confirm reopens the date; new estimate under a
+  new request id; codes kept and re-checked), G (status question at any open step: status answer +
+  one line with the open question, dialog kept; intent "status" + code words), E2b ("N tk/tak",
+  ordinals only with by/till/until/before or a month; "5th floor" is never a date).
+  Not in P1.5: partner approve/reject and the Approvals tab (stage 5).
+
 ## P2P open items for later batches
+- Unsubmitted P2P draft requisitions (cancelled or superseded) need a cleanup or expiry rule later.
 - Customer note emails (requester, manager in CC), the partner shortfall email and the finance
   support notice for on_hold_budget are recorded but not sent until mail is database-backed (P2).
 - At approval time P2P must re-check through GET /internal/users/{id}/hierarchy that the

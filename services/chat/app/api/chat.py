@@ -22,7 +22,7 @@ from app.core.auth import auth
 from app.db import SessionLocal, get_session
 from app.events.publisher import publish
 from app.llm import usage
-from app.models import Conversation, ConversationSummary, Message, MessageFeedback
+from app.models import ROLE_RANK, Conversation, ConversationSummary, Message, MessageFeedback
 
 router = APIRouter(tags=["chat"])
 log = logging.getLogger("chat.api")
@@ -64,12 +64,26 @@ async def _prepare(session: AsyncSession, body: ChatRequest, user: UserPrincipal
     history, memory_text = await memory.build_memory(
         session, user.user_id, conversation.id, wiring.guard.mask_pii(body.message), wiring.embedder
     )
-    return conversation, history, memory_text
+    p2p_step, summary = None, None
+    if body.conversation_id:
+        p2p_step = await memory.open_p2p_step(session, conversation.id)
+        latest = await memory.latest_summary(session, conversation.id)
+        summary = latest.content if latest else None   # the purchase step's context (DESIGN.md 6.7)
+    return conversation, history, memory_text, p2p_step, summary
+
+
+def _next_p2p_step(result: dict) -> dict | None:
+    """The purchase step to save on this answer. A blocked message keeps the open step (the employee can
+    answer again); every other answer saves what the Request agent returned (None = no open step)."""
+    if result.get("status") == "BLOCKED_INPUT":
+        return result.get("p2p_step")
+    return result.get("p2p_next")
 
 
 async def _save_answer(session: AsyncSession, conversation: Conversation, user: UserPrincipal, result: dict,
-                       started: float, request_id: str, memory_text: str) -> dict:
-    """Save question and answer, write the events, and build the reply (same for /v1/chat and the stream)."""
+                       started: float, request_id: str, memory_text: str, received_at: datetime) -> dict:
+    """Save question and answer, write the events, and build the reply (same for /v1/chat and the stream).
+    The question keeps the time the request arrived; the answer gets now(), so the turn order is stable."""
     latency = round((time.perf_counter() - started) * 1000)
     now = datetime.now(timezone.utc)
     offer_reason = escalation.escalation_reason(result)
@@ -78,7 +92,7 @@ async def _save_answer(session: AsyncSession, conversation: Conversation, user: 
     session.add(Message(
         conversation_id=conversation.id, user_id=user.user_id, role="user",
         content=result.get("clean_question") or "[blocked message]",  # masked text only, never raw secrets
-        request_id=request_id,
+        request_id=request_id, created_at=received_at,
     ))
     answer = Message(
         conversation_id=conversation.id, user_id=user.user_id, role="assistant",
@@ -90,6 +104,8 @@ async def _save_answer(session: AsyncSession, conversation: Conversation, user: 
         escalation_reason=offer_reason,
         escalation_expires_at=escalation.offer_expires(now, wiring.settings.escalation_offer_hours)
         if offer_reason else None,
+        p2p_step=_next_p2p_step(result),
+        created_at=max(now, received_at),   # same clock as the question, never before it
     )
     session.add(answer)
     conversation.last_message_at = now
@@ -117,7 +133,13 @@ async def _save_answer(session: AsyncSession, conversation: Conversation, user: 
         "used_memory": bool(memory_text),
         "latency_ms": latency,
         "request_id": request_id,
+        "actions": _actions(answer),
     }
+
+
+def _actions(m: Message) -> list[dict]:
+    """Reply buttons of an open purchase step ([{label, reply}]); clicking one sends `reply` as the next message."""
+    return (m.p2p_step or {}).get("actions") or []
 
 
 @router.post("/v1/chat")
@@ -127,12 +149,14 @@ async def chat(
     user: UserPrincipal = Depends(auth.current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    started = time.perf_counter()
+    started, received_at = time.perf_counter(), datetime.now(timezone.utc)
     request_id, role = get_request_id(), usage.role_group(user)
     async with usage.context(user.user_id, role, request_id):
-        conversation, history, memory_text = await _prepare(session, body, user)
-        result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text)
-        reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text)
+        conversation, history, memory_text, p2p_step, summary = await _prepare(session, body, user)
+        result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text,
+                                           p2p_step=p2p_step, summary=summary)
+        reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text,
+                                   received_at)
     # after the reply is sent: a new summary every SUMMARY_EVERY_MESSAGES messages
     background.add_task(memory.summarize_if_needed, conversation.id, user.user_id, wiring.llm, wiring.embedder,
                         role=role, request_id=request_id)
@@ -161,14 +185,18 @@ async def chat_stream(body: ChatRequest, user: UserPrincipal = Depends(auth.curr
     after_reply = BackgroundTasks()
     delay = wiring.settings.stream_word_delay_ms / 1000
 
+    received_at = datetime.now(timezone.utc)    # when the request arrived: the question's time
+
     async def events():
         started = time.perf_counter()
         try:
             async with usage.context(user.user_id, role, request_id), SessionLocal() as session:
-                conversation, history, memory_text = await _prepare(session, body, user)
+                conversation, history, memory_text, p2p_step, summary = await _prepare(session, body, user)
                 yield _sse({"type": "started", "conversation_id": str(conversation.id), "request_id": request_id})
-                result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text)
-                reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text)
+                result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text,
+                                                   p2p_step=p2p_step, summary=summary)
+                reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text,
+                                           received_at)
             after_reply.add_task(memory.summarize_if_needed, conversation.id, user.user_id,
                                  wiring.llm, wiring.embedder, role=role, request_id=request_id)
             for piece in _pieces(reply["answer"]):
@@ -306,12 +334,12 @@ async def conversation_messages(
         select(Message, MessageFeedback.rating)
         .outerjoin(MessageFeedback, (MessageFeedback.message_id == Message.id)
                    & (MessageFeedback.user_id == user.user_id))
-        .where(Message.conversation_id == conversation_id).order_by(Message.created_at)
+        .where(Message.conversation_id == conversation_id).order_by(Message.created_at, ROLE_RANK)
     )).all()
     return {"conversation_id": str(conversation.id), "status": conversation.status, "messages": [
         {"message_id": str(m.id), "role": m.role, "content": m.content, "status": m.status,
          "citations": m.citations, "from_cache": m.from_cache, "feedback": rating,
-         "request_id": m.request_id, "escalation": _escalation_view(m),
+         "request_id": m.request_id, "escalation": _escalation_view(m), "actions": _actions(m),
          "created_at": m.created_at.isoformat()}
         for m, rating in rows
     ]}

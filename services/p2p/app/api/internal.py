@@ -7,9 +7,11 @@ token, never a value from the body. The gateway never routes /internal (docker/n
   GET  /internal/items/search?q=               catalogue match (active items only)
   POST /internal/requests/estimate             stage 1 (201 new, 200 same request_id again)
   POST /internal/requests/{id}/codes           stages 2 and 3
+  PATCH /internal/requests/{id}/delivery       stage 1 later: new delivery address until the ticket is raised
   POST /internal/requests/{id}/confirm         stage 4 (201 raised, 200 already raised)
 """
 import hmac
+import re
 import uuid
 from datetime import date
 from decimal import Decimal
@@ -17,7 +19,7 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from ff_auth import UserPrincipal
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.master_data import get_identity
@@ -62,13 +64,34 @@ def _like(q: str) -> str:
     return f"%{escaped}%"
 
 
+def word_forms(word: str) -> set[str]:
+    """A word and its simple singular: "laptops" -> laptop, "boxes" -> box/boxe, "repairs" -> repair."""
+    forms = {word}
+    if len(word) > 3 and word.endswith("es"):
+        forms.add(word[:-2])
+    if len(word) > 2 and word.endswith("s"):
+        forms.add(word[:-1])
+    return forms
+
+
+def query_words(q: str) -> list[str]:
+    """Words of the search, lower case; one-letter words ("a", "2") are ignored unless nothing else is left."""
+    words = [w.lower() for w in re.split(r"\s+", q.strip()) if w]
+    longer = [w for w in words if len(w) >= 2]
+    return longer or words
+
+
 @router.get("/items/search")
 async def search_items(q: str = Query(min_length=2, max_length=100),
                        user: UserPrincipal = Depends(auth.current_user),
                        session: AsyncSession = Depends(get_session)) -> dict:
     """The Request agent turns the requester's words into a search; the item must exist (section 9).
-    Lead time answers "how long will it take" (section 3)."""
-    pattern = _like(q)
+    Lead time answers "how long will it take" (section 3).
+    Word match (P1.5 fix): every word of q, or its simple singular form, must appear in the item code, name or
+    description, so "laptops" finds "Laptop" and "dell laptops" finds "Laptop Dell 5440"."""
+    fields = (Item.item_code, Item.name, Item.description)
+    per_word = [or_(*[f.ilike(_like(form), escape="\\") for form in word_forms(word) for f in fields])
+                for word in query_words(q)]
     vendors = (select(VendorItem.item_id, func.count().label("vendors"),
                       func.min(VendorItem.lead_time_days).label("lead_min"),
                       func.max(VendorItem.lead_time_days).label("lead_max"))
@@ -78,9 +101,7 @@ async def search_items(q: str = Query(min_length=2, max_length=100),
     rows = await session.execute(
         select(Item, vendors.c.vendors, vendors.c.lead_min, vendors.c.lead_max)
         .outerjoin(vendors, vendors.c.item_id == Item.id)
-        .where(Item.status == "active",
-               or_(Item.item_code.ilike(pattern, escape="\\"), Item.name.ilike(pattern, escape="\\"),
-                   Item.description.ilike(pattern, escape="\\")))
+        .where(Item.status == "active", and_(*per_word))
         .order_by(Item.name, Item.item_code).limit(SEARCH_LIMIT))
     return {"items": [{"item_code": i.item_code, "name": i.name, "description": i.description, "unit": i.unit,
                        "category": i.category, "item_type": i.item_type, "active_vendors": n or 0,
@@ -105,6 +126,20 @@ async def codes(requisition_id: uuid.UUID, body: CodesBody, user: UserPrincipal 
                 identity: IdentityClient = Depends(get_identity)) -> dict:
     return await commit_or_keep(session, P.check_request_codes(session, identity, user.user_id, requisition_id,
                                                                body.model_dump()))
+
+
+class DeliveryBody(Body):
+    delivery_location: str
+
+
+@router.patch("/requests/{requisition_id}/delivery")
+async def change_delivery(requisition_id: uuid.UUID, body: DeliveryBody,
+                          user: UserPrincipal = Depends(auth.current_user),
+                          session: AsyncSession = Depends(get_session),
+                          identity: IdentityClient = Depends(get_identity)) -> dict:
+    """Stage 1, changed later: a new delivery address until the RT ticket is raised (P1.5)."""
+    return await commit_or_keep(session, P.change_delivery(session, identity, user.user_id, requisition_id,
+                                                           body.model_dump()))
 
 
 @router.post("/requests/{requisition_id}/confirm", status_code=201)

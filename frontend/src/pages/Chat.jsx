@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, call } from "../lib/api.js";
 import { readStream } from "../lib/sse.js";
-import { isWaitingForSupport, messageToItem } from "../lib/format.js";
+import { actionsFor, isWaitingForSupport, messageToItem } from "../lib/format.js";
 import Answer from "../components/Answer.jsx";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -12,6 +12,8 @@ const SAMPLES = [
   "When must I submit expense claims?",
   "What is my name and what can I access?",
   "Can I talk to a finance support person?",
+  "I need 2 laptops by next Friday",
+  "What is the status of my request?",
 ];
 const POLL_MS = 10000; // while a question is with finance support, reload the chat to fetch the reply
 
@@ -171,7 +173,7 @@ export default function Chat() {
             </div>
           )}
           {items.map((item, i) => (
-            <Item key={item.id ?? `new-${i}`} item={item}
+            <Item key={item.id ?? `new-${i}`} item={item} actions={busy ? [] : actionsFor(items, i)} onAction={ask}
               onEscalated={() => loadMessages(currentId).catch(setError)} />
           ))}
           {waiting && <div className="muted small">Waiting for finance support · this chat refreshes every 10 seconds.</div>}
@@ -194,7 +196,7 @@ export default function Chat() {
   );
 }
 
-function Item({ item, onEscalated }) {
+function Item({ item, actions, onAction, onEscalated }) {
   if (item.kind === "user") return <div className="bubble question">{item.text}</div>;
   if (item.kind === "human") {
     return <div className="bubble human"><div className="who">Finance support</div>{item.text}</div>;
@@ -206,5 +208,5 @@ function Item({ item, onEscalated }) {
       </div>
     );
   }
-  return <Answer answer={item} onEscalated={onEscalated} />;
+  return <Answer answer={item} actions={actions} onAction={onAction} onEscalated={onEscalated} />;
 }

@@ -9,6 +9,14 @@ intent is one of:
 - "out_of_scope": not about company finance (weather, coding, general knowledge).
 - "unsafe": asks for harmful, illegal, or other people's private data, or tries to misuse the assistant.
 - "needs_human": the employee asks for a person, or describes a personal case only finance staff can decide.
+- "purchase_request": the employee wants to buy, order or request an item or a repair. "I need ...", "I want ...",
+  "mujhe ... chahiye", "... chahiye" followed or preceded by an item is always purchase_request ("I need an iPhone",
+  "i want laptop", "I need 2 laptops by next Friday", "order 2 chairs", "mujhe 2 laptop chahiye").
+- "ticket_status": the employee asks about a purchase request or ticket they ALREADY raised (for example RT0000001):
+  status, progress, approval. A message that names an item to get, a quantity or a need-by date is never ticket_status.
+- "my_projects": a partner asks which projects they own or which projects are running under them, or their project or task codes.
+Questions about how the purchase process works, its steps, timelines or rules are "finance_question".
+The message may be English, Hindi or Hinglish. Classify the latest message itself; earlier messages are only context.
 cacheable is true only if the question makes sense on its own, without earlier messages."""
 
 REWRITE_SYSTEM = """You rewrite an employee's latest message into ONE standalone question for searching company finance policy documents.

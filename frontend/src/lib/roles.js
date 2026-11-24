@@ -17,7 +17,9 @@ export const ALL_ROLES = Object.keys(ROLE_NAMES);
 // roles: null = every signed-in user
 export const SCREENS = [
   { id: "chat", label: "Ask finance", roles: null },
+  { id: "myrequests", label: "My requests", roles: null },
   { id: "desk", label: "Support desk", roles: ["finance_support_agent"] },
+  { id: "p2ptickets", label: "P2P tickets", roles: ["finance_support_agent", "procurement"] },
   { id: "documents", label: "Documents", roles: ["knowledge_admin"] },
   { id: "users", label: "Users", roles: ["finance_admin"] },
   { id: "retention", label: "Retention", roles: ["finance_admin", "auditor"] },

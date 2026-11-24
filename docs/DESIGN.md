@@ -180,7 +180,7 @@ Embeddings call the `ollama` client's `embed()` directly (the same request LangC
 
 ## 6. Chat service (port 8003)
 
-**Tables:** `conversations`, `messages` (user, assistant and `human_agent` messages; escalation offer and handoff fields), `conversation_summaries` (with embedding), `message_feedback`, `outbox_events`.
+**Tables:** `conversations`, `messages` (user, assistant and `human_agent` messages; escalation offer and handoff fields; `p2p_step`, the open purchase step, 6.7), `conversation_summaries` (with embedding), `message_feedback`, `outbox_events`.
 
 ### 6.1 The question pipeline
 
@@ -189,9 +189,12 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 | Step | What it does | Can end with |
 | --- | --- | --- |
 | `input_guard` | Length limit (2000), blocks injection attempts and secrets, masks personal data | `BLOCKED_INPUT` |
-| `contextualize` | Rewrites a follow-up ("and in other cities?") into a full question, using recent turns (light model) | |
-| `classify` | Intent: finance question, greeting, about me, out of scope, unsafe, needs a person; also "cacheable" (light model) | `GREETING`, `OUT_OF_SCOPE`, `BLOCKED_INPUT`, `NEEDS_HUMAN` |
+| `classify` | Intent of the employee's ORIGINAL message, with the last 2 messages as context only: finance question, greeting, about me, purchase request, ticket status, my projects, out of scope, unsafe, needs a person; also "cacheable" (light model). Runs before the rewrite (P1.5: a rewrite once turned "I need 2 laptops" into a process question) | `GREETING`, `OUT_OF_SCOPE`, `BLOCKED_INPUT`, `NEEDS_HUMAN` |
+| `contextualize` | Finance questions only: rewrites a follow-up ("and in other cities?") into a full question for search and the cache key, using recent turns and memory (light model) | |
 | `about_me` | Answers "what is my name / what can I access" from Identity `/users/me`. Only what was asked | `ANSWERED` |
+| `purchase` | P2P Request agent (6.7): a new purchase request (intent `purchase_request`) or the answer to the open purchase step | `ANSWERED`, `NEEDS_HUMAN`, `SERVICE_ERROR` |
+| `p2p_status` | "What is the status of my request?" (intent `ticket_status`) from P2P `/my/tickets` | `ANSWERED`, `SERVICE_ERROR` |
+| `p2p_projects` | "Which projects are running under me?" (intent `my_projects`, partners only) from P2P `/my/projects` | `ANSWERED`, `SERVICE_ERROR` |
 | `cache_lookup` | Looks for a cached answer for this role group | |
 | `cache_validate` | Asks Knowledge whether the cited versions are still current and readable. If not, deletes the entry | `ANSWERED` (from cache) |
 | `retrieve` | Knowledge search, top 6 chunks | `SERVICE_ERROR` |
@@ -201,7 +204,7 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 | `cache_store` | Saves the answer for the role group | |
 | `respond` | Builds the reply for every status | |
 
-**Model fallback:** light model → heavy model → local Ollama model (if configured). A failed or empty reply moves to the next model.
+**Model fallback:** light model → heavy model → local Ollama model (if configured). A failed or empty reply moves to the next model. Light-tier requests (contextualize, classify, purchase extraction) give each Groq attempt at most `GROQ_LIGHT_TIMEOUT_S` (default 10 s) before the next model; heavy-tier requests keep `GROQ_TIMEOUT_S` (30 s).
 
 **Model-call middleware** (`app/llm/provider.py`, P2P_DESIGN section 10): every call goes through one chain: input guard → PII mask → retry/fallback → for each model: model call → token and cost log → output check. Guard and mask use the existing `InputGuard` and only touch the text the caller marks as `user_input` (the employee's question), never system prompts or document sources; the pipeline already guards and masks that text, so the chain changes nothing for today's calls. There is no backoff retry yet (one attempt per model, as before).
 
@@ -246,9 +249,30 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 - Only numbers the provider returns: Groq `usage.prompt_tokens / completion_tokens / total_tokens` and `prompt_tokens_details.cached_tokens` (missing → 0); Ollama chat `prompt_eval_count / eval_count`; Ollama embed `prompt_eval_count`. No usage → NULL, counted as `usage_missing`. Nothing is estimated.
 - One row per attempt, failed fallback attempts too (success false); an empty answer is a failed row that keeps its tokens.
 - Cost: `(prompt − cached) × input + cached × cached_input + completion × output`, prices in INR per 1M tokens from `LLM_PRICES_INR` (`cached_input` falls back to `input`; a model without a price gets cost NULL). Local Ollama models cost 0.
-- Steps: `contextualize`, `classify`, `generate`, `summarize`, `memory_embed`, `summary_embed`, `cache_hit` (Chat); `embed_query`, `embed_document` (Knowledge).
+- Steps: `contextualize`, `classify`, `generate`, `purchase`, `summarize`, `memory_embed`, `summary_embed`, `cache_hit` (Chat); `embed_query`, `embed_document` (Knowledge).
 - Rows are saved with the answer in the same commit (in a savepoint, so a usage problem never fails the answer); background work (summary, ingestion) has its own usage context and session.
 - `GET /admin/usage?from=&to=` (UTC days, both included, default today, at most 400 days): totals plus `by_day`, `by_step`, `by_model`, straight from the table. Chat adds Knowledge's own report as `knowledge` (or `"unavailable"`), because Chat cannot read Knowledge's database.
+
+### 6.7 P2P Request agent (Batch P1.5, P2P_DESIGN sections 4, 8, 9, 10)
+
+- Chat calls P2P directly on `P2P_URL` (default `http://127.0.0.1:8005`, Docker `http://p2p:8005`): the gateway blocks `/internal`. Every call sends the employee's own token and `X-Request-ID`; `/internal` calls also send `X-Service-Key` (`INTERNAL_SERVICE_KEY`). The requester is never in a body.
+- A purchase takes several messages. The open step (`need_details`, `choose_item`, `need_codes`, `need_confirm`), the facts collected so far, the item choices and the reply buttons are saved on the assistant message in `messages.p2p_step` (JSONB, migration c0005). The next message of the chat continues from the last answer's step (`input_guard` → `purchase`), skipping contextualize and classify. LangGraph never holds a purchase between messages; the purchase itself lives in P2P.
+- The only AI step reads item, quantity, need-by date, delivery location, codes, an item choice and the intent (`continue`, `confirm`, `cancel`, `insist`, `other`) from the message: LangChain `ChatPromptTemplate` + `PydanticOutputParser` around `LLMClient.complete(tier="light", json_mode=True)`, so the middleware chain and the token log apply (`llm_usage.step` = `purchase`). A reply that does not parse is retried once; then the bot asks again.
+- Plain code does the rest: catalogue search (one match is used, several become choices, none is said), quantity > 0 and date today or later, then the P2P estimate, codes and confirm calls. Estimates, approver names, budget holds and ticket numbers are P2P's own text; the model never writes a number. No citations, never cached.
+- `cancel` ends the step; `other` ends it and answers the message the normal way; `insist` after a wrong code gives `NEEDS_HUMAN` (escalation offer `user_requested`). P2P down gives `SERVICE_ERROR` with reason `P2P_UNAVAILABLE` and no offer. A blocked message keeps the open step.
+- Replies carry `actions: [{label, reply}]` (also in the SSE `answer` event and in `GET /v1/conversations/{id}/messages`); clicking one sends `reply` as the next message.
+- English, Hindi and Hinglish: the prompt teaches "chahiye", "N tarik tak" (the Nth of this month, or next month when passed), "kal", "parso", "agle hafte" and Hindi numbers; plain-code fallbacks (`app/pipeline/hinglish.py`) fill a missed "N tarik"/kal/parso/agle hafte date and a missed "kab tak aayega"-type question. Purchase facts in a message always mean the purchase goes on (never `other`). A question about the delivery time is answered from P2P's lead time ("Usual delivery takes X to Y days …") and the step stays.
+- Lead-time warning (step `confirm_date`): a need-by date earlier than today + the shortest lead time gets "Usual delivery takes X to Y days; <date> may be too soon. Keep this date or choose a later one?" with Keep / Choose a later date buttons. A warning only.
+- Replies in `confirm_date` (P1.5 bug E), checked in this order: a button reply; a date the code can read (N tarik, kal, parso, agle hafte); later words (later, later one, aage wali, aage ki date, baad ki date, baad wali) → "Please tell me the new need-by date."; keep words (keep, same date, ok keep, theek hai, thik hai, chalega, yahi date; never with a negation such as nahi/not/mat, a digit or a month name, and bare "ok" is not keep). These need no model call. Anything else goes to the extraction: a new date runs the lead-time check again; project/task codes are kept and checked with P2P right after the estimate in the same turn; an address or quantity is updated, and a delivery-time question answered. Each of these then asks the date again once in shorter words. A reply with nothing usable gets "I did not catch that. …", and the next one gets "Please type a new date (for example 2 Dec) or say keep."; the full warning is never repeated, and every reply carries the buttons. An unrelated question ends the dialog (owner decision).
+- Changing the date later (P1.5 bug F): in `need_codes` or `need_confirm`, a later reply with a date word ("mujhe later date pr chahiye") or a new explicit date ("30 tk", "28 tarik", "by 30th", "2 Dec") reopens the date. Relative words (kal, parso) are not read by code in these two steps. The bot asks for the new date, or uses the given one, and runs the lead-time check again. A new estimate is made under a new request id, so P2P makes a new requisition; the old one stays an unsubmitted draft. Codes given before are kept and checked again right after the new estimate.
+- Status question inside the dialog (P1.5 bug G): at any open step (not after the ticket), a status question (code words: status, any update, RT number, kya hua, kahan tak pahuncha; or the extraction intent `status`) gets the normal status answer plus one line "Back to your new request: <open question>". The step, slots and buttons stay.
+- Dates read by code: "N tarik/tk/tak", an ordinal only after by/till/until/before or next to a month ("by 30th", "30th Nov"), day + month ("2 Dec", "Dec 2"). A bare ordinal is never a date ("5th floor", "2nd main road").
+- Message order: the question is saved with the time the request arrived and the answer after it; every read of messages sorts by `created_at`, then user before assistant before human_agent.
+- Model calls: a new purchase is classify + purchase (2 calls); an open step is 1 call; a button reply (Yes, Cancel, an item choice, Keep date, Choose a later date) is recognised by code with no model call.
+- Context of the AI step (same as `contextualize`): this chat's latest summary (max 600 characters), the last 6 stored messages (already masked, max 300 characters each) and the current slots of `p2p_step`. Only the latest message is `user_input` (guard + masking in the middleware).
+- Item words: the AI gives the singular base noun; P2P `/internal/items/search` also matches every word or its simple singular (strip "es"/"s") in item code, name or description (all words must match, at most 10 results).
+- Fields are filled only from the latest message; history and slots help understanding and are never copied (P1.5 fix D6). A message with a project or task code is handled as codes. An address change needs intent `change_address` and an address different from the slot (case, spaces and punctuation ignored); the same address again does nothing (no P2P call, no event).
+- Delivery address: intent `change_address` at any open step before the ticket (delivery or address talk is never `other`). With an address: "Delivery address updated to …" and the same question and buttons of the step; without one the bot asks for it (`awaiting_address`) and reads the next message as the address. Before the estimate it is only a slot; after it Chat calls P2P `PATCH /internal/requests/{id}/delivery` (draft, codes_ok, on_hold_budget; submitted → 409 `already_submitted`; event `p2p.request_updated` with `field` only, never the address). After the ticket the step is `raised` for one message: an address change gets "Your request RTxxxxxxx is already raised; finance support will update the address on the ticket."
 
 **Statuses:** `ANSWERED`, `NO_EVIDENCE`, `BLOCKED_INPUT`, `OUT_OF_SCOPE`, `GREETING`, `NEEDS_HUMAN`, `SERVICE_ERROR`.
 
@@ -314,6 +338,7 @@ In this version no message broker sends the events on; they stay in the outbox. 
 | --- | --- | --- |
 | Chat | Archived after 30 days without a message. Still readable; a new question reopens it | Chat job |
 | Archived chat | 180 days after archiving: written to `C:\financeflow\cold\chat\YYYY\MM\{id}.json.gz`, then removed from the database | Chat job |
+| Open purchase step (`messages.p2p_step`) | Part of its message: follows the chat rules above (no rule of its own) | Chat job |
 | Cached answer | Removed after 7 days unused | Memurai expiry |
 | Refresh tokens | Removed 7 days after expiry | Identity job |
 | Outbox events | Removed 7 days after being sent. Unsent events are never removed | Every service |

@@ -19,19 +19,19 @@ test("a broken stream event is skipped", () => {
 
 test("menu follows the roles", () => {
   const ids = (roles) => screensFor(roles).map((s) => s.id);
-  assert.deepEqual(ids(["employee"]), ["chat", "account"]);
-  assert.deepEqual(ids(["finance_support_agent"]), ["chat", "desk", "account"]);
-  assert.deepEqual(ids(["knowledge_admin"]), ["chat", "documents", "account"]);
-  assert.deepEqual(ids(["finance_admin"]), ["chat", "users", "retention", "account"]);
-  assert.deepEqual(ids(["auditor"]), ["chat", "retention", "account"]);
+  assert.deepEqual(ids(["employee"]), ["chat", "myrequests", "account"]);
+  assert.deepEqual(ids(["finance_support_agent"]), ["chat", "myrequests", "desk", "p2ptickets", "account"]);
+  assert.deepEqual(ids(["knowledge_admin"]), ["chat", "myrequests", "documents", "account"]);
+  assert.deepEqual(ids(["finance_admin"]), ["chat", "myrequests", "users", "retention", "account"]);
+  assert.deepEqual(ids(["auditor"]), ["chat", "myrequests", "retention", "account"]);
 });
 
 test("the P2P roles get their pages: Data admin for data_admin and procurement, My projects for partners", () => {
   for (const role of ["data_admin", "procurement", "partner"]) assert.ok(ALL_ROLES.includes(role));
   const ids = (roles) => screensFor(roles).map((s) => s.id);
-  assert.deepEqual(ids(["data_admin"]), ["chat", "dataadmin", "account"]);
-  assert.deepEqual(ids(["procurement"]), ["chat", "dataadmin", "account"]);
-  assert.deepEqual(ids(["employee", "partner"]), ["chat", "myprojects", "account"]);
+  assert.deepEqual(ids(["data_admin"]), ["chat", "myrequests", "dataadmin", "account"]);
+  assert.deepEqual(ids(["procurement"]), ["chat", "myrequests", "p2ptickets", "dataadmin", "account"]);
+  assert.deepEqual(ids(["employee", "partner"]), ["chat", "myrequests", "myprojects", "account"]);
   assert.ok(!ids(["employee"]).includes("dataadmin") && !ids(["employee"]).includes("myprojects"));
 });
 
