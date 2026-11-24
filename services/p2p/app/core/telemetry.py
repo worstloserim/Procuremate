@@ -96,6 +96,12 @@ JOBS = _metric(Counter, "ff_job_runs_total", "Retention / housekeeping job runs"
 ESCALATIONS = _metric(Counter, "ff_escalations_total", "Escalation offers, confirmations, delivered replies",
                       ["event", "reason"])
 HANDOFF_EVENTS = _metric(Counter, "ff_handoff_events_total", "Support queue events", ["event"])
+# P2P (P2P_DESIGN.md section 11 Monitoring), from the log events of app/tools/ticket.py and app/supervisor
+P2P_TICKETS = _metric(Counter, "ff_p2p_tickets_raised_total", "P2P tickets raised", ["type"])
+P2P_REFUSED = _metric(Counter, "ff_p2p_requests_refused_total", "P2P purchase requests refused or put on hold",
+                      ["reason"])
+P2P_UNASSIGNED = _metric(Counter, "ff_p2p_tickets_unassigned_total",
+                         "RT tickets raised with no finance agent available")
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -135,6 +141,12 @@ def _record_metrics(record: logging.LogRecord) -> None:
         ESCALATIONS.labels(_ESCALATION_EVENTS[event], str(get("reason") or "-")).inc()
     elif event == "handoff_event":
         HANDOFF_EVENTS.labels(get("event", "?")).inc()
+    elif event == "ticket_raised":
+        P2P_TICKETS.labels(str(get("ticket_type") or "?")).inc()
+    elif event == "purchase_refused":
+        P2P_REFUSED.labels(str(get("reason") or "?")).inc()
+    elif event == "ticket_unassigned":
+        P2P_UNASSIGNED.inc()
 
 
 class LogMetricsHandler(logging.Handler):
@@ -198,6 +210,11 @@ def _start_at_zero() -> None:
     ESCALATIONS.labels("delivered", "-")
     for event in ("created", "claimed", "renewed", "released", "lease_expired", "replied", "cancelled"):
         HANDOFF_EVENTS.labels(event)
+    for ticket_type in ("rt", "procurement"):
+        P2P_TICKETS.labels(ticket_type)
+    for reason in ("no_reporting_partner", "project_not_found", "project_closed", "project_owner_not_partner",
+                   "task_not_found", "task_closed", "budget_short"):
+        P2P_REFUSED.labels(reason)
 
 
 def install_logging_extras() -> None:

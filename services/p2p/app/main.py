@@ -1,4 +1,5 @@
-"""P2P service (port 8005). P1.3a: master data admin APIs (/master/...) and the partner list (/my/projects).
+"""P2P service (port 8005). P1.3: master data admin APIs (/master/...) and the partner list (/my/projects).
+P1.4: purchase requests for the Chat service (/internal/...), tickets (/tickets/...), /my/tickets.
 No CORS: the React app reaches every service through the Vite proxy / Nginx (DESIGN.md)."""
 import logging
 from contextlib import asynccontextmanager
@@ -7,7 +8,7 @@ from fastapi import FastAPI
 from ff_auth import add_auth_error_handler
 from ff_observability.observability import setup_observability
 
-from app.api import master_data, partner
+from app.api import internal, master_data, partner, tickets
 from app.api.errors import add_error_handlers
 from app.core.telemetry import install_telemetry
 from app.db import engine, ping_database
@@ -36,3 +37,5 @@ add_auth_error_handler(app)
 add_error_handlers(app)
 app.include_router(master_data.router)
 app.include_router(partner.router)
+app.include_router(internal.router)   # P1.4: Chat service only (X-Service-Key + employee token)
+app.include_router(tickets.router)    # P1.4: finance agents and procurement

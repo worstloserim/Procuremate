@@ -24,12 +24,27 @@ class FakeIdentity:
     def __init__(self, people: dict | None = None, down: bool = False) -> None:
         self.people, self.down, self.calls = dict(people or {}), down, []
 
-    def add(self, email: str, *, partner: bool = True, active: bool = True, agent: bool = False) -> uuid.UUID:
+    def add(self, email: str, *, partner: bool = True, active: bool = True, agent: bool = False,
+            reporting_partner: uuid.UUID | None = None, reporting_manager: uuid.UUID | None = None) -> uuid.UUID:
         user_id = uuid.uuid4()
         self.people[user_id] = {"user_id": str(user_id), "full_name": email.split("@")[0].title(),
                                 "email": email, "is_active": active, "is_partner": partner,
-                                "is_finance_agent": agent}
+                                "is_finance_agent": agent,
+                                "reporting_partner": self._ref(reporting_partner),
+                                "reporting_manager": self._ref(reporting_manager)}
         return user_id
+
+    def _ref(self, user_id: uuid.UUID | None) -> dict | None:
+        """{id, full_name, email} like Identity's hierarchy answer."""
+        if user_id is None:
+            return None
+        person = self.people.get(user_id, {"full_name": "Someone", "email": "someone@company.com"})
+        return {"id": str(user_id), "full_name": person["full_name"], "email": person["email"]}
+
+    def add_employee(self, email: str, *, reporting_partner: uuid.UUID | None,
+                     reporting_manager: uuid.UUID | None = None) -> uuid.UUID:
+        return self.add(email, partner=False, reporting_partner=reporting_partner,
+                        reporting_manager=reporting_manager)
 
     def add_agent(self, email: str, *, active: bool = True) -> uuid.UUID:
         return self.add(email, partner=False, active=active, agent=True)

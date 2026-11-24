@@ -104,7 +104,7 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 87, Knowledge 34, Chat 62, Human Support 6, P2P 125, ff_auth 10, Docker files 45
+Tests today: Identity 87, Knowledge 34, Chat 62, Human Support 6, P2P 160, ff_auth 10, Docker files 45
 (`docker\tests`), frontend 29.
 
 ## Open decisions (ask the owner, do not guess)
@@ -187,10 +187,27 @@ Tests today: Identity 87, Knowledge 34, Chat 62, Human Support 6, P2P 125, ff_au
   (fail closed). Frontend tabs Penalty terms, Finance agents, Company, Mailbox. docker_up.ps1
   stops when a services\*\.env.docker misses a key of its example (`scripts/env_keys.ps1`, names only).
 
+- Done in P1.4 (backend only): migration p0004 (requisitions, requisition_lines, tickets,
+  ticket_links, ticket_notes, ticket_status_history, proc_ticket_seq). Approver = the partner
+  who OWNS the project (owner correction, 24 Nov), not the requester's reporting partner;
+  self_approval = requester is the owner. Estimate = highest active vendor price x quantity
+  plus the low-high range, prices exclude GST. Check tool `app/tools/check.py` (codes, owner
+  still an active partner via Identity, budget), Ticket tool `app/tools/ticket.py` (raise,
+  status history, work/customer notes, assignment by load at RT creation with an Identity role
+  re-check, never to the requester; reassign), flow in `app/supervisor/purchase.py`.
+  Chat-only APIs (X-Service-Key + employee token): GET /internal/items/search,
+  POST /internal/requests/estimate, /{id}/codes, /{id}/confirm. Agents: GET /tickets,
+  GET /tickets/{number}, POST /tickets/{number}/notes, /reassign (procurement: PT tickets,
+  work notes only). GET /my/tickets (customer notes only). No vendor -> RT in
+  awaiting_vendor_details + PT ticket (PT + 7 digits). Budget short -> requisition
+  on_hold_budget, no ticket. Refusals that must be audited (p2p.check_failed,
+  p2p.request_refused, p2p.request_on_hold_budget) are committed with PurchaseError(keep=True)
+  through `commit_or_keep`. Customer notes are stored with email_status 'queued'; the mail
+  batch sends them. Traces: estimate_shown, ticket_assigned, ticket_reassigned.
+
 ## P2P open items for later batches
-- P2P must refuse a purchase request when the requester has no reporting partner and is
-  not a partner, with a clear message (for example "No reporting partner is set for you;
-  please ask the data admin").
+- Customer note emails (requester, manager in CC), the partner shortfall email and the finance
+  support notice for on_hold_budget are recorded but not sent until mail is database-backed (P2).
 - At approval time P2P must re-check through GET /internal/users/{id}/hierarchy that the
   project owner is still an active partner. Identity cannot see P2P projects, so revoking the
   partner role does not update them. If the owner is no longer an active partner, the request
@@ -199,6 +216,5 @@ Tests today: Identity 87, Knowledge 34, Chat 62, Human Support 6, P2P 125, ff_au
 - Phase 2 decides whether the PO sequence restarts each financial year (relevant when the
   format uses {FY}). Each PO must also store a copy of its penalty terms and company details,
   so later edits do not change old POs.
-- At ticket assignment P2P must re-check through Identity that the chosen finance agent still
-  holds the finance_support_agent role (a revoked role does not update finance_agents); skip
-  agents that fail the check.
+- (Done in P1.4: assignment re-checks the finance_support_agent role through Identity and skips
+  agents that fail.)

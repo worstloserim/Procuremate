@@ -1,2 +1,198 @@
-"""Ticket tool (section 10): raises RT, procurement, finance tracking and exception tickets; statuses;
-work and customer notes; assignment by load. Numbers come from app/tickets/numbers.py. Empty in Batch P2P-0."""
+"""Ticket tool (docs/P2P_DESIGN.md sections 5, 10, 13): raises tickets, changes statuses, adds work and customer
+notes, assigns by load. Plain code, no AI. Nothing here commits: the caller commits once, so each change and
+its outbox event (and decision trace) are saved together (rule 10).
+
+Who did it is always saved: changed_by / author_id is a user id or "bot"; on_behalf_of is the requester when
+the bot acts for them (section 5: "who, on whose behalf, and when").
+"""
+import logging
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.clients.identity import IdentityClient
+from app.context.traces import record_trace
+from app.events.publisher import publish
+from app.models import FinanceAgent, Requisition, Ticket, TicketLink, TicketNote, TicketStatusHistory
+from app.tickets.numbers import next_procurement_number, next_ticket_number
+from app.tools.errors import PurchaseError
+
+log = logging.getLogger("p2p.tickets")
+
+BOT = "bot"
+STATUSES = ("new", "awaiting_partner_approval", "awaiting_vendor_details", "in_progress", "pending",
+            "closed", "cancelled")
+CLOSED = ("closed", "cancelled")
+NOTE_TYPES = ("work", "customer")
+TICKET_TYPES = ("rt", "procurement")
+ASSIGN_LOCK = 50_501   # pg_advisory_xact_lock key: one assignment at a time, so two tickets never race
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _str(value) -> str | None:
+    return None if value is None else str(value)
+
+
+# ---------------------------------------------------------------- raise, status, notes, links
+async def raise_ticket(session: AsyncSession, *, ticket_type: str, requisition: Requisition) -> Ticket:
+    """A new ticket in status 'new', raised by the bot on behalf of the requester."""
+    if ticket_type not in TICKET_TYPES:
+        raise ValueError(f"ticket_type must be one of {TICKET_TYPES}")
+    number = await (next_ticket_number(session) if ticket_type == "rt" else next_procurement_number(session))
+    ticket = Ticket(ticket_number=number, ticket_type=ticket_type, requisition_id=requisition.id,
+                    requester_id=requisition.requester_id, status="new")
+    session.add(ticket)
+    await session.flush()
+    session.add(TicketStatusHistory(ticket_id=ticket.id, old_status=None, new_status="new", changed_by=BOT,
+                                    changed_by_type="bot", on_behalf_of=requisition.requester_id,
+                                    reason="ticket raised"))
+    publish(session, "p2p.ticket_raised", ticket_number=number, ticket_type=ticket_type, status="new",
+            requisition_id=str(requisition.id), requester_id=str(requisition.requester_id),
+            by=BOT, on_behalf_of=str(requisition.requester_id))
+    log.info("ticket_raised", extra={"ticket_type": ticket_type, "ticket": number})
+    return ticket
+
+
+async def set_status(session: AsyncSession, ticket: Ticket, new_status: str, *, by: str, by_type: str,
+                     reason: str, on_behalf_of: uuid.UUID | None = None) -> bool:
+    """Returns False when the ticket already has this status (nothing written)."""
+    if new_status not in STATUSES:
+        raise ValueError(f"status must be one of {STATUSES}")
+    old = ticket.status
+    if old == new_status:
+        return False
+    ticket.status, ticket.updated_at = new_status, _now()
+    if new_status in CLOSED:
+        ticket.closed_at = ticket.updated_at
+    session.add(TicketStatusHistory(ticket_id=ticket.id, old_status=old, new_status=new_status, changed_by=by,
+                                    changed_by_type=by_type, on_behalf_of=on_behalf_of, reason=reason))
+    publish(session, "p2p.ticket_status_changed", ticket_number=ticket.ticket_number, old_status=old,
+            new_status=new_status, by=by, by_type=by_type, on_behalf_of=_str(on_behalf_of), reason=reason)
+    return True
+
+
+async def add_note(session: AsyncSession, ticket: Ticket, note_type: str, body: str, *, author_id: str,
+                   author_type: str, on_behalf_of: uuid.UUID | None = None) -> TicketNote:
+    """Customer notes are queued for email (requester, reporting manager in CC; the mail batch sends them).
+    Work notes are never emailed (section 12). The audit event has no note text (section 13)."""
+    if note_type not in NOTE_TYPES:
+        raise ValueError(f"note_type must be one of {NOTE_TYPES}")
+    note = TicketNote(ticket_id=ticket.id, note_type=note_type, body=body, author_id=author_id,
+                      author_type=author_type, on_behalf_of=on_behalf_of,
+                      email_status="queued" if note_type == "customer" else None)
+    session.add(note)
+    await session.flush()
+    publish(session, "p2p.note_added", ticket_number=ticket.ticket_number, note_id=note.id, note_type=note_type,
+            author_id=author_id, author_type=author_type, on_behalf_of=_str(on_behalf_of))
+    return note
+
+
+async def link(session: AsyncSession, parent: Ticket, child: Ticket, link_type: str) -> None:
+    session.add(TicketLink(parent_ticket_id=parent.id, child_ticket_id=child.id, link_type=link_type))
+    publish(session, "p2p.tickets_linked", parent=parent.ticket_number, child=child.ticket_number,
+            link_type=link_type)
+
+
+# ---------------------------------------------------------------- assignment by load (section 5)
+async def _agent_load(session: AsyncSession) -> list[dict]:
+    """Active agents with the P2P skill, fewest open tickets first; a tie goes to the agent assigned least
+    recently (never assigned = first). user_id last, so the order is always the same."""
+    open_count = (select(func.count(Ticket.id))
+                  .where(Ticket.assigned_agent_id == FinanceAgent.user_id, Ticket.status.not_in(CLOSED))
+                  .correlate(FinanceAgent).scalar_subquery())
+    last = (select(func.max(Ticket.assigned_at)).where(Ticket.assigned_agent_id == FinanceAgent.user_id)
+            .correlate(FinanceAgent).scalar_subquery())
+    rows = await session.execute(
+        select(FinanceAgent.user_id, open_count.label("open"), last.label("last"))
+        .where(FinanceAgent.status == "active", FinanceAgent.p2p_skill.is_(True))
+        .order_by(open_count, last.asc().nulls_first(), FinanceAgent.user_id))
+    return [{"agent": r.user_id, "open_tickets": r.open, "last_assigned_at": r.last} for r in rows.all()]
+
+
+async def _role_ok(identity: IdentityClient, user_id: uuid.UUID) -> bool:
+    """Re-check in Identity at assignment time (CLAUDE.md open item): a revoked role does not update
+    finance_agents. IdentityUnavailable is NOT caught: nothing is saved (fail closed)."""
+    person = await identity.hierarchy(user_id)
+    return bool(person and person.get("is_active") and person.get("is_finance_agent"))
+
+
+async def assign_by_load(session: AsyncSession, identity: IdentityClient, ticket: Ticket,
+                         *, project_code: str | None = None) -> uuid.UUID | None:
+    """Pick the agent, save it with its decision trace and outbox event. Skipped: the requester themself
+    (section 12: nobody works their own purchase) and agents who fail the Identity check.
+    Nobody left -> the ticket stays unassigned with a work note, so a person assigns it."""
+    await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": ASSIGN_LOCK})
+    candidates = await _agent_load(session)
+    chosen, skipped = None, []
+    for c in candidates:
+        if c["agent"] == ticket.requester_id:
+            skipped.append({"agent": str(c["agent"]), "reason": "is_requester"})
+        elif not await _role_ok(identity, c["agent"]):
+            skipped.append({"agent": str(c["agent"]), "reason": "finance_agent_role_missing"})
+            log.warning("finance_agent_skipped", extra={"ticket": ticket.ticket_number, "reason": "role_missing"})
+        else:
+            chosen = c["agent"]
+            break
+
+    links = [("ticket", ticket.ticket_number)] + ([("project", project_code)] if project_code else [])
+    trace = await record_trace(
+        session, kind="ticket_assigned", trigger="ticket_raised",
+        context={"ticket": ticket.ticket_number,
+                 "candidates": [{"agent": str(c["agent"]), "open_tickets": c["open_tickets"],
+                                 "last_assigned_at": c["last_assigned_at"].isoformat() if c["last_assigned_at"]
+                                 else None} for c in candidates],
+                 "skipped": skipped},
+        proposal={"agent": _str(chosen), "rule": "fewest_open_tickets_then_least_recently_assigned"},
+        resolution={"agent": _str(chosen), "assigned": chosen is not None},
+        decided_by=BOT, decided_by_type="bot", links=links)
+
+    if chosen is None:
+        await add_note(session, ticket, "work", "No active finance agent with the P2P skill is available. "
+                                                "Please assign this ticket.", author_id=BOT, author_type="bot")
+        log.warning("ticket_unassigned", extra={"ticket": ticket.ticket_number, "candidates": len(candidates)})
+        return None
+
+    ticket.assigned_agent_id, ticket.assigned_at, ticket.updated_at = chosen, _now(), _now()
+    publish(session, "p2p.ticket_assigned", ticket_number=ticket.ticket_number, from_agent=None,
+            to_agent=str(chosen), reason="assignment by load", by=BOT, trace_id=str(trace.id))
+    log.info("ticket_assigned", extra={"ticket": ticket.ticket_number, "by": "bot"})
+    return chosen
+
+
+async def reassign(session: AsyncSession, identity: IdentityClient, ticket: Ticket, to_agent: uuid.UUID, *,
+                   actor: uuid.UUID, reason: str) -> bool:
+    """An agent moves the ticket to another agent (section 5). Returns False when it is already theirs."""
+    if ticket.ticket_type != "rt":
+        raise PurchaseError(422, "not_assignable", "Only RT tickets are assigned to finance agents.")
+    if ticket.status in CLOSED:
+        raise PurchaseError(409, "ticket_closed", f"Ticket {ticket.ticket_number} is {ticket.status}.")
+    if to_agent == ticket.assigned_agent_id:
+        return False
+    if to_agent == ticket.requester_id:
+        raise PurchaseError(422, "is_requester", "A finance agent cannot work on their own purchase request.")
+    agent = await session.get(FinanceAgent, to_agent)
+    if agent is None or agent.status != "active" or not agent.p2p_skill:
+        raise PurchaseError(422, "agent_not_available",
+                            "This person is not an active finance agent with the P2P skill.")
+    if not await _role_ok(identity, to_agent):
+        raise PurchaseError(422, "not_finance_agent",
+                            "This person no longer has the finance support agent role.")
+
+    old = ticket.assigned_agent_id
+    trace = await record_trace(
+        session, kind="ticket_reassigned", trigger="agent_request",
+        context={"ticket": ticket.ticket_number, "from_agent": _str(old)},
+        proposal={"agent": str(to_agent)}, resolution={"agent": str(to_agent), "reason": reason},
+        decided_by=str(actor), decided_by_type="person", links=[("ticket", ticket.ticket_number)])
+    ticket.assigned_agent_id, ticket.assigned_at, ticket.updated_at = to_agent, _now(), _now()
+    await add_note(session, ticket, "work", f"Ticket reassigned. Reason: {reason}", author_id=str(actor),
+                   author_type="person")
+    publish(session, "p2p.ticket_assigned", ticket_number=ticket.ticket_number, from_agent=_str(old),
+            to_agent=str(to_agent), reason=reason, by=str(actor), trace_id=str(trace.id))
+    log.info("ticket_assigned", extra={"ticket": ticket.ticket_number, "by": "person"})
+    return True

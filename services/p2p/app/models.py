@@ -1,9 +1,10 @@
-"""P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data)."""
+"""P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
+p0004 requests and tickets)."""
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import TIMESTAMP, BigInteger, Boolean, ForeignKey, Identity, Integer, Numeric, Text, text
+from sqlalchemy import TIMESTAMP, BigInteger, Boolean, Date, ForeignKey, Identity, Integer, Numeric, Text, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -178,3 +179,98 @@ class FinanceAgent(_Changed, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     status: Mapped[str] = mapped_column(Text, server_default=text("'active'"))   # active | away
     p2p_skill: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+# ---------------------------------------------------------------- requests and tickets (sections 4, 5; p0004)
+class Requisition(Base):
+    """One purchase request, stages 1 to 4. status: draft -> codes_ok (or on_hold_budget) -> submitted."""
+    __tablename__ = "requisitions"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    request_id: Mapped[str] = mapped_column(Text, unique=True)       # Chat's request id (rule 12)
+    requester_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    manager_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    partner_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))   # approver = project owner
+    project_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id"))
+    task_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tasks.id"))
+    need_by: Mapped[date] = mapped_column(Date)
+    delivery_location: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'draft'"))
+    no_vendor: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    estimate_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    estimate_low: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    estimate_basis: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    estimate_trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True),
+                                                                ForeignKey("decision_traces.id"))
+    self_approval: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+
+
+class RequisitionLine(Base):
+    __tablename__ = "requisition_lines"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
+    line_no: Mapped[int] = mapped_column(Integer)
+    item_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("items.id"))
+    quantity: Mapped[Decimal] = mapped_column(Numeric(12, 3))
+    unit_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    line_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+
+
+class Ticket(Base):
+    """RT ticket (requester's) or PT ticket (procurement). Statuses: app/tools/ticket.py STATUSES."""
+    __tablename__ = "tickets"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ticket_number: Mapped[str] = mapped_column(Text, unique=True)
+    ticket_type: Mapped[str] = mapped_column(Text)                    # rt | procurement
+    requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
+    requester_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    status: Mapped[str] = mapped_column(Text)
+    assigned_agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    assigned_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+    closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+
+
+class TicketLink(Base):
+    __tablename__ = "ticket_links"
+
+    parent_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"),
+                                                        primary_key=True)
+    child_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"),
+                                                       primary_key=True)
+    link_type: Mapped[str] = mapped_column(Text)                      # procurement | finance_tracking | exception
+    created_at: Mapped[datetime] = _now()
+
+
+class TicketNote(Base):
+    """work = internal, never emailed; customer = shown to the requester and emailed (email_status)."""
+    __tablename__ = "ticket_notes"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    note_type: Mapped[str] = mapped_column(Text)
+    body: Mapped[str] = mapped_column(Text)
+    author_id: Mapped[str] = mapped_column(Text)
+    author_type: Mapped[str] = mapped_column(Text)                    # person | bot
+    on_behalf_of: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    email_status: Mapped[str | None] = mapped_column(Text)            # customer notes: queued | sent | failed
+    created_at: Mapped[datetime] = _now()
+
+
+class TicketStatusHistory(Base):
+    __tablename__ = "ticket_status_history"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    old_status: Mapped[str | None] = mapped_column(Text)
+    new_status: Mapped[str] = mapped_column(Text)
+    changed_by: Mapped[str] = mapped_column(Text)
+    changed_by_type: Mapped[str] = mapped_column(Text)
+    on_behalf_of: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()

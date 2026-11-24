@@ -3,7 +3,7 @@
 from datetime import date
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.masterdata import fields as F
 from app.masterdata import settings_data as C
@@ -22,12 +22,15 @@ def company(**changes) -> dict:
 
 
 async def fresh(session):
-    """Hide saved rows from manual tests. Only inside the test's transaction, which is always rolled back."""
+    """Hide saved rows from manual tests. Only inside the test's transaction, which is always rolled back.
+    Also remember the newest outbox id, so events() ignores events that manual tests already committed."""
     await session.execute(Setting.__table__.delete().where(Setting.key.in_([C.COMPANY, C.MAILBOX])))
+    session.info["outbox_start"] = await session.scalar(select(func.coalesce(func.max(OutboxEvent.id), 0)))
 
 
 async def events(session, entity):
-    rows = (await session.scalars(select(OutboxEvent).where(OutboxEvent.event_type == "p2p.master_data_changed")
+    rows = (await session.scalars(select(OutboxEvent).where(OutboxEvent.event_type == "p2p.master_data_changed",
+                                                            OutboxEvent.id > session.info.get("outbox_start", 0))
                                   .order_by(OutboxEvent.id))).all()
     return [e.payload for e in rows if e.payload["entity"] == entity]
 
