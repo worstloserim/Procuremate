@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 59, Knowledge 34, Chat 62, Human Support 6, P2P 21, ff_auth 10, Docker files 39
-(`docker\tests`), frontend 14.
+Tests today: Identity 82, Knowledge 34, Chat 62, Human Support 6, P2P 21, ff_auth 10, Docker files 40
+(`docker\tests`), frontend 17.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -160,3 +160,11 @@ Tests today: Identity 59, Knowledge 34, Chat 62, Human Support 6, P2P 21, ff_aut
 - docs/P2P_DESIGN.md is the source of truth. Map every rule you implement to its
   section, and end each plan with "Assumptions & open questions" instead of deciding
   things the design does not state.
+- Done in P1.2: hierarchy in Identity (users.reporting_manager_id / reporting_partner_id),
+  roles data_admin, procurement, partner; P2P reads it from
+  GET /internal/users/{id}/hierarchy with X-Service-Key (DESIGN.md section 4).
+
+## P2P open items for later batches
+- P2P must refuse a purchase request when the requester has no reporting partner and is
+  not a partner, with a clear message (for example "No reporting partner is set for you;
+  please ask the data admin").

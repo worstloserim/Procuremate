@@ -99,7 +99,18 @@ FinanceFlow AI answers employees' finance questions only from the company financ
 
 **Tables:** `roles`, `users`, `user_roles` (role grant, optional expiry), `refresh_tokens`, `outbox_events`.
 
-**Roles:** `employee`, `finance_support_agent`, `finance_admin`, `knowledge_admin`, `auditor`.
+**Roles:** `employee`, `finance_support_agent`, `finance_admin`, `knowledge_admin`, `auditor`, and for P2P
+(docs/P2P_DESIGN.md sections 2 and 8): `data_admin`, `procurement`, `partner`. The login page's Admin choices map to
+roles: Finance agent = `finance_support_agent`, Data admin = `data_admin`, Auditor = `auditor`,
+Procurement = `procurement`. The button only picks the first screen; the roles in the token decide access.
+
+**Hierarchy (P2P, batch P1.2).** `users.reporting_manager_id` and `users.reporting_partner_id` (same-table foreign
+keys). The hierarchy lives only in Identity; other services read it through the API. Rules: nobody is their own
+manager or partner; manager and partner must exist and be active; the partner must hold the `partner` role; a
+partner has no partner; no loops in the manager chain (writes take one advisory lock, so two edits cannot form a loop).
+A user who is the manager or partner of an active user cannot be disabled (`409 in_use`). The `partner` role
+cannot be revoked while active users name that person as partner (`409 partner_in_use`). Every change writes
+`user.hierarchy_changed` (ids only) to the outbox.
 
 **Login and tokens**
 
@@ -118,12 +129,16 @@ FinanceFlow AI answers employees' finance questions only from the company financ
 | `POST /auth/refresh` | Holder of a refresh token | New token pair |
 | `POST /auth/logout` | Holder of a refresh token | Revokes it |
 | `GET /.well-known/jwks.json` | Services | Public keys |
-| `GET /users/me` | Signed-in user | Own profile and roles |
+| `GET /users/me` | Signed-in user | Own profile and roles, reporting manager and partner (name, email), `is_partner` |
+| `PUT /admin/users/{id}/hierarchy` | data_admin or finance_admin | Set or clear manager / partner (left out = keep, null = clear); nobody edits their own (`403 self_edit_forbidden`) |
+| `GET /internal/users/{id}/hierarchy` | Services (`X-Service-Key` = `INTERNAL_SERVICE_KEY`) | Hierarchy for P2P and its worker; blocked at the gateway |
 | `GET, POST /admin/users` | finance_admin | List, create users |
 | `POST /admin/users/{id}/disable` and `/enable` | finance_admin | Disabling also revokes refresh tokens; an admin cannot disable themselves |
 | `POST /admin/users/{id}/roles`, `DELETE .../roles/{role}` | finance_admin | Grant or revoke a role; an admin cannot remove their own finance_admin |
 
-**Command line:** `python -m app.cli create-admin | create-user` and `python -m app.jobs housekeeping`.
+**Command line:** `python -m app.cli create-admin | create-user | set-hierarchy | show-hierarchy` and
+`python -m app.jobs housekeeping`. `set-hierarchy --email E [--manager-email M | --no-manager]
+[--partner-email P | --no-partner]` follows the same rules as the API (actor `cli`).
 
 ---
 

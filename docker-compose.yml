@@ -98,6 +98,8 @@ services:
     environment:
       <<: *common-env
       DATABASE_URL: postgresql+asyncpg://ff_identity:${IDENTITY_DB_PASSWORD}@postgres:5432/ff_identity_db
+      # /internal/users/{id}/hierarchy (P2P reads the hierarchy, P2P_DESIGN section 3)
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?missing in the root .env}
     volumes:
       - ${JWT_PRIVATE_KEY_HOST_PATH:?add JWT_PRIVATE_KEY_HOST_PATH (the JWT private key file) to the root .env}:/run/secrets/jwt_private.pem:ro
     ports:

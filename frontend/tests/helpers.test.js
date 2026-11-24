@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { takeEvents } from "../src/lib/sse.js";
-import { screensFor } from "../src/lib/roles.js";
+import { ALL_ROLES, screensFor, startScreen } from "../src/lib/roles.js";
 import { citationText, isWaitingForSupport, messageToItem, splitMarkers, statusTone } from "../src/lib/format.js";
 
 test("stream events are taken out whole; a half event waits for the next piece", () => {
@@ -24,6 +24,27 @@ test("menu follows the roles", () => {
   assert.deepEqual(ids(["knowledge_admin"]), ["chat", "documents", "account"]);
   assert.deepEqual(ids(["finance_admin"]), ["chat", "users", "retention", "account"]);
   assert.deepEqual(ids(["auditor"]), ["chat", "retention", "account"]);
+});
+
+test("the new P2P roles are known and get the normal pages until their own pages exist", () => {
+  for (const role of ["data_admin", "procurement", "partner"]) assert.ok(ALL_ROLES.includes(role));
+  const ids = (roles) => screensFor(roles).map((s) => s.id);
+  assert.deepEqual(ids(["employee", "partner"]), ["chat", "account"]);
+  assert.deepEqual(ids(["procurement"]), ["chat", "account"]);
+});
+
+test("the Admin choice picks the first screen only when the token has that role", () => {
+  assert.deepEqual(startScreen("finance_agent", ["finance_support_agent"]), { screen: "desk", notice: null });
+  assert.deepEqual(startScreen("auditor", ["auditor"]), { screen: "retention", notice: null });
+  assert.equal(startScreen("data_admin", ["data_admin"]).screen, "account");
+  assert.match(startScreen("data_admin", ["data_admin"]).notice, /later batch/);
+  assert.deepEqual(startScreen("user", ["employee"]), { screen: "chat", notice: null });
+});
+
+test("an Admin choice without the role falls back to chat with a note", () => {
+  const start = startScreen("procurement", ["employee"]);
+  assert.equal(start.screen, "chat");
+  assert.match(start.notice, /don't have the Procurement role/);
 });
 
 test("citation markers are split out so they can be shown in bold", () => {

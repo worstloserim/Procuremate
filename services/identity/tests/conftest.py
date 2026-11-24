@@ -1,5 +1,12 @@
-import pytest
-import pytest_asyncio
+import os
+
+# Tests use their own service key, never the real one from .env.
+# Environment variables win over .env files in pydantic-settings, so this value is used.
+TEST_SERVICE_KEY = "test-internal-service-key"
+os.environ["INTERNAL_SERVICE_KEY"] = TEST_SERVICE_KEY
+
+import pytest  # noqa: E402
+import pytest_asyncio  # noqa: E402
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession
 

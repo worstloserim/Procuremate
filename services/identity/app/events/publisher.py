@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import OutboxEvent
 
 
-def publish(session: AsyncSession, event_type: str, **payload: str) -> None:
+def publish(session: AsyncSession, event_type: str, **payload: str | None) -> None:
     request_id = get_request_id()
     session.add(
         OutboxEvent(

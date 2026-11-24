@@ -7,6 +7,9 @@ export const ROLE_NAMES = {
   finance_admin: "Finance Administrator",
   knowledge_admin: "Knowledge Administrator",
   auditor: "Auditor",
+  data_admin: "Data Administrator",
+  procurement: "Procurement",
+  partner: "Reporting Partner",
 };
 
 export const ALL_ROLES = Object.keys(ROLE_NAMES);
@@ -18,9 +21,33 @@ export const SCREENS = [
   { id: "documents", label: "Documents", roles: ["knowledge_admin"] },
   { id: "users", label: "Users", roles: ["finance_admin"] },
   { id: "retention", label: "Retention", roles: ["finance_admin", "auditor"] },
-  { id: "account", label: "My account", roles: null },
+  { id: "account", label: "My profile", roles: null },
 ];
 
 export function screensFor(roles) {
   return SCREENS.filter((screen) => !screen.roles || screen.roles.some((r) => roles.includes(r)));
+}
+
+// "Login as Admin" choices (P2P_DESIGN section 8). The button only picks the first screen;
+// what the person can open still comes from the roles in the token.
+// pending: that role's own pages come in a later batch, so it starts on My profile for now.
+export const ADMIN_CHOICES = [
+  { id: "finance_agent", label: "Finance agent", role: "finance_support_agent", screen: "desk" },
+  { id: "data_admin", label: "Data admin", role: "data_admin", screen: "account", pending: true },
+  { id: "auditor", label: "Auditor", role: "auditor", screen: "retention" },
+  { id: "procurement", label: "Procurement", role: "procurement", screen: "account", pending: true },
+];
+
+/** First screen after sign-in, plus a note to show (or null). choice: "user" or an ADMIN_CHOICES id. */
+export function startScreen(choice, roles) {
+  const admin = ADMIN_CHOICES.find((c) => c.id === choice);
+  if (!admin) return { screen: "chat", notice: null };
+  if (!roles.includes(admin.role)) {
+    return {
+      screen: "chat",
+      notice: `You don't have the ${admin.label} role, so you see your normal pages.`,
+    };
+  }
+  const notice = admin.pending ? `${admin.label} pages come in a later batch.` : null;
+  return { screen: admin.screen, notice };
 }

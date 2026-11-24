@@ -66,6 +66,8 @@ nav { display: flex; gap: 4px; flex-wrap: wrap; }
 .dot.down::before { background: var(--bad); }
 
 .login { max-width: 400px; margin: 60px auto; }
+.login fieldset { border: 0; padding: 0; margin: 10px 0 0; }
+.notice { margin: 12px 24px 0; padding: 8px 12px; border-radius: 6px; background: var(--brand-soft); font-size: 14px; }
 
 /* ---------- pages ---------- */
 .page { padding: 20px 24px; }

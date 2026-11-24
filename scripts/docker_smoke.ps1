@@ -94,6 +94,10 @@ foreach ($path in "/metrics", "/api/identity/metrics", "/api/knowledge/metrics",
     Expect "GET $path" GET "$gw$path" 404 | Out-Null
 }
 foreach ($path in "/handoffs", "/api/support/handoffs") { Expect "POST $path (Chat only)" POST "$gw$path" 404 | Out-Null }
+$anyUser = [guid]::NewGuid()
+foreach ($path in "/api/identity/internal/users/$anyUser/hierarchy", "/internal/users/$anyUser/hierarchy") {
+    Expect "GET $path (services only)" GET "$gw$path" 404 | Out-Null
+}
 Expect "old page /demo (removed 19 Nov)" GET "$gw/api/chat/demo" 404 | Out-Null
 Expect "old page /agent (removed 19 Nov)" GET "$gw/agent" 404 | Out-Null
 

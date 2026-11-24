@@ -1,0 +1,34 @@
+"""Service-to-service APIs. Never through the gateway (Nginx returns 404 for /internal).
+
+P2P and its timer worker read the hierarchy here (P2P_DESIGN section 3: stored only in Identity,
+P2P reads it through the Identity API). The worker has no user token, so the shared
+INTERNAL_SERVICE_KEY is the proof (same pattern as Human Support's POST /handoffs).
+"""
+import hmac
+import uuid
+
+from fastapi import APIRouter, Depends, Header
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import get_session
+from app.services import admin_service, hierarchy_service
+from app.services.admin_service import AdminError
+from app.settings import get_settings
+
+router = APIRouter(prefix="/internal", tags=["internal"])
+
+
+def services_only(x_service_key: str | None = Header(default=None)) -> None:
+    expected = get_settings().internal_service_key.get_secret_value()
+    if not x_service_key or not hmac.compare_digest(x_service_key, expected):
+        raise AdminError(403, "forbidden", "Only FinanceFlow services can call this.")
+
+
+@router.get("/users/{user_id}/hierarchy", dependencies=[Depends(services_only)])
+async def user_hierarchy(user_id: uuid.UUID, session: AsyncSession = Depends(get_session)) -> dict:
+    user = await admin_service.get_user(session, user_id)
+    return {
+        "user_id": str(user.id), "full_name": user.full_name, "email": user.email,
+        "is_active": user.is_active,
+        **await hierarchy_service.hierarchy_view(session, user),
+    }

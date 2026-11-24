@@ -11,10 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.local_auth import auth
 from app.db import get_session
 from app.models import User
-from app.services import admin_service
+from app.services import admin_service, hierarchy_service
+from app.services.admin_service import AdminError
 
 router = APIRouter(prefix="/admin/users", tags=["admin"])
 admin_only = auth.require_role("finance_admin")
+# P2P_DESIGN section 2: the data admin maintains the hierarchy; finance_admin manages users anyway.
+hierarchy_editor = auth.require_role("data_admin", "finance_admin")
 
 
 class CreateUserRequest(BaseModel):
@@ -31,12 +34,21 @@ class GrantRoleRequest(BaseModel):
     expires_at: datetime | None = None
 
 
+class HierarchyRequest(BaseModel):
+    """Leave a field out to keep it; send null to clear it."""
+
+    reporting_manager_id: uuid.UUID | None = None
+    reporting_partner_id: uuid.UUID | None = None
+
+
 async def _user_view(session: AsyncSession, user: User) -> dict:
     return {
         "id": str(user.id), "email": user.email, "full_name": user.full_name,
         "department": user.department, "is_active": user.is_active,
         "locked": bool(user.locked_until), "roles": await admin_service.active_role_rows(session, user.id),
         "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
+        "reporting_manager_id": str(user.reporting_manager_id) if user.reporting_manager_id else None,
+        "reporting_partner_id": str(user.reporting_partner_id) if user.reporting_partner_id else None,
     }
 
 
@@ -91,6 +103,24 @@ async def grant_role(
     await admin_service.grant_role(session, user_id, body.role, admin.user_id, body.expires_at)
     await session.commit()
     return await _user_view(session, await admin_service.get_user(session, user_id))
+
+
+@router.put("/{user_id}/hierarchy")
+async def set_hierarchy(
+    user_id: uuid.UUID, body: HierarchyRequest, editor: UserPrincipal = Depends(hierarchy_editor),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    if user_id == editor.user_id:
+        raise AdminError(403, "self_edit_forbidden", "You cannot change your own manager or partner.")
+    given = body.model_fields_set  # tells "left out" (keep) apart from null (clear)
+    user = await hierarchy_service.set_hierarchy(
+        session, user_id,
+        manager_id=body.reporting_manager_id if "reporting_manager_id" in given else hierarchy_service.UNSET,
+        partner_id=body.reporting_partner_id if "reporting_partner_id" in given else hierarchy_service.UNSET,
+        actor_id=editor.user_id,
+    )
+    await session.commit()
+    return {**await _user_view(session, user), **await hierarchy_service.hierarchy_view(session, user)}
 
 
 @router.delete("/{user_id}/roles/{role_key}", status_code=status.HTTP_204_NO_CONTENT)

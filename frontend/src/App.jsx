@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { currentUser, getSession, logout, onSessionChange } from "./lib/api.js";
-import { screensFor } from "./lib/roles.js";
+import { screensFor, startScreen } from "./lib/roles.js";
 import ServiceStatus from "./components/ServiceStatus.jsx";
 import Login from "./pages/Login.jsx";
 import Chat from "./pages/Chat.jsx";
@@ -15,11 +15,29 @@ const PAGES = { chat: Chat, desk: SupportDesk, documents: Documents, users: User
 export default function App() {
   const [session, setSession] = useState(getSession());
   const [screen, setScreen] = useState("chat");
-  useEffect(() => onSessionChange(setSession), []);
+  const [notice, setNotice] = useState(null);
+  const loginChoice = useRef(null); // "user" or an Admin choice, set by the login page
+
+  useEffect(
+    () =>
+      onSessionChange((value) => {
+        setSession(value);
+        if (value && loginChoice.current) {
+          // First sign-in only (a token refresh does not move the user).
+          const start = startScreen(loginChoice.current, currentUser().roles);
+          loginChoice.current = null;
+          setScreen(start.screen);
+          setNotice(start.notice);
+        }
+        if (!value) setNotice(null);
+      }),
+    [],
+  );
 
   const user = session ? currentUser() : null;
-  if (!user) return <Login />;
+  if (!user) return <Login onChoice={(choice) => (loginChoice.current = choice)} />;
 
+  // The menu comes only from the roles in the token, never from the login button.
   const screens = screensFor(user.roles);
   const active = screens.some((s) => s.id === screen) ? screen : screens[0].id;
   const Page = PAGES[active];
@@ -42,6 +60,11 @@ export default function App() {
         </div>
       </header>
       <main className="content">
+        {notice && (
+          <div className="notice" role="status">
+            {notice} <button className="ghost small" onClick={() => setNotice(null)}>OK</button>
+          </div>
+        )}
         <Page key={active} user={user} />
       </main>
     </div>

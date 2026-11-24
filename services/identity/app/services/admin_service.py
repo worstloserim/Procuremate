@@ -92,6 +92,16 @@ async def active_role_rows(session: AsyncSession, user_id: uuid.UUID, now: datet
     ]
 
 
+async def _active_reports(session: AsyncSession, user_id: uuid.UUID, *, partner_only: bool) -> int:
+    """How many active users name this user as manager (unless partner_only) or partner."""
+    links = [User.reporting_partner_id == user_id]
+    if not partner_only:
+        links.append(User.reporting_manager_id == user_id)
+    return await session.scalar(
+        select(func.count()).select_from(User).where(User.is_active.is_(True), or_(*links))
+    )
+
+
 async def revoke_all_refresh_tokens(session: AsyncSession, user_id: uuid.UUID) -> None:
     await session.execute(
         update(RefreshToken)
@@ -106,6 +116,9 @@ async def set_active(
     if user_id == actor_id and not active:
         raise AdminError(422, "cannot_disable_self", "You cannot disable your own account.")
     user = await get_user(session, user_id)
+    if not active and await _active_reports(session, user.id, partner_only=False):
+        raise AdminError(409, "in_use",
+                         "Other active users have this person as manager or partner. Move them first.")
     user.is_active = active
     if active:
         user.failed_login_count = 0
@@ -123,10 +136,13 @@ async def grant_role(
     session: AsyncSession, user_id: uuid.UUID, role_key: str, actor_id: uuid.UUID,
     expires_at: datetime | None = None,
 ) -> None:
-    await get_user(session, user_id)
+    user = await get_user(session, user_id)
     if expires_at is not None and expires_at <= _now():
         raise AdminError(422, "bad_expiry", "Expiry must be in the future.")
     role = (await _roles_by_key(session, [role_key]))[role_key]
+    if role_key == "partner" and user.reporting_partner_id is not None:
+        raise AdminError(422, "partner_has_partner",
+                         "A partner is the top of the hierarchy. Clear this user's partner first.")
     active = await session.scalar(
         select(UserRole.id).where(UserRole.user_id == user_id, UserRole.role_id == role.id,
                                   UserRole.revoked_at.is_(None),
@@ -145,6 +161,9 @@ async def revoke_role(
     if user_id == actor_id and role_key == "finance_admin":
         raise AdminError(422, "cannot_revoke_own_admin", "You cannot remove your own admin role.")
     role = (await _roles_by_key(session, [role_key]))[role_key]
+    if role_key == "partner" and await _active_reports(session, user_id, partner_only=True):
+        raise AdminError(409, "partner_in_use",
+                         "Active users still have this person as their partner. Move them first.")
     result = await session.execute(
         update(UserRole)
         .where(UserRole.user_id == user_id, UserRole.role_id == role.id, UserRole.revoked_at.is_(None))

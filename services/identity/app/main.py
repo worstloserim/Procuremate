@@ -8,6 +8,7 @@ from ff_observability.observability import setup_observability
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.errors import add_error_handlers
+from app.api.internal import router as internal_router
 from app.api.users import router as users_router
 from app.core.tokens import signing_key
 from app.db import engine, ping_database
@@ -39,3 +40,4 @@ add_error_handlers(app)
 app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(admin_router)
+app.include_router(internal_router)

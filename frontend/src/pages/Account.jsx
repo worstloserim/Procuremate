@@ -4,7 +4,16 @@ import { ROLE_NAMES } from "../lib/roles.js";
 import { when } from "../lib/format.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
-/** The signed-in user's own profile, from Identity /users/me. */
+function Person({ person }) {
+  if (!person) return "–";
+  return (
+    <>
+      {person.full_name} <span className="muted small">· {person.email}</span>
+    </>
+  );
+}
+
+/** My profile (P2P_DESIGN section 8): own details, roles, reporting manager and partner, from Identity /users/me. */
 export default function Account() {
   const [me, setMe] = useState(null);
   const [error, setError] = useState(null);
@@ -16,7 +25,7 @@ export default function Account() {
   return (
     <div className="page narrow">
       <div className="card">
-        <h2>My account</h2>
+        <h2>My profile</h2>
         <ErrorNote error={error} />
         {me && (
           <dl className="facts">
@@ -33,8 +42,15 @@ export default function Account() {
                 </div>
               ))}
             </dd>
+            <dt>Reporting manager</dt><dd><Person person={me.reporting_manager} /></dd>
+            <dt>Reporting partner</dt>
+            <dd>{me.is_partner ? "You are a reporting partner (top of the hierarchy)." : <Person person={me.reporting_partner} />}</dd>
           </dl>
         )}
+        <p className="muted small">
+          Purchases: whether an employee or a manager buys, the partner who owns the project approves.
+          A partner buying on their own project approves it themself.
+        </p>
         <p className="muted small">The assistant answers only from finance documents shared with these roles.</p>
       </div>
     </div>

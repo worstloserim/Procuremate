@@ -1,7 +1,8 @@
 import pytest
 from sqlalchemy import select
 
-from app.cli import CliError, create_admin
+from app.cli import CliError, build_parser, create_admin, hierarchy_text, set_hierarchy_by_email
+from app.services.admin_service import create_user
 from app.core.security import passwords
 from app.models import OutboxEvent, Role, UserRole
 
@@ -37,3 +38,35 @@ async def test_same_email_twice_is_refused(session):
     await create_admin(session, email="twice@company.com", full_name="T", password=GOOD_PASSWORD)
     with pytest.raises(CliError, match="already exists"):
         await create_admin(session, email="TWICE@Company.com", full_name="T2", password=GOOD_PASSWORD)
+
+
+async def cli_team(session):
+    for name, roles in [("kpartner", ["partner"]), ("kmanager", ["employee"]), ("kravi", ["employee"])]:
+        await create_user(session, email=f"{name}@company.com", full_name=name.title(),
+                          password=GOOD_PASSWORD, role_keys=roles)
+
+
+@pytest.mark.asyncio
+async def test_set_and_show_hierarchy_by_email(session):
+    await cli_team(session)
+    user = await set_hierarchy_by_email(session, " KRavi@Company.com ", manager_email="kmanager@company.com",
+                                        partner_email="kpartner@company.com")
+    assert user.reporting_manager_id and user.reporting_partner_id
+    shown = await hierarchy_text(session, "kravi@company.com")
+    assert "reporting manager: Kmanager <kmanager@company.com>" in shown
+    assert "reporting partner: Kpartner <kpartner@company.com>" in shown
+    await set_hierarchy_by_email(session, "kravi@company.com", no_manager=True)
+    assert "reporting manager: -" in await hierarchy_text(session, "kravi@company.com")
+
+
+@pytest.mark.asyncio
+async def test_unknown_email_is_an_error(session):
+    await cli_team(session)
+    with pytest.raises(CliError, match="No user with email"):
+        await set_hierarchy_by_email(session, "kravi@company.com", manager_email="nobody@company.com")
+
+
+def test_manager_email_and_no_manager_cannot_be_used_together():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["set-hierarchy", "--email", "a@b.com", "--manager-email", "m@b.com",
+                                   "--no-manager"])

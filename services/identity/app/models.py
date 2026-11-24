@@ -44,6 +44,14 @@ class User(Base):
         UniqueConstraint("identity_provider", "external_subject", name="uq_users_identity"),
         Index("uq_users_email_lower", text("lower(email)"), unique=True),
         Index("idx_users_department", "department"),
+        Index("idx_users_manager", "reporting_manager_id"),
+        Index("idx_users_partner", "reporting_partner_id"),
+        CheckConstraint(
+            "reporting_manager_id IS NULL OR reporting_manager_id <> id", name="chk_manager_not_self"
+        ),
+        CheckConstraint(
+            "reporting_partner_id IS NULL OR reporting_partner_id <> id", name="chk_partner_not_self"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -66,7 +74,16 @@ class User(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), server_default=text("now()"), onupdate=func.now()
-    )    
+    )
+    # Hierarchy (P2P_DESIGN section 3). Lives only here; P2P asks the Identity API.
+    reporting_manager_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT", name="fk_users_reporting_manager"),
+    )
+    reporting_partner_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT", name="fk_users_reporting_partner"),
+    )
 
 
 class UserRole(Base):

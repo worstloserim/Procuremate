@@ -161,6 +161,16 @@ def test_nginx_routes_and_blocks():
             assert setting in block, f"{prefix}: {setting}"
 
 
+def test_nginx_blocks_identity_internal_and_identity_gets_the_service_key():
+    conf = (ROOT / "docker" / "nginx" / "default.conf").read_text(encoding="utf-8")
+    rule = re.search(r"location ~ (\S*internal\S*)\s+\{ return 404; \}", conf).group(1)
+    for path in ("/internal/users/x/hierarchy", "/api/identity/internal/users/x/hierarchy", "/internal"):
+        assert re.match(rule, path), path
+    assert not re.match(rule, "/api/identity/users/me")
+    env = COMPOSE["services"]["identity"]["environment"]
+    assert env["INTERNAL_SERVICE_KEY"].startswith("${INTERNAL_SERVICE_KEY")
+
+
 LF_FILES = [
     "docker/postgres/init.sh", "docker/migrate/migrate.sh", "docker/migrate/Dockerfile",
     "docker/nginx/Dockerfile", "docker/nginx/default.conf", "docker/nginx/proxy_headers.conf",

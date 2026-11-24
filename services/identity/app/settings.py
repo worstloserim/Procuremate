@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     # Rotation ke baad purani PUBLIC keys (PEM files). Abhi khaali.
     jwt_previous_public_key_paths: list[Path] = []
 
+    # Shared key for service-to-service calls (/internal/...). Same value in the root .env
+    # as Chat and Human Support use. No default: Identity must not start without it.
+    internal_service_key: SecretStr
+
     # Housekeeping (design: Database maintenance)
     refresh_token_purge_days: int = 7
     outbox_purge_days: int = 7
