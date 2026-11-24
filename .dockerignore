@@ -1,0 +1,42 @@
+# Never send secrets or local junk into a Docker image.
+# The build context is the project root; this file filters it.
+
+# secrets
+.env
+.env.*
+!**/.env.docker.example
+**/.env
+**/.env.*
+!**/.env.docker.example
+*.pem
+*.key
+
+# python
+.venv/
+venv/
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/
+**/.pytest_cache/
+
+# logs and runtime data
+logs/
+**/*.log
+**/storage/
+!services/knowledge/app/storage/
+uploads/
+financeflow_cold/
+
+# tools and git
+.git/
+.gitignore
+.vscode/
+.idea/
+.claude/
+*.zip
+monitoring/prometheus-*/
+monitoring/grafana-*/
+
+# frontend: node_modules and old builds are made fresh inside the nginx image
+**/node_modules/
+frontend/dist/

@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,8 +30,14 @@ class Settings(BaseSettings):
     jwt_issuer: str = "financeflow-identity"
     jwt_audience: str = "financeflow"
 
-    # Files (local folder now, S3-compatible storage later)
+    # Files: "local" = folder STORAGE_DIR (default), "s3" = S3-compatible storage such as MinIO
+    storage_backend: Literal["local", "s3"] = "local"
     storage_dir: Path
+    s3_endpoint_url: str = "http://127.0.0.1:9000"
+    s3_bucket: str = "financeflow-documents"
+    s3_access_key: SecretStr = SecretStr("")
+    s3_secret_key: SecretStr = SecretStr("")
+    s3_region: str = "us-east-1"
     max_upload_mb: int = 25
     min_text_chars: int = 200
 

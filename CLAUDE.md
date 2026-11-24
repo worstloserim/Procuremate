@@ -56,7 +56,9 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
   (`auth.py`, `telemetry.py`, `wiring.py`), `events/publisher.py`, `jobs.py`; tests in `services/<name>/tests/`.
 - The Chat pipeline is in `app/pipeline/graph.py`; every node is wrapped so its time and result are logged as `pipeline_step`.
 - Swappable parts sit behind interfaces, chosen in `app/core/wiring.py`: answer cache (Noop or Redis), file storage
-  (local folder, later MinIO), ingest queue (in-process, later RabbitMQ).
+  (local folder by default, MinIO with `STORAGE_BACKEND=s3`), ingest queue (in-process, later RabbitMQ).
+- The old HTML test pages (Chat `/demo`, Human Support `/agent`, Knowledge `/admin`) were removed on 19 Nov and
+  replaced by the React app in `frontend/`. Services serve only APIs.
 - Shared packages: `ff_auth` (JWT check, `UserPrincipal`, `require_role`), `ff_observability` (request id, JSON logs,
   `/health/live`, `/health/ready`, `/metrics`). `app/core/telemetry.py` adds secret masking and the `ff_*` metrics.
 - New metrics come from log events in `telemetry.py`, not from metric calls in business code. Do not reuse names that
@@ -67,9 +69,16 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 ## Local development (Windows, VS Code, PowerShell)
 
-- Project root: `C:\Users\dhire\OneDrive\Desktop\finance_support`, virtual environment in `.venv`.
-- Installed natively, no Docker: PostgreSQL 18 + pgvector, Memurai, Ollama, Prometheus (`C:\financeflow\tools\prometheus`),
+- Project root: `C:\finance_support` (moved from OneDrive on 23 Nov; the shared packages were re-installed with
+  `pip install -e` from the new path), virtual environment in `.venv`.
+- Installed natively: PostgreSQL 18 + pgvector, Memurai, Ollama, Prometheus (`C:\financeflow\tools\prometheus`),
   Grafana. Groq API key only in `services\chat\.env`. JWT private key in `C:\Users\dhire\.financeflow\`.
+- Docker (added 23 Nov, see README "Run with Docker" and DESIGN.md 12.1): `docker-compose.yml`, profiles `core`
+  (default) and `full`. Scripts: `docker_up.ps1 -Profile core|full`, `docker_down.ps1`, `docker_smoke.ps1`,
+  `docker_seed.ps1`, `use_docker.ps1` / `use_native.ps1` (as Administrator; switch between the two setups).
+  Native and Docker use the same ports, so only one runs at a time. Ollama stays on the host.
+  Python images install `docker/requirements.lock.txt` (exact .venv versions); regenerate it after changing
+  `requirements.txt`. Files that run in Linux keep LF endings (`.gitattributes`).
 - Give full PowerShell commands that start from the project root, and say which folder they must run in
   (`python -m app...` and `alembic` run inside `services\<name>`).
 - Start services only with `.\scripts\start_all.ps1` (a service started from the wrong folder runs the wrong app).
@@ -87,10 +96,12 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] 6. Human Support
 - [x] Observability: masking, metrics, Prometheus alerts, Grafana dashboard
 - [ ] 7. Audit
-- [ ] 8. RabbitMQ, MinIO, Nginx gateway and scaling
+- [x] Docker: compose (core/full), Nginx gateway with the React app, MinIO adapter (default stays local folder)
+- [ ] 8. RabbitMQ (events, ingestion worker), MinIO image choice, gateway rate limits and scaling, scheduler container
 - [ ] 9. Hardening (evaluation set, thresholds, traces, load test, security review, separate DB user for Human Support)
 
-Tests today: Identity 59, Knowledge 18, Chat 35, Human Support 6.
+Tests today: Identity 59, Knowledge 27, Chat 39, Human Support 6, ff_auth 10, Docker files 30 (`docker\tests`),
+frontend 14.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -100,6 +111,8 @@ Tests today: Identity 59, Knowledge 18, Chat 35, Human Support 6.
 - Where alerts are sent (rules exist; delivery is deferred).
 - `MIN_SCORE` (0.60) and `MEMORY_MIN_SIMILARITY` (0.60) values, from an evaluation set.
 - When to move from the demo setup (local folder, in-process ingestion, Chat reading support replies) to MinIO and RabbitMQ.
+- Which S3 image to run in Docker: MinIO no longer publishes free images (`minio/minio`, `minio/mc` cannot be pulled);
+  set `MINIO_IMAGE` / `MINIO_MC_IMAGE` in the root `.env` once chosen.
 
 ## Working rules (all batches)
 - Read CLAUDE.md, DESIGN.md and docs/P2P_DESIGN.md before any change.

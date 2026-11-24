@@ -1,0 +1,108 @@
+# Starts FinanceFlow in Docker and waits until it is healthy.
+# Run from the project folder:
+#   .\scripts\docker_up.ps1                  # core: postgres, redis, migrate, 4 services, nginx (~2.5 GB RAM)
+#   .\scripts\docker_up.ps1 -Profile full    # core + rabbitmq, minio, prometheus, grafana (~3 GB RAM)
+#   -NoBuild   start without rebuilding the images
+# The native services must be stopped first (they use the same ports): .\scripts\use_docker.ps1 does both.
+param(
+    [ValidateSet("core", "full")][string]$Profile = "core",
+    [switch]$NoBuild
+)
+
+. (Join-Path $PSScriptRoot "docker_common.ps1")
+$profileArgs = @(); if ($Profile -eq "full") { $profileArgs = @("--profile", "full") }
+
+# ---------- 1. Checks ----------
+Write-Host "`n1. Checks" -ForegroundColor Cyan
+if (-not (Test-DockerRunning)) { Bad "Docker Desktop is not running. Start it and try again."; exit 1 }
+Ok "Docker is running"
+
+if (-not (Test-Path (Join-Path $root ".env"))) { Bad "Root .env not found."; exit 1 }
+
+# .env.docker for every service (container hostnames only, no secrets), made from the example once
+foreach ($name in $services.Keys) {
+    $example = Join-Path $root "services\$name\.env.docker.example"
+    $target  = Join-Path $root "services\$name\.env.docker"
+    if (-not (Test-Path $target)) { Copy-Item $example $target; Ok "services\$name\.env.docker created from the example" }
+}
+
+# compose checks that every needed key is in the root .env (it prints only errors, never values)
+Compose @profileArgs config --quiet
+if ($LASTEXITCODE -ne 0) { Bad "docker-compose.yml or the root .env has a problem (see the message above)."; exit 1 }
+Ok "compose file and .env keys are complete"
+
+# Gateway port: 80, or 8080 when something on Windows already uses 80 (IIS, HTTP.sys ...)
+if (-not $env:NGINX_PORT) {
+    $config = (Compose config --format json 2>$null | Out-String | ConvertFrom-Json)  # kept in memory, never printed
+    $gatewayPort = [int]($config.services.nginx.ports | Select-Object -First 1).published
+    $config = $null
+    if ($gatewayPort -eq 80 -and (Test-PortBusy 80)) {
+        $env:NGINX_PORT = "8080"
+        Warn "port 80 is busy on Windows: the gateway uses http://localhost:8080 (set NGINX_PORT in .env to choose)"
+        $gatewayPort = 8080
+    }
+} else { $gatewayPort = [int]$env:NGINX_PORT }
+
+# Ports the containers need must be free (a native copy still running is the usual reason)
+$needed = @{ 8001 = "identity"; 8002 = "knowledge"; 8003 = "chat"; 8004 = "human_support"; $gatewayPort = "nginx" }
+if (-not $env:DOCKER_PG_PORT)    { $needed[5432] = "postgres (native PostgreSQL?)" }
+if (-not $env:DOCKER_REDIS_PORT) { $needed[6379] = "redis (Memurai?)" }
+if ($Profile -eq "full") {
+    if (-not $env:DOCKER_GRAFANA_PORT)    { $needed[3000] = "grafana (native Grafana?)" }
+    if (-not $env:DOCKER_PROMETHEUS_PORT) { $needed[9090] = "prometheus (native Prometheus?)" }
+}
+$running = (Compose ps --services --status running 2>$null)
+$busy = @()
+foreach ($port in $needed.Keys) {
+    $owner = $needed[$port]
+    $mine = $running -contains (($owner -split " ")[0])   # already our own container: fine
+    if (-not $mine -and (Test-PortBusy $port)) { $busy += "$port ($owner)" }
+}
+if ($busy.Count -gt 0) {
+    Bad ("these ports are already in use: " + ($busy -join ", "))
+    Write-Host "        Stop the native copies first: .\scripts\use_docker.ps1 (as Administrator)" -ForegroundColor Yellow
+    exit 1
+}
+Ok "ports are free"
+
+# ---------- 2. Build and start ----------
+Write-Host "`n2. Start ($Profile)" -ForegroundColor Cyan
+$upArgs = @("up", "-d"); if (-not $NoBuild) { $upArgs += "--build" }
+Compose @profileArgs @upArgs
+if ($LASTEXITCODE -ne 0) {
+    Bad "docker compose up failed. Logs: docker compose logs migrate   (or identity, knowledge ...)"
+    exit 1
+}
+
+# ---------- 3. Wait until healthy ----------
+Write-Host "`n3. Health" -ForegroundColor Cyan
+$allOk = $true
+foreach ($name in $services.Keys) {
+    $port = $services[$name]; $state = "down"
+    for ($i = 0; $i -lt 45; $i++) {
+        try {
+            $ready = Invoke-RestMethod "http://127.0.0.1:$port/health/ready" -TimeoutSec 3
+            if ($ready.status -eq "ready") { $state = "ready"; break }
+        } catch {
+            if ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 503) { $state = "degraded" }
+        }
+        Start-Sleep 2
+    }
+    if ($state -eq "ready") { Ok "$name ready on $port" }
+    elseif ($state -eq "degraded") { Warn "$name is up on $port but a dependency is failing (see /health/ready)"; $allOk = $false }
+    else { Bad "$name is not answering on $port. Logs: docker compose logs $name"; $allOk = $false }
+}
+try { Invoke-WebRequest "http://127.0.0.1:$gatewayPort/" -UseBasicParsing -TimeoutSec 5 | Out-Null; Ok "nginx gateway on http://localhost:$gatewayPort" }
+catch { Bad "nginx gateway is not answering on $gatewayPort. Logs: docker compose logs nginx"; $allOk = $false }
+
+Write-Host ""
+if ($allOk) { Write-Host "FinanceFlow is running in Docker ($Profile)." -ForegroundColor Green }
+else { Write-Host "Some checks failed (see above). Details: .\scripts\docker_smoke.ps1" -ForegroundColor Red }
+Write-Host "  App (React)   : http://localhost:$gatewayPort"
+Write-Host "  API docs      : http://127.0.0.1:8001/docs  8002/docs  8003/docs  8004/docs"
+if ($Profile -eq "full") {
+    Write-Host "  Grafana       : http://localhost:3000      Prometheus : http://127.0.0.1:9090"
+    Write-Host "  RabbitMQ UI   : http://localhost:15672     MinIO      : http://localhost:9001"
+}
+Write-Host "  Empty database? Create the admin and test policies: .\scripts\docker_seed.ps1 -AdminEmail you@company.com"
+if (-not $allOk) { exit 1 }

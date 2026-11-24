@@ -19,6 +19,8 @@ logs/
 *.log
 financeflow_cold/
 storage/
+# ...but the Knowledge code package named "storage" is source code, not data
+!services/knowledge/app/storage/
 uploads/
 
 # tools

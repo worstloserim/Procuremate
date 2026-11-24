@@ -1,0 +1,126 @@
+"""Static checks of the Docker setup (no Docker needed). Run from the project root:
+
+    .venv\\Scripts\\python.exe -m pytest docker\\tests -q
+"""
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+COMPOSE = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+SERVICES = {"identity": 8001, "knowledge": 8002, "chat": 8003, "human_support": 8004}
+CORE = {"postgres", "redis", "migrate", "nginx", *SERVICES}
+FULL = {"rabbitmq", "minio", "minio-init", "prometheus", "grafana"}
+SECRET_NAME = re.compile(r"PASSWORD|SECRET|API_KEY|TOKEN|SERVICE_KEY|ACCESS_KEY|SECRET_KEY", re.I)
+
+
+def test_profiles_core_and_full():
+    services = COMPOSE["services"]
+    assert set(services) == CORE | FULL
+    for name in CORE:
+        assert "profiles" not in services[name], f"{name} must start with plain `docker compose up`"
+    for name in FULL:
+        assert services[name]["profiles"] == ["full"], name
+
+
+@pytest.mark.parametrize("name,port", SERVICES.items())
+def test_service_dockerfile(name, port):
+    text = (ROOT / "services" / name / "Dockerfile").read_text(encoding="utf-8")
+    assert text.startswith("#") and "FROM python:3.13-slim" in text
+    assert "\nUSER app\n" in text, "must run as the non-root user"
+    assert f"http://127.0.0.1:{port}/health/live" in text, "HEALTHCHECK on /health/live"
+    assert f'"--port", "{port}"' in text
+    # data folders exist and belong to the app user before any VOLUME line
+    chown = text.index("chown -R app:app /data")
+    assert "mkdir -p /data/files /data/cold" in text
+    if "VOLUME" in text:
+        assert chown < text.index("VOLUME")
+
+
+@pytest.mark.parametrize("name,port", SERVICES.items())
+def test_service_in_compose(name, port):
+    service = COMPOSE["services"][name]
+    assert f"127.0.0.1:{port}:{port}" in service["ports"], "direct port stays open"
+    deps = service["depends_on"]
+    assert deps["postgres"]["condition"] == "service_healthy"
+    assert deps["redis"]["condition"] == "service_healthy"
+    assert deps["migrate"]["condition"] == "service_completed_successfully"
+    assert deps["rabbitmq"]["required"] is False and deps["minio"]["required"] is False
+    assert "host.docker.internal:host-gateway" in service["extra_hosts"]
+
+
+def _all_env():
+    for name, service in COMPOSE["services"].items():
+        for key, value in (service.get("environment") or {}).items():
+            yield name, key, str(value)
+
+
+def test_no_secret_values_in_compose():
+    for service, key, value in _all_env():
+        if SECRET_NAME.search(key):
+            assert value.startswith("${") or value == "not-used-by-migrations", f"{service}.{key}"
+        if key.endswith("DATABASE_URL"):
+            assert re.search(r":\$\{[A-Z_]+_DB_PASSWORD\}@postgres:5432/", value), f"{service}.{key}"
+
+
+def test_jwt_key_is_mounted_read_only_from_env():
+    volumes = COMPOSE["services"]["identity"]["volumes"]
+    assert any(v.startswith("${JWT_PRIVATE_KEY_HOST_PATH") and v.endswith(":/run/secrets/jwt_private.pem:ro")
+               for v in volumes)
+
+
+@pytest.mark.parametrize("name", SERVICES)
+def test_env_docker_example_has_no_secrets(name):
+    path = ROOT / "services" / name / ".env.docker.example"
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.startswith("#"):
+            key, _, value = line.partition("=")
+            assert not SECRET_NAME.search(key), f"{path.name}: {key} belongs in the root .env"
+            assert "127.0.0.1" not in value and "localhost" not in value, f"{key} must use a container name"
+
+
+def test_dockerignore_keeps_secrets_and_junk_out():
+    lines = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    for needed in (".env", ".venv/", "logs/", "**/__pycache__/", "**/*.egg-info/", ".git/", "*.pem"):
+        assert needed in lines, needed
+
+
+def test_nginx_routes_and_blocks():
+    conf = (ROOT / "docker" / "nginx" / "default.conf").read_text(encoding="utf-8")
+    for prefix, upstream in [("/api/identity/", "identity:8001/"), ("/api/knowledge/", "knowledge:8002/"),
+                             ("/api/chat/", "chat:8003/"), ("/api/support/", "human_support:8004/")]:
+        assert re.search(rf"location {re.escape(prefix)} \{{[^}}]*proxy_pass http://{re.escape(upstream)};", conf)
+    assert "(search|citations/validate)" in conf
+    assert "metrics(/|$)" in conf
+    assert "location = /handoffs " in conf and "location = /api/support/handoffs " in conf
+    # SSE: no buffering on both chat entries
+    for prefix in ("/api/chat/", "/v1/"):
+        block = conf[conf.index(f"location {prefix} {{"):]
+        block = block[: block.index("}")]
+        for setting in ("proxy_http_version 1.1;", 'proxy_set_header Connection "";', "proxy_buffering off;",
+                        "proxy_cache off;", "gzip off;", "proxy_read_timeout 300s;"):
+            assert setting in block, f"{prefix}: {setting}"
+
+
+LF_FILES = [
+    "docker/postgres/init.sh", "docker/migrate/migrate.sh", "docker/migrate/Dockerfile",
+    "docker/nginx/Dockerfile", "docker/nginx/default.conf", "docker/nginx/proxy_headers.conf",
+    "docker-compose.yml", "monitoring/prometheus.docker.yml",
+    *[f"services/{name}/Dockerfile" for name in SERVICES],
+]
+
+
+@pytest.mark.parametrize("relative", LF_FILES)
+def test_container_files_use_lf(relative):
+    assert b"\r\n" not in (ROOT / relative).read_bytes(), f"{relative} has CRLF line endings"
+
+
+def test_postgres_init_creates_every_database_without_password_literals():
+    text = (ROOT / "docker" / "postgres" / "init.sh").read_text(encoding="utf-8")
+    for db, user in [("ff_identity_db", "ff_identity"), ("ff_knowledge_db", "ff_knowledge"),
+                     ("ff_chat_db", "ff_chat"), ("ff_support_db", "ff_support"), ("ff_audit_db", "ff_audit")]:
+        assert re.search(rf"CREATE DATABASE {db}\s+OWNER {user};", text)
+    assert re.findall(r"PASSWORD\s+:'\w+'", text) and "PASSWORD '" not in text
+    assert text.count("CREATE EXTENSION IF NOT EXISTS vector;") == 2

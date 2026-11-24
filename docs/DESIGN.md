@@ -1,6 +1,6 @@
 # FinanceFlow AI: Design
 
-Updated 19 Nov 2026 · describes what is built and running. 19 Nov: HTML test pages removed from the services; React frontend added.
+Updated 23 Nov 2026 · describes what is built and running. 19 Nov: the old HTML test pages (Chat `/demo`, Human Support `/agent`, Knowledge `/admin`) were removed from the services and replaced by the React app in `frontend/`. 23 Nov: Docker setup added next to the native one (section 12); docs/P2P_DESIGN.md section 11 wins over "no Docker".
 
 FinanceFlow AI answers employees' finance questions only from the company finance documents they are allowed to read. Every answer cites its sources. When the assistant cannot answer, it offers to pass the question to a finance support person, who replies in the same chat.
 
@@ -74,12 +74,12 @@ FinanceFlow AI answers employees' finance questions only from the company financ
 | Pipeline | LangGraph `StateGraph`, one run per question, no checkpointer |
 | LLM | Groq: `openai/gpt-oss-20b` (light) and `openai/gpt-oss-120b` (heavy); optional local Ollama model as last fallback |
 | Embeddings | Ollama `nomic-embed-text`, on the same machine (document text is embedded locally) |
-| Cache | Memurai (Redis for Windows) |
-| File storage | Local folder behind an `ObjectStore` interface |
+| Cache | Memurai (Redis for Windows) natively; the `redis` container in Docker |
+| File storage | `ObjectStore` interface: local folder (default, `STORAGE_BACKEND=local`) or S3-compatible storage such as MinIO (`STORAGE_BACKEND=s3`) |
 | Shared packages | `packages/ff_observability` (logs, request id, metrics, health), `packages/ff_auth` (token check, roles) |
 | Monitoring | Prometheus and Grafana, installed natively |
 | Frontend | React 18 + Vite 5 in `frontend/`, plain CSS, no other libraries. Tests: Node's built-in test runner |
-| Setup | Windows, no Docker. Every service is a Uvicorn process on its own port |
+| Setup | Two ways, same ports and same behaviour: native Windows (every service a Uvicorn process) or Docker compose (one container per service, Nginx gateway in front). See section 12 |
 
 | Decision | Choice |
 | --- | --- |
@@ -133,7 +133,7 @@ FinanceFlow AI answers employees' finance questions only from the company financ
 
 **Upload and processing**
 
-1. A knowledge admin uploads a file (PDF, DOCX, MD or TXT, up to 25 MB). The file goes to the local storage folder.
+1. A knowledge admin uploads a file (PDF, DOCX, MD or TXT, up to 25 MB). The file goes to the file store: the local storage folder (default) or a MinIO bucket when `STORAGE_BACKEND=s3` (settings `S3_ENDPOINT_URL`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`).
 2. Processing starts right away in the same service (behind an `IngestQueue` interface): extract text, split into chunks of about 2000 characters with 200 overlap, embed with `search_document:` prefix.
 3. In one transaction the chunks are saved, the version becomes `ready`, the document points to it, and the old version becomes `superseded` and loses its chunks.
 4. A file with no extractable text (for example a scan) is marked `failed` with a reason. An older version keeps serving.
@@ -254,7 +254,7 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 - Every log line passes a masking filter: tokens, `Bearer` values, Groq keys, passwords, database passwords and private keys become `***`.
 - Personal data in questions is masked before it is stored or sent to support.
 - Every endpoint checks the token and role itself. Someone else's chat or request returns 404, the same as a missing one.
-- The backend serves only APIs, no web pages, so no CORS is configured. The React frontend reaches every service through one address: the Vite proxy now, the Nginx gateway later.
+- The backend serves only APIs, no web pages, so no CORS is configured. The React frontend reaches every service through one address: the Vite proxy natively, the Nginx gateway in Docker.
 - The frontend keeps the access and refresh token in the tab's `sessionStorage` (gone when the tab closes). It hides screens the user's roles cannot use, but that is only for a tidy menu: every service still checks the token and role.
 - Before `git init`: add a `.gitignore` for `.env`, `.venv`, `logs`, `__pycache__`, `*.egg-info`, `frontend/node_modules` and `frontend/dist`.
 
@@ -330,7 +330,22 @@ These metrics are made from the log events the code already writes, so business 
 | `scripts\run_retention.ps1` | All retention jobs |
 | `scripts\setup_human_support.ps1` | One-time setup for Human Support |
 
-**Tests** (`python -m pytest -q` in each service folder; database tests run inside a transaction that is rolled back): Identity 59, Knowledge 19, Chat 39, Human Support 6. Frontend: `npm test` in `frontend` (14 tests, no backend needed).
+**Tests** (`python -m pytest -q` in each service folder; database tests run inside a transaction that is rolled back): Identity 59, Knowledge 27, Chat 39, Human Support 6. Docker files: `python -m pytest docker\tests` from the project root (30, no Docker needed). Frontend: `npm test` in `frontend` (14 tests, no backend needed).
+
+### 12.1 Run with Docker (added 23 Nov)
+
+Details and commands: `README.md`, section "Run with Docker". The native scripts above keep working; only one of the two setups can run at a time because they use the same ports.
+
+| Profile | Containers | RAM (about) |
+| --- | --- | --- |
+| `core` (default) | postgres (pgvector, PostgreSQL 18), redis, migrate (one-off `alembic upgrade head` for every service), identity, knowledge, chat, human_support, nginx | 2.5 GB |
+| `full` | core + rabbitmq (with management UI), minio (+ minio-init for the bucket), prometheus, grafana | 3 GB |
+
+- Same ports as native: services 8001-8004, bound to 127.0.0.1. Ollama stays on the Windows host (`http://host.docker.internal:11434`).
+- Mode of each service in Docker: Identity and Human Support only PostgreSQL. Knowledge: local folder on a Docker volume (`/data/files`) and in-process ingestion, as native; MinIO only with `STORAGE_BACKEND=s3`. Chat: Redis container for the cache, cold storage on a volume (`/data/cold`). RabbitMQ runs in `full` but no service uses it yet (section 13).
+- Nginx (`http://localhost`, or `:8080` when Windows already uses port 80) serves the React app and routes `/api/<service>/...` like the Vite proxy, plus direct paths (`/auth`, `/users`, `/.well-known`, `/admin/users` → Identity; `/v1`, `/admin/retention-policies` → Chat with SSE unbuffered; `/documents`, other `/admin` → Knowledge; `/handoffs`, `/agent` → Human Support). Internal endpoints return 404 at the gateway: `/search`, `/citations/validate`, `/metrics`, `POST /handoffs`.
+- Settings: `services\<name>\.env.docker` (container hostnames, made from `.env.docker.example`); passwords stay in the root `.env`, the JWT private key is mounted read-only from `JWT_PRIVATE_KEY_HOST_PATH`.
+- Not in Docker yet: the retention jobs (Windows Task Scheduler); a scheduler container comes later.
 
 ---
 
@@ -339,9 +354,10 @@ These metrics are made from the log events the code already writes, so business 
 | Item | Note |
 | --- | --- |
 | Audit service | Insert-only audit records, readable only by `auditor`, fed by the outbox events |
-| RabbitMQ | Sends outbox events between services; replaces Chat reading replies from Human Support and runs document processing as a separate worker |
-| Object storage (MinIO) | Replaces the local folder through the same `ObjectStore` interface |
-| Nginx gateway | One address for all services, routing, rate limits and load balancing across copies |
+| RabbitMQ | Container runs in the Docker `full` profile. Still to build: sending outbox events between services, replacing Chat reading replies from Human Support, document processing as a separate worker |
+| Object storage (MinIO) | Adapter built (`STORAGE_BACKEND=s3`); the default stays the local folder. Open: MinIO no longer publishes free Docker images, so the image to use must be chosen |
+| Nginx gateway | Built for Docker (routing, SSE, internal endpoints blocked). Still to do: rate limits and load balancing across copies |
+| Scheduler container | Runs the retention jobs in Docker (today: Windows Task Scheduler, native only) |
 | Traces | OpenTelemetry with a trace viewer, and Langfuse for LLM calls. Today `request_id` and `trace.ps1` cover this |
 | Alert delivery | Email or chat notifications for Prometheus alerts |
 | Separate database user for Human Support | It uses Chat's user in this version |

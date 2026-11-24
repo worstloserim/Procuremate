@@ -1,0 +1,9 @@
+# Grafana in Docker: Prometheus as the default data source (the dashboard picks the default one).
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

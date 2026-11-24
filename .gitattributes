@@ -1,0 +1,9 @@
+# Files that run inside Linux containers must keep LF line endings,
+# even when Git on Windows would turn them into CRLF ("bad interpreter" errors otherwise).
+*.sh            text eol=lf
+Dockerfile      text eol=lf
+*.Dockerfile    text eol=lf
+*.conf          text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+docker/requirements.lock.txt text eol=lf

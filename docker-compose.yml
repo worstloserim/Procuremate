@@ -1,0 +1,267 @@
+# FinanceFlow AI in Docker (docs/P2P_DESIGN.md section 11; DESIGN.md section 3 "Run with Docker").
+#
+#   core (default):  postgres, redis, migrate, identity, knowledge, chat, human_support, nginx
+#   full:            core + rabbitmq, minio (+ minio-init), prometheus, grafana
+#
+#   .\scripts\docker_up.ps1                 # core
+#   .\scripts\docker_up.ps1 -Profile full   # everything
+#   docker compose up -d                    # core, plain compose
+#   docker compose --profile full up -d     # everything, plain compose
+#
+# Values come from the root .env (compose reads it automatically). This file has no secrets:
+# a missing key stops compose with a clear message (${KEY:?...}).
+# Ollama stays on the Windows host: http://host.docker.internal:11434
+# Host ports are bound to 127.0.0.1 only (same as the native services). Infra ports can be moved with
+# DOCKER_PG_PORT, DOCKER_REDIS_PORT, DOCKER_GRAFANA_PORT ... when a native copy still uses the default.
+
+name: financeflow
+
+x-python-service: &python-service
+  restart: unless-stopped
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # Ollama on the Windows host
+  depends_on: &service-deps
+    postgres:     { condition: service_healthy }
+    redis:        { condition: service_healthy }
+    migrate:      { condition: service_completed_successfully }
+    rabbitmq:     { condition: service_healthy, required: false }   # only in the "full" profile
+    minio:        { condition: service_healthy, required: false }   # only in the "full" profile
+
+x-common-env: &common-env
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  JWT_ISSUER: ${JWT_ISSUER:-financeflow-identity}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-financeflow}
+
+services:
+
+  # ---------------------------------------------------------------- core: infrastructure
+  postgres:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?add POSTGRES_SUPERUSER_PASSWORD to the root .env (superuser of the Docker postgres)}
+      IDENTITY_DB_PASSWORD: ${IDENTITY_DB_PASSWORD:?missing in the root .env}
+      KNOWLEDGE_DB_PASSWORD: ${KNOWLEDGE_DB_PASSWORD:?missing in the root .env}
+      CHAT_DB_PASSWORD: ${CHAT_DB_PASSWORD:?missing in the root .env}
+      SUPPORT_DB_PASSWORD: ${SUPPORT_DB_PASSWORD:?missing in the root .env}
+      AUDIT_DB_PASSWORD: ${AUDIT_DB_PASSWORD:?missing in the root .env}
+    volumes:
+      - pg_data:/var/lib/postgresql
+      - ./docker/postgres/init.sh:/docker-entrypoint-initdb.d/01-financeflow.sh:ro
+    ports:
+      - "127.0.0.1:${DOCKER_PG_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ff_chat_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DOCKER_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: { context: ., dockerfile: docker/migrate/Dockerfile }
+    image: financeflow/migrate:local
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      IDENTITY_DATABASE_URL: postgresql+asyncpg://ff_identity:${IDENTITY_DB_PASSWORD}@postgres:5432/ff_identity_db
+      KNOWLEDGE_DATABASE_URL: postgresql+asyncpg://ff_knowledge:${KNOWLEDGE_DB_PASSWORD}@postgres:5432/ff_knowledge_db
+      CHAT_DATABASE_URL: postgresql+asyncpg://ff_chat:${CHAT_DB_PASSWORD}@postgres:5432/ff_chat_db
+      SUPPORT_DATABASE_URL: postgresql+asyncpg://ff_chat:${CHAT_DB_PASSWORD}@postgres:5432/ff_support_db
+      # Each service's settings.py insists on these; migrations never use them.
+      JWT_PRIVATE_KEY_PATH: /nonexistent/not-used-by-migrations.pem
+      IDENTITY_JWKS_URL: http://identity:8001/.well-known/jwks.json
+      STORAGE_DIR: /data/files
+      INTERNAL_SERVICE_KEY: not-used-by-migrations
+      GROQ_API_KEY: not-used-by-migrations
+
+  # ---------------------------------------------------------------- core: FinanceFlow services
+  identity:
+    <<: *python-service
+    build: { context: ., dockerfile: services/identity/Dockerfile }
+    image: financeflow/identity:local
+    env_file:
+      - services/identity/.env.docker
+    environment:
+      <<: *common-env
+      DATABASE_URL: postgresql+asyncpg://ff_identity:${IDENTITY_DB_PASSWORD}@postgres:5432/ff_identity_db
+    volumes:
+      - ${JWT_PRIVATE_KEY_HOST_PATH:?add JWT_PRIVATE_KEY_HOST_PATH (the JWT private key file) to the root .env}:/run/secrets/jwt_private.pem:ro
+    ports:
+      - "127.0.0.1:8001:8001"
+
+  knowledge:
+    <<: *python-service
+    build: { context: ., dockerfile: services/knowledge/Dockerfile }
+    image: financeflow/knowledge:local
+    depends_on:
+      <<: *service-deps
+      identity: { condition: service_healthy }
+    env_file:
+      - services/knowledge/.env.docker
+    environment:
+      <<: *common-env
+      DATABASE_URL: postgresql+asyncpg://ff_knowledge:${KNOWLEDGE_DB_PASSWORD}@postgres:5432/ff_knowledge_db
+      # Used only when STORAGE_BACKEND=s3 (services/knowledge/.env.docker)
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:-}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-}
+    volumes:
+      - knowledge_files:/data/files
+    ports:
+      - "127.0.0.1:8002:8002"
+
+  chat:
+    <<: *python-service
+    build: { context: ., dockerfile: services/chat/Dockerfile }
+    image: financeflow/chat:local
+    depends_on:
+      <<: *service-deps
+      identity: { condition: service_healthy }
+    env_file:
+      - services/chat/.env          # GROQ_API_KEY and model settings (read by compose, never copied)
+      - services/chat/.env.docker   # container hostnames win over the native ones above
+    environment:
+      <<: *common-env
+      DATABASE_URL: postgresql+asyncpg://ff_chat:${CHAT_DB_PASSWORD}@postgres:5432/ff_chat_db
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?missing in the root .env (scripts\setup_human_support.ps1 makes it)}
+    volumes:
+      - chat_cold:/data/cold
+    ports:
+      - "127.0.0.1:8003:8003"
+
+  human_support:
+    <<: *python-service
+    build: { context: ., dockerfile: services/human_support/Dockerfile }
+    image: financeflow/human_support:local
+    depends_on:
+      <<: *service-deps
+      identity: { condition: service_healthy }
+    env_file:
+      - services/human_support/.env.docker
+    environment:
+      <<: *common-env
+      # Same as native for now: Human Support uses Chat's DB user on ff_support_db.
+      DATABASE_URL: postgresql+asyncpg://ff_chat:${CHAT_DB_PASSWORD}@postgres:5432/ff_support_db
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?missing in the root .env}
+    ports:
+      - "127.0.0.1:8004:8004"
+
+  nginx:
+    build: { context: ., dockerfile: docker/nginx/Dockerfile }
+    image: financeflow/nginx:local
+    restart: unless-stopped
+    depends_on:
+      identity:      { condition: service_healthy }
+      knowledge:     { condition: service_healthy }
+      chat:          { condition: service_healthy }
+      human_support: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:${NGINX_PORT:-80}:80"
+
+  # ---------------------------------------------------------------- full profile
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    profiles: [full]
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?missing in the root .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?missing in the root .env}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:${DOCKER_RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${DOCKER_RABBITMQ_UI_PORT:-15672}:15672"   # management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    # NOTE (Nov 2026): MinIO no longer publishes free images on Docker Hub / quay.io, so the default
+    # cannot be pulled. Set MINIO_IMAGE / MINIO_MC_IMAGE in the root .env once an image is chosen.
+    image: ${MINIO_IMAGE:-minio/minio:latest}
+    profiles: [full]
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?missing in the root .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?missing in the root .env}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "127.0.0.1:${DOCKER_MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${DOCKER_MINIO_UI_PORT:-9001}:9001"         # web console
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio-init:   # creates the documents bucket once MinIO is up, then exits
+    image: ${MINIO_MC_IMAGE:-minio/mc:latest}
+    profiles: [full]
+    restart: "no"
+    depends_on:
+      minio: { condition: service_healthy }
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?missing in the root .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?missing in the root .env}
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null &&
+        mc mb --ignore-existing local/financeflow-documents
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [full]
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring/prometheus.docker.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${DOCKER_PROMETHEUS_PORT:-9090}:9090"
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    profiles: [full]
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?missing in the root .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/financeflow-dashboard.json:/var/lib/grafana/dashboards/financeflow-dashboard.json:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${DOCKER_GRAFANA_PORT:-3000}:3000"
+
+volumes:
+  pg_data:
+  knowledge_files:
+  chat_cold:
+  rabbitmq_data:
+  minio_data:
+  prometheus_data:
+  grafana_data:
