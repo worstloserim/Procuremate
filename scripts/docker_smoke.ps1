@@ -42,6 +42,12 @@ foreach ($c in $rows) {
         Bad "$($c.Service): $($c.Health)"; $script:failed++
     } else { Ok "$($c.Service): running $(if ($c.Health) { "($($c.Health))" })" }
 }
+# Workers must exist and be healthy (heartbeat younger than 2 x P2P_TIMER_INTERVAL_SECONDS)
+foreach ($name in $workers) {
+    $health = Get-ContainerHealth $name
+    if ($health -eq "healthy") { Ok "$name is running and healthy (heartbeat fresh)" }
+    else { Bad "$name is $health (expected healthy). Logs: docker compose logs $name"; $script:failed++ }
+}
 
 # ---------- 2. Services on their own ports ----------
 Write-Host "`n2. Services (direct ports)" -ForegroundColor Cyan
@@ -62,7 +68,7 @@ Write-Host "`n3. Gateway $gw" -ForegroundColor Cyan
 $page = Expect "React app /" GET "$gw/" 200
 if ($page.body -notmatch 'id="root"') { Bad "React app: index.html without the root element"; $script:failed++ }
 Expect "React app deep link /anything (SPA fallback)" GET "$gw/some/page" 200 | Out-Null
-foreach ($svc in "identity", "knowledge", "chat", "support") {
+foreach ($svc in "identity", "knowledge", "chat", "support", "p2p") {
     Expect "/api/$svc/health/ready" GET "$gw/api/$svc/health/ready" 200, 503 | Out-Null
 }
 Expect "/api/identity/.well-known/jwks.json" GET "$gw/api/identity/.well-known/jwks.json" 200 | Out-Null
@@ -75,13 +81,16 @@ Expect "/v1/conversations needs a token (chat)" GET "$gw/v1/conversations" 401 |
 Expect "/api/chat/v1/chat/stream needs a token" POST "$gw/api/chat/v1/chat/stream" 401 | Out-Null
 Expect "/documents needs a token (knowledge)" GET "$gw/documents" 401 | Out-Null
 Expect "/handoffs/queue needs a token (human_support)" GET "$gw/handoffs/queue" 401 | Out-Null
+$p2pTitle = Get-Status GET "$gw/api/p2p/openapi.json"
+if ($p2pTitle.code -eq 200 -and $p2pTitle.body -match '"title":\s*"p2p"') { Ok "/api/p2p/ reaches the p2p service" }
+else { Bad "/api/p2p/openapi.json -> $($p2pTitle.code) (expected the p2p service)"; $script:failed++ }
 
 Write-Host "`n4. Internal endpoints are blocked at the gateway" -ForegroundColor Cyan
 foreach ($path in "/search", "/api/knowledge/search", "/api/knowledge//search",
                   "/citations/validate", "/api/knowledge/citations/validate") {
     Expect "POST $path" POST "$gw$path" 404 | Out-Null
 }
-foreach ($path in "/metrics", "/api/identity/metrics", "/api/knowledge/metrics", "/api/chat/metrics", "/api/support/metrics") {
+foreach ($path in "/metrics", "/api/identity/metrics", "/api/knowledge/metrics", "/api/chat/metrics", "/api/support/metrics", "/api/p2p/metrics") {
     Expect "GET $path" GET "$gw$path" 404 | Out-Null
 }
 foreach ($path in "/handoffs", "/api/support/handoffs") { Expect "POST $path (Chat only)" POST "$gw$path" 404 | Out-Null }

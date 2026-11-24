@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 59, Knowledge 34, Chat 62, Human Support 6, ff_auth 10, Docker files 30 (`docker\tests`),
-frontend 14.
+Tests today: Identity 59, Knowledge 34, Chat 62, Human Support 6, P2P 21, ff_auth 10, Docker files 39
+(`docker\tests`), frontend 14.
 
 ## Open decisions (ask the owner, do not guess)
 

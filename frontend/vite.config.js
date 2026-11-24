@@ -8,7 +8,8 @@ import react from "@vitejs/plugin-react";
 const to = (port) => ({
   target: `http://127.0.0.1:${port}`,
   changeOrigin: true,
-  rewrite: (path) => path.replace(/^\/api\/[a-z_]+/, ""),
+  // [a-z0-9_]: service names may contain digits (p2p), same as the Nginx rules
+  rewrite: (path) => path.replace(/^\/api\/[a-z0-9_]+/, ""),
 });
 
 export default defineConfig({
@@ -22,6 +23,7 @@ export default defineConfig({
       "/api/knowledge": to(8002),
       "/api/chat": to(8003),
       "/api/support": to(8004),
+      "/api/p2p": to(8005),
     },
   },
 });

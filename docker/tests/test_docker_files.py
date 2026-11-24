@@ -10,8 +10,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
-SERVICES = {"identity": 8001, "knowledge": 8002, "chat": 8003, "human_support": 8004}
-CORE = {"postgres", "redis", "migrate", "nginx", *SERVICES}
+SERVICES = {"identity": 8001, "knowledge": 8002, "chat": 8003, "human_support": 8004, "p2p": 8005}
+WORKERS = {"p2p_worker"}
+CORE = {"postgres", "redis", "migrate", "nginx", *SERVICES, *WORKERS}
 FULL = {"rabbitmq", "minio", "minio-init", "prometheus", "grafana"}
 SECRET_NAME = re.compile(r"PASSWORD|SECRET|API_KEY|TOKEN|SERVICE_KEY|ACCESS_KEY|SECRET_KEY", re.I)
 
@@ -62,7 +63,56 @@ def test_no_secret_values_in_compose():
         if SECRET_NAME.search(key):
             assert value.startswith("${") or value == "not-used-by-migrations", f"{service}.{key}"
         if key.endswith("DATABASE_URL"):
-            assert re.search(r":\$\{[A-Z_]+_DB_PASSWORD\}@postgres:5432/", value), f"{service}.{key}"
+            assert re.search(r":\$\{[A-Z0-9_]+_DB_PASSWORD\}@postgres:5432/", value), f"{service}.{key}"
+
+
+def test_p2p_worker_uses_the_p2p_image_and_a_heartbeat_healthcheck():
+    worker, api = COMPOSE["services"]["p2p_worker"], COMPOSE["services"]["p2p"]
+    assert worker["image"] == api["image"] == "financeflow/p2p:local"
+    assert worker["command"] == ["python", "-m", "app.worker"]
+    assert worker["healthcheck"]["test"] == ["CMD", "python", "-m", "app.worker", "--check-health"]
+    assert "ports" not in worker, "the worker has no HTTP port"
+    assert worker["depends_on"]["p2p"]["condition"] == "service_healthy"
+    assert worker["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+    assert worker["environment"]["DATABASE_URL"] == api["environment"]["DATABASE_URL"]
+    assert "ff_p2p:${P2P_DB_PASSWORD}@postgres:5432/ff_p2p_db" in api["environment"]["DATABASE_URL"]
+
+
+def test_migrate_runs_p2p():
+    script = (ROOT / "docker" / "migrate" / "migrate.sh").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "docker" / "migrate" / "Dockerfile").read_text(encoding="utf-8")
+    assert 'migrate p2p           "$P2P_DATABASE_URL"' in script
+    assert "COPY services/p2p /app/services/p2p" in dockerfile
+    assert "ff_p2p_db" in COMPOSE["services"]["migrate"]["environment"]["P2P_DATABASE_URL"]
+
+
+def test_prometheus_scrapes_p2p():
+    for name, target in (("prometheus.yml", "127.0.0.1:8005"), ("prometheus.docker.yml", "p2p:8005")):
+        config = yaml.safe_load((ROOT / "monitoring" / name).read_text(encoding="utf-8"))
+        jobs = {job["job_name"]: job["static_configs"][0]["targets"] for job in config["scrape_configs"]}
+        assert jobs["p2p"] == [target], name
+
+
+def test_vite_proxy_matches_the_gateway():
+    vite = (ROOT / "frontend" / "vite.config.js").read_text(encoding="utf-8")
+    for prefix, port in (("identity", 8001), ("knowledge", 8002), ("chat", 8003), ("support", 8004), ("p2p", 8005)):
+        assert f'"/api/{prefix}": to({port})' in vite, prefix
+    assert r"/^\/api\/[a-z0-9_]+/" in vite, "prefix rewrite must also strip names with digits (/api/p2p)"
+
+
+def test_root_env_example_has_every_compose_key_and_no_real_values():
+    compose_text = "\n".join(line.split("#", 1)[0] for line in
+                             (ROOT / "docker-compose.yml").read_text(encoding="utf-8").splitlines())
+    needed = set(re.findall(r"\$\{([A-Z0-9_]+)", compose_text))
+    example = {}
+    for line in (ROOT / ".env.example").read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            key, _, value = line.partition("=")
+            example[key.strip()] = value.strip()
+    assert needed <= set(example), f"missing in .env.example: {sorted(needed - set(example))}"
+    for key, value in example.items():
+        if SECRET_NAME.search(key):
+            assert value in ("", "CHANGE_ME") or value.startswith("CHANGE_ME"), f"{key} must be a placeholder"
 
 
 def test_jwt_key_is_mounted_read_only_from_env():
@@ -90,10 +140,15 @@ def test_dockerignore_keeps_secrets_and_junk_out():
 def test_nginx_routes_and_blocks():
     conf = (ROOT / "docker" / "nginx" / "default.conf").read_text(encoding="utf-8")
     for prefix, upstream in [("/api/identity/", "identity:8001/"), ("/api/knowledge/", "knowledge:8002/"),
-                             ("/api/chat/", "chat:8003/"), ("/api/support/", "human_support:8004/")]:
+                             ("/api/chat/", "chat:8003/"), ("/api/support/", "human_support:8004/"),
+                             ("/api/p2p/", "p2p:8005/")]:
         assert re.search(rf"location {re.escape(prefix)} \{{[^}}]*proxy_pass http://{re.escape(upstream)};", conf)
     assert "(search|citations/validate)" in conf
     assert "metrics(/|$)" in conf
+    # the metrics block must also match service names with digits (/api/p2p/metrics)
+    metrics_rule = re.search(r"location ~ (\S*metrics\S*)", conf).group(1)
+    for path in ("/metrics", "/api/chat/metrics", "/api/p2p/metrics", "/api/human_support/metrics"):
+        assert re.match(metrics_rule, path), path
     assert "location = /handoffs " in conf and "location = /api/support/handoffs " in conf
     # the token usage report lives in Chat (other /admin paths go to Knowledge)
     assert re.search(r"location /admin/usage \{[^}]*proxy_pass http://chat:8003;", conf)
@@ -122,7 +177,10 @@ def test_container_files_use_lf(relative):
 def test_postgres_init_creates_every_database_without_password_literals():
     text = (ROOT / "docker" / "postgres" / "init.sh").read_text(encoding="utf-8")
     for db, user in [("ff_identity_db", "ff_identity"), ("ff_knowledge_db", "ff_knowledge"),
-                     ("ff_chat_db", "ff_chat"), ("ff_support_db", "ff_support"), ("ff_audit_db", "ff_audit")]:
+                     ("ff_chat_db", "ff_chat"), ("ff_support_db", "ff_support"), ("ff_audit_db", "ff_audit"),
+                     ("ff_p2p_db", "ff_p2p")]:
         assert re.search(rf"CREATE DATABASE {db}\s+OWNER {user};", text)
+        assert re.search(rf"GRANT CONNECT ON DATABASE {db}\s+TO {user}", text)
+    assert "CREATE ROLE ff_p2p       LOGIN PASSWORD :'p2p_pw';" in text
     assert re.findall(r"PASSWORD\s+:'\w+'", text) and "PASSWORD '" not in text
     assert text.count("CREATE EXTENSION IF NOT EXISTS vector;") == 2

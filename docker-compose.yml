@@ -1,6 +1,6 @@
 # FinanceFlow AI in Docker (docs/P2P_DESIGN.md section 11; DESIGN.md section 3 "Run with Docker").
 #
-#   core (default):  postgres, redis, migrate, identity, knowledge, chat, human_support, nginx
+#   core (default):  postgres, redis, migrate, identity, knowledge, chat, human_support, p2p, p2p_worker, nginx
 #   full:            core + rabbitmq, minio (+ minio-init), prometheus, grafana
 #
 #   .\scripts\docker_up.ps1                 # core
@@ -46,6 +46,7 @@ services:
       CHAT_DB_PASSWORD: ${CHAT_DB_PASSWORD:?missing in the root .env}
       SUPPORT_DB_PASSWORD: ${SUPPORT_DB_PASSWORD:?missing in the root .env}
       AUDIT_DB_PASSWORD: ${AUDIT_DB_PASSWORD:?missing in the root .env}
+      P2P_DB_PASSWORD: ${P2P_DB_PASSWORD:?missing in the root .env (user ff_p2p, database ff_p2p_db)}
     volumes:
       - pg_data:/var/lib/postgresql
       - ./docker/postgres/init.sh:/docker-entrypoint-initdb.d/01-financeflow.sh:ro
@@ -79,6 +80,7 @@ services:
       KNOWLEDGE_DATABASE_URL: postgresql+asyncpg://ff_knowledge:${KNOWLEDGE_DB_PASSWORD}@postgres:5432/ff_knowledge_db
       CHAT_DATABASE_URL: postgresql+asyncpg://ff_chat:${CHAT_DB_PASSWORD}@postgres:5432/ff_chat_db
       SUPPORT_DATABASE_URL: postgresql+asyncpg://ff_chat:${CHAT_DB_PASSWORD}@postgres:5432/ff_support_db
+      P2P_DATABASE_URL: postgresql+asyncpg://ff_p2p:${P2P_DB_PASSWORD}@postgres:5432/ff_p2p_db
       # Each service's settings.py insists on these; migrations never use them.
       JWT_PRIVATE_KEY_PATH: /nonexistent/not-used-by-migrations.pem
       IDENTITY_JWKS_URL: http://identity:8001/.well-known/jwks.json
@@ -157,6 +159,43 @@ services:
     ports:
       - "127.0.0.1:8004:8004"
 
+  # ---------------------------------------------------------------- core: P2P (docs/P2P_DESIGN.md section 11)
+  p2p:
+    <<: *python-service
+    build: { context: ., dockerfile: services/p2p/Dockerfile }
+    image: financeflow/p2p:local
+    depends_on:
+      <<: *service-deps
+      identity: { condition: service_healthy }
+    env_file:
+      - services/p2p/.env.docker
+    environment: &p2p-env
+      <<: *common-env
+      DATABASE_URL: postgresql+asyncpg://ff_p2p:${P2P_DB_PASSWORD}@postgres:5432/ff_p2p_db
+      P2P_TIMER_INTERVAL_SECONDS: ${P2P_TIMER_INTERVAL_SECONDS:-300}
+      TIME_SCALE: ${TIME_SCALE:-1}
+    ports:
+      - "127.0.0.1:8005:8005"
+
+  p2p_worker:   # timers: wakes every P2P_TIMER_INTERVAL_SECONDS; no port
+    <<: *python-service
+    build: { context: ., dockerfile: services/p2p/Dockerfile }   # same image as p2p (layers are reused)
+    image: financeflow/p2p:local
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      <<: *service-deps
+      p2p: { condition: service_healthy }
+    env_file:
+      - services/p2p/.env.docker
+    environment: *p2p-env
+    healthcheck:
+      # unhealthy when the heartbeat file is older than 2 x P2P_TIMER_INTERVAL_SECONDS
+      test: ["CMD", "python", "-m", "app.worker", "--check-health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 2
+
   nginx:
     build: { context: ., dockerfile: docker/nginx/Dockerfile }
     image: financeflow/nginx:local
@@ -166,6 +205,7 @@ services:
       knowledge:     { condition: service_healthy }
       chat:          { condition: service_healthy }
       human_support: { condition: service_healthy }
+      p2p:           { condition: service_healthy }
     ports:
       - "127.0.0.1:${NGINX_PORT:-80}:80"
 

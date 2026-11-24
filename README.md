@@ -17,7 +17,7 @@ There are two ways to run it on the laptop. Both use the same ports, so only one
 
 | Profile | Containers | RAM (about) |
 | --- | --- | --- |
-| `core` (default) | postgres (pgvector, PostgreSQL 18), redis, migrate (one-off), identity, knowledge, chat, human_support, nginx | 2.5 GB |
+| `core` (default) | postgres (pgvector, PostgreSQL 18), redis, migrate (one-off), identity, knowledge, chat, human_support, p2p, p2p_worker, nginx | 2.7 GB |
 | `full` | core + rabbitmq, minio (+ minio-init), prometheus, grafana | 3 GB |
 
 Ollama stays on Windows (the containers reach it at `http://host.docker.internal:11434`).
@@ -28,6 +28,8 @@ Ollama stays on Windows (the containers reach it at `http://host.docker.internal
 | Knowledge | Files in a local folder on a Docker volume (`/data/files`) and in-process processing, same as native. `STORAGE_BACKEND=s3` in `services\knowledge\.env.docker` switches to MinIO (needs `full`) |
 | Chat | Answer cache in the `redis` container, cold storage on a volume (`/data/cold`), Groq key from `services\chat\.env` |
 | Human Support | PostgreSQL only (connects as `ff_chat` to `ff_support_db`, same as native) |
+| P2P (8005) | PostgreSQL only (user `ff_p2p`, database `ff_p2p_db`). Batch P2P-0: health, metrics, outbox, RT ticket numbers, decision traces; no business endpoints yet. `MAIL_MODE=simulator` |
+| P2P worker | Same image as P2P, `python -m app.worker`, no port. Wakes every `P2P_TIMER_INTERVAL_SECONDS` (300) and logs `no timers`; healthy while its heartbeat file is younger than 2 × the interval |
 | RabbitMQ | Runs in `full`; no service uses it yet (batch 8) |
 
 ### One-time setup
@@ -43,10 +45,14 @@ Ollama stays on Windows (the containers reach it at `http://host.docker.internal
    | `NGINX_PORT` (optional) | Gateway port. Default 80; `docker_up.ps1` picks 8080 by itself when Windows already uses 80 |
    | `MINIO_IMAGE`, `MINIO_MC_IMAGE` (optional) | Images for the `full` profile, see "Known limits" |
 
+   | `P2P_DB_PASSWORD` | Password of the P2P database user `ff_p2p` (see "P2P service" below) |
+
    Already used from the root `.env`: `IDENTITY_DB_PASSWORD`, `KNOWLEDGE_DB_PASSWORD`, `CHAT_DB_PASSWORD`,
    `SUPPORT_DB_PASSWORD`, `AUDIT_DB_PASSWORD`, `INTERNAL_SERVICE_KEY`, `RABBITMQ_USER`, `RABBITMQ_PASSWORD`,
    `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `GRAFANA_ADMIN_PASSWORD`. A missing key stops compose with a message
-   that names it. Passwords must not contain `@`, `/`, `:` or `%` (they become part of a database URL).
+   that names it. **Database passwords: letters, digits and `- _ . ~` only.** Compose puts them into a database
+   URL unchanged, so `@ / : # ? %` or a space break the address inside the containers.
+   [.env.example](.env.example) lists every key with placeholders only.
 
    `services\<name>\.env.docker` files (container hostnames, no secrets) are made from `.env.docker.example`
    by `docker_up.ps1`.
@@ -85,7 +91,7 @@ Plain compose works too: `docker compose up -d` (core) or `docker compose --prof
 | What | Address |
 | --- | --- |
 | App (React: chat, support desk, documents, users, retention) | http://localhost (or http://localhost:8080) |
-| Services directly (API docs at `/docs`) | http://127.0.0.1:8001 … 8004 |
+| Services directly (API docs at `/docs`) | http://127.0.0.1:8001 … 8005 |
 | Grafana / Prometheus (`full`) | http://localhost:3000 (user `admin`, `GRAFANA_ADMIN_PASSWORD`) / http://127.0.0.1:9090 |
 | RabbitMQ UI / MinIO console (`full`) | http://localhost:15672 / http://localhost:9001 |
 | PostgreSQL / Redis from Windows | 127.0.0.1:5432 / 127.0.0.1:6379 |
@@ -95,9 +101,36 @@ The old HTML pages (`/demo`, `/agent`, `/admin`) were removed on 19 Nov; the Rea
 
 **Gateway routes:** `/api/<service>/...` works exactly like the Vite proxy. Direct paths: `/auth`, `/users`,
 `/.well-known`, `/admin/users` → Identity; `/v1`, `/admin/retention-policies`, `/admin/usage` → Chat (streaming not buffered);
-`/documents`, other `/admin` → Knowledge; `/handoffs`, `/agent` → Human Support. Internal endpoints give 404 at
+`/documents`, other `/admin` → Knowledge; `/handoffs`, `/agent` → Human Support; `/api/p2p/...` → P2P
+(prefix removed; also in the Vite proxy). Internal endpoints give 404 at
 the gateway: `/search`, `/citations/validate`, `/metrics`, `POST /handoffs` (they stay reachable on the service
 ports for Chat and Prometheus).
+
+### P2P service (port 8005)
+
+Design: [docs/P2P_DESIGN.md](docs/P2P_DESIGN.md) sections 10, 11 and 14. Code in `services\p2p` (API) and
+`services\p2p\app\worker.py` (timer worker).
+
+One-time database setup with [scripts/setup_p2p.ps1](scripts/setup_p2p.ps1). Add `P2P_DB_PASSWORD` to the root
+`.env` first (letters, digits and `- _ . ~` only; the script refuses other characters).
+
+```powershell
+.\scripts\setup_p2p.ps1 -Target docker    # Docker postgres (also for an OLD volume: init.sh runs only on an empty one)
+.\scripts\setup_p2p.ps1 -Target native    # native PostgreSQL 18; asks for the postgres superuser password
+.\scripts\setup_p2p.ps1 -Target docker -UpdatePassword   # after changing P2P_DB_PASSWORD
+```
+
+It is idempotent: role `ff_p2p` and database `ff_p2p_db` are created only when missing. It never prints a
+password. It writes `services\p2p\.env` (only `DATABASE_URL`, host `127.0.0.1`) and runs `alembic upgrade head`.
+Without `-UpdatePassword`, an existing role and an existing `services\p2p\.env` are kept as they are.
+
+Tests (inside `services\p2p`): `..\..\.venv\Scripts\python.exe -m pytest -q`. They use the dev `ff_p2p_db`
+(each test runs in a transaction that is rolled back). The ticket-number tests really take numbers from
+`rt_ticket_seq`, so the dev database's RT numbers get gaps. That is by design: numbers are never reused, and
+gaps are allowed.
+
+Native run: `start_all.ps1` / `start_demo.ps1` start P2P on 8005 and the worker in its own window
+(`logs\p2p.log`, `logs\p2p_worker.log`); `stop_demo.ps1` stops both.
 
 ### Known limits
 

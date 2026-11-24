@@ -7,7 +7,7 @@
 #   1. Stops the native Windows services that use the same ports:
 #        postgresql* (e.g. postgresql-x64-18, port 5432), Memurai* (6379), Grafana* (3000)
 #   2. Stops the processes started by start_demo.ps1 / start_all.ps1 / start_monitoring.ps1:
-#        uvicorn on 8001-8004, Vite on 5173, Prometheus on 9090
+#        uvicorn on 8001-8005, the P2P worker (no port), Vite on 5173, Prometheus on 9090
 #   3. Runs docker_up.ps1
 # Back to native: .\scripts\use_native.ps1
 param([ValidateSet("core", "full")][string]$Profile = "core")
@@ -31,7 +31,7 @@ foreach ($svc in $running) {
 if ($running.Count -eq 0) { Ok "no native Windows service running" }
 
 Write-Host "`n2. Stop native processes" -ForegroundColor Cyan
-$ports = [ordered]@{ 8001 = "identity"; 8002 = "knowledge"; 8003 = "chat"; 8004 = "human_support"; 5173 = "Vite"; 9090 = "Prometheus" }
+$ports = [ordered]@{ 8001 = "identity"; 8002 = "knowledge"; 8003 = "chat"; 8004 = "human_support"; 8005 = "p2p"; 5173 = "Vite"; 9090 = "Prometheus" }
 foreach ($port in $ports.Keys) {
     $listeners = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
     foreach ($l in $listeners) {
@@ -43,6 +43,12 @@ foreach ($port in $ports.Keys) {
         }
     }
 }
+# The native P2P worker has no port: find it by its command line (the Docker one runs inside a container)
+Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match "-m app\.worker" } | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        Ok "p2p_worker (python, pid $($_.ProcessId)) stopped"
+    }
 
 Write-Host "`n3. Docker" -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot "docker_up.ps1") -Profile $Profile

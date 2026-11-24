@@ -8,8 +8,20 @@ function Ok($msg)   { Write-Host "  OK    $msg" -ForegroundColor Green }
 function Warn($msg) { Write-Host "  WARN  $msg" -ForegroundColor Yellow }
 function Bad($msg)  { Write-Host "  FAIL  $msg" -ForegroundColor Red }
 
-# The four FinanceFlow services and their ports (same in Docker and native)
-$services = [ordered]@{ identity = 8001; knowledge = 8002; chat = 8003; human_support = 8004 }
+# The FinanceFlow services and their ports (same in Docker and native)
+$services = [ordered]@{ identity = 8001; knowledge = 8002; chat = 8003; human_support = 8004; p2p = 8005 }
+# Background workers: no port, health comes from the container healthcheck (heartbeat file)
+$workers = @("p2p_worker")
+
+function Get-ContainerHealth([string]$service) {
+    # "healthy", "unhealthy", "starting", "running" (no healthcheck) or "missing"
+    $row = Compose ps $service --format json 2>$null | Where-Object { $_ -match "^\s*[\[{]" } |
+        ForEach-Object { $_ | ConvertFrom-Json } | ForEach-Object { $_ } | Select-Object -First 1
+    if (-not $row) { return "missing" }
+    if ($row.State -ne "running") { return $row.State }
+    if ($row.Health) { return $row.Health }
+    return "running"
+}
 
 # Docker Desktop does not always put docker.exe on PATH, so look in the usual places too.
 function Find-Docker {

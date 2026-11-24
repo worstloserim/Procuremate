@@ -17,11 +17,12 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app \
     && mkdir -p /data/files /data/cold \
     && chown -R app:app /data
 
-# All four services (alembic.ini + migrations/ + app.models + app.settings of each)
+# All five services (alembic.ini + migrations/ + app.models + app.settings of each)
 COPY services/identity /app/services/identity
 COPY services/knowledge /app/services/knowledge
 COPY services/chat /app/services/chat
 COPY services/human_support /app/services/human_support
+COPY services/p2p /app/services/p2p
 COPY docker/migrate/migrate.sh /app/migrate.sh
 
 USER app

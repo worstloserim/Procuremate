@@ -16,3 +16,5 @@ scrape_configs:
     static_configs: [{ targets: ["chat:8003"] }]
   - job_name: human_support
     static_configs: [{ targets: ["human_support:8004"] }]
+  - job_name: p2p
+    static_configs: [{ targets: ["p2p:8005"] }]

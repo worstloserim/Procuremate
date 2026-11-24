@@ -1,6 +1,7 @@
 # Starts FinanceFlow in Docker and waits until it is healthy.
 # Run from the project folder:
-#   .\scripts\docker_up.ps1                  # core: postgres, redis, migrate, 4 services, nginx (~2.5 GB RAM)
+#   .\scripts\docker_up.ps1                  # core: postgres, redis, migrate, 5 services, p2p_worker, nginx (~2.7 GB RAM)
+# First time after P2P was added, on an old postgres volume: .\scripts\setup_p2p.ps1 -Target docker
 #   .\scripts\docker_up.ps1 -Profile full    # core + rabbitmq, minio, prometheus, grafana (~3 GB RAM)
 #   -NoBuild   start without rebuilding the images
 # The native services must be stopped first (they use the same ports): .\scripts\use_docker.ps1 does both.
@@ -44,7 +45,8 @@ if (-not $env:NGINX_PORT) {
 } else { $gatewayPort = [int]$env:NGINX_PORT }
 
 # Ports the containers need must be free (a native copy still running is the usual reason)
-$needed = @{ 8001 = "identity"; 8002 = "knowledge"; 8003 = "chat"; 8004 = "human_support"; $gatewayPort = "nginx" }
+$needed = @{ $gatewayPort = "nginx" }
+foreach ($name in $services.Keys) { $needed[$services[$name]] = $name }
 if (-not $env:DOCKER_PG_PORT)    { $needed[5432] = "postgres (native PostgreSQL?)" }
 if (-not $env:DOCKER_REDIS_PORT) { $needed[6379] = "redis (Memurai?)" }
 if ($Profile -eq "full") {
@@ -92,6 +94,17 @@ foreach ($name in $services.Keys) {
     elseif ($state -eq "degraded") { Warn "$name is up on $port but a dependency is failing (see /health/ready)"; $allOk = $false }
     else { Bad "$name is not answering on $port. Logs: docker compose logs $name"; $allOk = $false }
 }
+# Workers have no port: wait for the container healthcheck (heartbeat file fresh)
+foreach ($name in $workers) {
+    $health = "missing"
+    for ($i = 0; $i -lt 45; $i++) {
+        $health = Get-ContainerHealth $name
+        if ($health -eq "healthy") { break }
+        Start-Sleep 2
+    }
+    if ($health -eq "healthy") { Ok "$name running (healthy)" }
+    else { Bad "$name is $health. Logs: docker compose logs $name"; $allOk = $false }
+}
 try { Invoke-WebRequest "http://127.0.0.1:$gatewayPort/" -UseBasicParsing -TimeoutSec 5 | Out-Null; Ok "nginx gateway on http://localhost:$gatewayPort" }
 catch { Bad "nginx gateway is not answering on $gatewayPort. Logs: docker compose logs nginx"; $allOk = $false }
 
@@ -99,7 +112,7 @@ Write-Host ""
 if ($allOk) { Write-Host "FinanceFlow is running in Docker ($Profile)." -ForegroundColor Green }
 else { Write-Host "Some checks failed (see above). Details: .\scripts\docker_smoke.ps1" -ForegroundColor Red }
 Write-Host "  App (React)   : http://localhost:$gatewayPort"
-Write-Host "  API docs      : http://127.0.0.1:8001/docs  8002/docs  8003/docs  8004/docs"
+Write-Host "  API docs      : http://127.0.0.1:8001/docs  8002/docs  8003/docs  8004/docs  8005/docs"
 if ($Profile -eq "full") {
     Write-Host "  Grafana       : http://localhost:3000      Prometheus : http://127.0.0.1:9090"
     Write-Host "  RabbitMQ UI   : http://localhost:15672     MinIO      : http://localhost:9001"

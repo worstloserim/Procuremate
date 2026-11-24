@@ -5,7 +5,8 @@
 # What it does:
 #   1. docker compose down (containers stop; Docker volumes and their data are kept)
 #   2. Starts the native Windows services again: postgresql*, Memurai*, Grafana*
-#   3. Runs start_demo.ps1 (the 4 services, Ollama check, Prometheus), exactly as before
+#   3. Runs start_demo.ps1 (the 5 services on 8001-8005, the P2P worker, Ollama check, Prometheus)
+# First time with P2P on native PostgreSQL: .\scripts\setup_p2p.ps1 -Target native (creates ff_p2p / ff_p2p_db)
 param([switch]$NoBrowser)
 
 . (Join-Path $PSScriptRoot "docker_common.ps1")

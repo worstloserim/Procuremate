@@ -17,5 +17,6 @@ migrate identity      "$IDENTITY_DATABASE_URL"
 migrate knowledge     "$KNOWLEDGE_DATABASE_URL"
 migrate chat          "$CHAT_DATABASE_URL"
 migrate human_support "$SUPPORT_DATABASE_URL"
+migrate p2p           "$P2P_DATABASE_URL"
 
 echo "migrate: all services are at head"
