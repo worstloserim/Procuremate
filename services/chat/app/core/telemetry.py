@@ -96,6 +96,13 @@ JOBS = _metric(Counter, "ff_job_runs_total", "Retention / housekeeping job runs"
 ESCALATIONS = _metric(Counter, "ff_escalations_total", "Escalation offers, confirmations, delivered replies",
                       ["event", "reason"])
 HANDOFF_EVENTS = _metric(Counter, "ff_handoff_events_total", "Support queue events", ["event"])
+# Exact token usage (llm_usage rows). ff_llm_tokens_total above stays as it was.
+USAGE_TOKENS = _metric(Counter, "ff_llm_usage_tokens_total", "Exact tokens from the provider's usage data",
+                       ["service", "step", "model", "type"])
+COST_INR = _metric(Counter, "ff_llm_cost_inr_total", "Cost of model calls in INR (from LLM_PRICES_INR)", ["model"])
+USAGE_MISSING = _metric(Counter, "ff_llm_usage_missing_total", "Successful calls that returned no usage", ["model"])
+TOKENS_SAVED = _metric(Counter, "ff_llm_tokens_saved_total", "Generate tokens saved by answer cache hits", ["role"])
+COST_SAVED = _metric(Counter, "ff_llm_cost_saved_inr_total", "Generate cost saved by answer cache hits", ["model"])
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -135,6 +142,20 @@ def _record_metrics(record: logging.LogRecord) -> None:
         ESCALATIONS.labels(_ESCALATION_EVENTS[event], str(get("reason") or "-")).inc()
     elif event == "handoff_event":
         HANDOFF_EVENTS.labels(get("event", "?")).inc()
+    elif event == "llm_usage":
+        model = get("model", "?")
+        for kind in ("prompt", "completion"):
+            if get(f"{kind}_tokens"):
+                USAGE_TOKENS.labels(get("service", "?"), get("step", "?"), model, kind).inc(get(f"{kind}_tokens"))
+        if get("cost_inr"):
+            COST_INR.labels(model).inc(get("cost_inr"))
+        if get("usage_missing"):
+            USAGE_MISSING.labels(model).inc()
+    elif event == "llm_tokens_saved":
+        if get("tokens_saved"):
+            TOKENS_SAVED.labels(get("role", "-")).inc(get("tokens_saved"))
+        if get("cost_saved_inr"):
+            COST_SAVED.labels(get("model", "?")).inc(get("cost_saved_inr"))
 
 
 class LogMetricsHandler(logging.Handler):
@@ -198,6 +219,45 @@ def _start_at_zero() -> None:
     ESCALATIONS.labels("delivered", "-")
     for event in ("created", "claimed", "renewed", "released", "lease_expired", "replied", "cancelled"):
         HANDOFF_EVENTS.labels(event)
+    _usage_at_zero()
+
+
+# Steps that call a model, per service (the token series start at 0 so Grafana sees the first call)
+_USAGE_STEPS = {
+    "chat": {"chat": ("contextualize", "classify", "generate", "summarize"),
+             "embed": ("memory_embed", "summary_embed")},
+    "knowledge": {"chat": (), "embed": ("embed_query", "embed_document", "health_check")},
+}
+_ROLES = ("employee", "finance_support_agent", "finance_admin", "knowledge_admin", "auditor")
+
+
+def _usage_at_zero() -> None:
+    try:
+        from app.settings import get_settings
+        s = get_settings()
+    except Exception:
+        return
+    steps = _USAGE_STEPS.get(s.service_name)
+    if not steps:
+        return
+    chat_models = [m for m in (getattr(s, "groq_light_model", None), getattr(s, "groq_heavy_model", None),
+                               getattr(s, "ollama_chat_model", None)) if m]
+    embed_model = getattr(s, "embed_model", None)
+    for step in steps["chat"]:
+        for model in chat_models:
+            for kind in ("prompt", "completion"):
+                USAGE_TOKENS.labels(s.service_name, step, model, kind)
+    for step in steps["embed"]:
+        if embed_model:
+            USAGE_TOKENS.labels(s.service_name, step, embed_model, "prompt")
+    for model in chat_models + ([embed_model] if embed_model else []):
+        COST_INR.labels(model)
+        USAGE_MISSING.labels(model)
+    if s.service_name == "chat":
+        for model in chat_models:
+            COST_SAVED.labels(model)
+        for role in _ROLES:
+            TOKENS_SAVED.labels(role)
 
 
 def install_logging_extras() -> None:

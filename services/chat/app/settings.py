@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = ""  # e.g. llama3.2:3b after `ollama pull`; empty = no local fallback
     prompt_version: str = "answer-v2"
+    # Token prices in INR per 1M tokens, per model: {"model": {"input": x, "cached_input": y, "output": z}}.
+    # "cached_input" is optional (falls back to "input"). A model without a price gets cost NULL.
+    # Local Ollama models always cost 0. Real values go in services\chat\.env (see .env.example).
+    llm_prices_inr: dict[str, dict[str, float]] = {}
+    llm_usage_retention_months: int = 13  # llm_usage rows are removed after this (retention job)
 
     # Retrieval
     retrieval_k: int = 6

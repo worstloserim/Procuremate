@@ -17,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from app.cache.answer_cache import AnswerCache, cache_key
 from app.clients.identity import IdentityClient
 from app.clients.knowledge import KnowledgeClient, KnowledgeUnavailable
+from app.llm import usage
 from app.llm.provider import AllModelsFailed, LLMClient
 from app.pipeline.guards import InputGuard
 from app.pipeline import steps
@@ -67,6 +68,8 @@ class ChatState(TypedDict, total=False):
     input_tokens: int | None
     output_tokens: int | None
     latency_ms: int | None
+    generate_tokens: int | None   # exact total tokens of the generate call (saved by a later cache hit)
+    generate_cost: float | None
     from_cache: bool
 
 
@@ -110,7 +113,7 @@ class ChatPipeline:
         try:
             result = await self.llm.complete(
                 [{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": prompt}],
-                tier="light", max_tokens=300,
+                tier="light", max_tokens=300, user_input=question,
             )
             rewritten = result.text.strip().strip('"').strip()
         except AllModelsFailed:
@@ -127,7 +130,7 @@ class ChatPipeline:
             result = await self.llm.complete(
                 [{"role": "system", "content": INTENT_SYSTEM},
                  {"role": "user", "content": state["standalone_question"]}],
-                tier="light", json_mode=True, max_tokens=400,
+                tier="light", json_mode=True, max_tokens=400, user_input=state["standalone_question"],
             )
         except AllModelsFailed:
             return {"status": "SERVICE_ERROR", "reason": "LLM_UNAVAILABLE"}
@@ -183,6 +186,7 @@ class ChatPipeline:
             log.info("cache_result", extra={"result": "invalidated"})  # cited document changed or retired
             await self.cache.delete(state["scope"], state["cache_key"])
             return {"cached": None}
+        usage.saved(cached.get("model"), cached.get("tokens"), cached.get("cost_inr"))  # tokens_saved row
         return {"status": "ANSWERED", "answer": cached["answer"], "citations": cached["citations"],
                 "model": cached.get("model"), "from_cache": True}
 
@@ -207,12 +211,13 @@ class ChatPipeline:
         try:
             result = await self.llm.complete(
                 [{"role": "system", "content": ANSWER_SYSTEM}, {"role": "user", "content": prompt}],
-                tier="heavy", max_tokens=1500,
+                tier="heavy", max_tokens=1500, user_input=state["standalone_question"],
             )
         except AllModelsFailed:
             return {"status": "SERVICE_ERROR", "reason": "LLM_UNAVAILABLE"}
         update = {"model": result.model, "input_tokens": result.input_tokens,
-                  "output_tokens": result.output_tokens, "latency_ms": result.latency_ms}
+                  "output_tokens": result.output_tokens, "latency_ms": result.latency_ms,
+                  "generate_tokens": result.total_tokens, "generate_cost": result.cost_inr}
         if result.text.strip().upper().startswith("NOT_FOUND"):
             update.update(status="NO_EVIDENCE", reason="MODEL_NOT_FOUND")
         else:
@@ -238,6 +243,8 @@ class ChatPipeline:
             await self.cache.store(state["scope"], state["cache_key"], {
                 "answer": state["answer"], "citations": state["citations"], "model": state.get("model"),
                 "prompt_version": self.s.prompt_version,
+                # exact usage of the generate call: what a cache hit saves (design: saved = generate only)
+                "tokens": state.get("generate_tokens"), "cost_inr": state.get("generate_cost"),
                 "created_at": datetime.now(timezone.utc).isoformat(),
             })
         return {}
@@ -255,7 +262,8 @@ class ChatPipeline:
         async def run(state: ChatState) -> dict:
             start = time.perf_counter()
             steps.step_started(step)                     # live progress, only for /v1/chat/stream
-            update = await node(state)
+            with usage.step(step):                       # llm_usage.step for model calls in this node
+                update = await node(state)
             ms = round((time.perf_counter() - start) * 1000)
             result = (update or {}).get("status") or "continue"
             log.info("pipeline_step", extra={

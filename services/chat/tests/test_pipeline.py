@@ -22,7 +22,7 @@ class FakeLLM:
     def __init__(self, answer="In metro cities the hotel limit is Rs 6,500 per night [S1]."):
         self.answer, self.answer_calls, self.rewrites = answer, 0, 0
 
-    async def complete(self, messages, *, tier="heavy", json_mode=False, max_tokens=1500):
+    async def complete(self, messages, *, tier="heavy", json_mode=False, max_tokens=1500, user_input=None):
         system = messages[0]["content"]
         if json_mode:
             text = messages[-1]["content"].lower()

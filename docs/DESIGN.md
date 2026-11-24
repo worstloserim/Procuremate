@@ -156,6 +156,9 @@ FinanceFlow AI answers employees' finance questions only from the company financ
 | `POST /versions/{id}/reprocess` | knowledge_admin | Process a failed version again |
 | `POST /search` | Signed-in user | Search within the caller's access |
 | `POST /citations/validate` | Signed-in user | Are these document versions still current and readable by the caller? |
+| `GET /admin/usage?from=&to=` | finance_admin or auditor (read only) | Exact embedding tokens from Knowledge's own `llm_usage` table (section 6.6) |
+
+Embeddings call the `ollama` client's `embed()` directly (the same request LangChain's `OllamaEmbeddings` sends) because its reply carries `prompt_eval_count`. Every search query (`embed_query`) and every ingestion batch (`embed_document`) writes one `llm_usage` row; ingestion runs in the background with its own usage context (uploader, upload request id) and its own session. Readiness pings count in the metrics (`health_check`) but write no row.
 
 ---
 
@@ -184,12 +187,15 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 
 **Model fallback:** light model → heavy model → local Ollama model (if configured). A failed or empty reply moves to the next model.
 
+**Model-call middleware** (`app/llm/provider.py`, P2P_DESIGN section 10): every call goes through one chain: input guard → PII mask → retry/fallback → for each model: model call → token and cost log → output check. Guard and mask use the existing `InputGuard` and only touch the text the caller marks as `user_input` (the employee's question), never system prompts or document sources; the pipeline already guards and masks that text, so the chain changes nothing for today's calls. There is no backoff retry yet (one attempt per model, as before).
+
 ### 6.2 Answer cache
 
 - Key: hash of the sorted role keys, the prompt version and the rewritten question. Department is not part of the key.
 - Memurai keys: `ans:{key}` for the answer and a sorted set `ans:lru:{scope}` per role group.
 - At most 2000 answers per role group (least recently used removed first). An answer unused for 7 days expires.
 - Follow-up questions that depend on the chat are not cached.
+- The cache entry also stores the exact total tokens and cost of the `generate` call that made the answer. A hit writes an `llm_usage` row with step `cache_hit`, `tokens_saved` and `cost_saved_inr` (only the generate call is saved; contextualize and classify still run on a hit).
 - A cached answer is served only after `cache_validate`. A new document version or an access change makes old answers fail the check, so they are dropped. If the check itself fails, the cache is skipped and a fresh answer is made.
 
 ### 6.3 Memory
@@ -216,6 +222,17 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 | `POST /v1/conversations/{id}/reopen` | Reopen an archived chat |
 | `POST /v1/messages/{id}/feedback` | Thumbs up or down |
 | `GET /admin/retention-policies` | finance_admin or auditor: current retention rules |
+| `GET /admin/usage?from=&to=` | finance_admin or auditor (read only): exact token usage, see 6.6 |
+
+### 6.6 Token usage (added 24 Nov)
+
+- Table `llm_usage` in `ff_chat_db` (and the same table in `ff_knowledge_db` for embeddings): request_id, user_id, role (role group), service, step, provider, model, prompt/completion/total tokens, `cached_prompt_tokens`, success, latency_ms, cost_inr, tokens_saved, cost_saved_inr.
+- Only numbers the provider returns: Groq `usage.prompt_tokens / completion_tokens / total_tokens` and `prompt_tokens_details.cached_tokens` (missing → 0); Ollama chat `prompt_eval_count / eval_count`; Ollama embed `prompt_eval_count`. No usage → NULL, counted as `usage_missing`. Nothing is estimated.
+- One row per attempt, failed fallback attempts too (success false); an empty answer is a failed row that keeps its tokens.
+- Cost: `(prompt − cached) × input + cached × cached_input + completion × output`, prices in INR per 1M tokens from `LLM_PRICES_INR` (`cached_input` falls back to `input`; a model without a price gets cost NULL). Local Ollama models cost 0.
+- Steps: `contextualize`, `classify`, `generate`, `summarize`, `memory_embed`, `summary_embed`, `cache_hit` (Chat); `embed_query`, `embed_document` (Knowledge).
+- Rows are saved with the answer in the same commit (in a savepoint, so a usage problem never fails the answer); background work (summary, ingestion) has its own usage context and session.
+- `GET /admin/usage?from=&to=` (UTC days, both included, default today, at most 400 days): totals plus `by_day`, `by_step`, `by_model`, straight from the table. Chat adds Knowledge's own report as `knowledge` (or `"unavailable"`), because Chat cannot read Knowledge's database.
 
 **Statuses:** `ANSWERED`, `NO_EVIDENCE`, `BLOCKED_INPUT`, `OUT_OF_SCOPE`, `GREETING`, `NEEDS_HUMAN`, `SERVICE_ERROR`.
 
@@ -284,6 +301,7 @@ In this version no message broker sends the events on; they stay in the outbox. 
 | Cached answer | Removed after 7 days unused | Memurai expiry |
 | Refresh tokens | Removed 7 days after expiry | Identity job |
 | Outbox events | Removed 7 days after being sent. Unsent events are never removed | Every service |
+| Token usage (`llm_usage`) | Removed 13 months after the call (`LLM_USAGE_RETENTION_MONTHS`) | Chat retention job, Knowledge housekeeping job |
 
 One command runs all jobs: `.\scripts\run_retention.ps1` with `-DryRun` (count only) and `-DaysAhead N` (for demos). `scripts\register_retention_task.ps1` can schedule it every night at 02:30. A cold-storage file can be read with `python -m app.jobs show-cold <conversation_id>`.
 
@@ -307,12 +325,16 @@ One command runs all jobs: `.\scripts\run_retention.ps1` with `-DryRun` (count o
 | `ff_ingest_total`, `ff_ingest_chunks_total` | Document processing results |
 | `ff_escalations_total`, `ff_handoff_events_total` | Escalation offers, confirmations, replies; queue events |
 | `ff_secrets_masked_total` | Secrets removed from logs |
+| `ff_llm_usage_tokens_total{service,step,model,type}` | Exact prompt and completion tokens from the provider (one `llm_usage` log line per attempt) |
+| `ff_llm_cost_inr_total{model}`, `ff_llm_cost_saved_inr_total{model}` | Cost of model calls; cost not spent thanks to cache hits |
+| `ff_llm_tokens_saved_total{role}` | Generate tokens saved by cache hits, per role group |
+| `ff_llm_usage_missing_total{model}` | Successful calls that returned no usage |
 
 These metrics are made from the log events the code already writes, so business code has no metric calls.
 
 **Prometheus** (port 9090, config in `monitoring/prometheus.yml`) reads all four services every 5 seconds. Alert rules (`monitoring/alert_rules.yml`): service down, server errors, LLM fallback used, document processing failed, slow chat answers, support request waiting 15 minutes. Alerts are visible in Prometheus; sending them by email or chat comes later.
 
-**Grafana** (port 3000) dashboard `monitoring/grafana/financeflow-dashboard.json`: services, chat pipeline, LLM, knowledge, human support.
+**Grafana** (port 3000) dashboard `monitoring/grafana/financeflow-dashboard.json`: services, chat pipeline, LLM, knowledge, human support, and "Tokens and cost (today)": tokens by step, tokens saved, cost vs saved cost, cache hit %, tokens per answer, calls without usage. Grafana's numbers come from Prometheus `increase()` and can be a few percent off; the exact numbers are `GET /admin/usage`.
 
 ---
 
@@ -330,7 +352,7 @@ These metrics are made from the log events the code already writes, so business 
 | `scripts\run_retention.ps1` | All retention jobs |
 | `scripts\setup_human_support.ps1` | One-time setup for Human Support |
 
-**Tests** (`python -m pytest -q` in each service folder; database tests run inside a transaction that is rolled back): Identity 59, Knowledge 27, Chat 39, Human Support 6. Docker files: `python -m pytest docker\tests` from the project root (30, no Docker needed). Frontend: `npm test` in `frontend` (14 tests, no backend needed).
+**Tests** (`python -m pytest -q` in each service folder; database tests run inside a transaction that is rolled back): Identity 59, Knowledge 34, Chat 62, Human Support 6. Docker files: `python -m pytest docker\tests` from the project root (30, no Docker needed). Frontend: `npm test` in `frontend` (14 tests, no backend needed).
 
 ### 12.1 Run with Docker (added 23 Nov)
 

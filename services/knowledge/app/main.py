@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from ff_auth import add_auth_error_handler
 from ff_observability.observability import setup_observability
 
+from app.api.admin import router as admin_router
 from app.api.documents import router as documents_router
 from app.api.errors import add_error_handlers
 from app.api.search import router as search_router
@@ -51,3 +52,4 @@ add_auth_error_handler(app)
 add_error_handlers(app)
 app.include_router(documents_router)
 app.include_router(search_router)
+app.include_router(admin_router)

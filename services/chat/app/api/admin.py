@@ -1,11 +1,18 @@
-"""Retention policy view (design: /admin/retention-policies). Values come from settings."""
-from fastapi import APIRouter, Depends
-from ff_auth import UserPrincipal
+"""Admin views: retention policies (design: /admin/retention-policies) and exact token usage (/admin/usage)."""
+from datetime import date, datetime, timezone
 
+from fastapi import APIRouter, Depends, HTTPException, Query
+from ff_auth import UserPrincipal
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core import wiring
 from app.core.auth import auth
+from app.db import get_session
+from app.llm import usage
 from app.settings import get_settings
 
 router = APIRouter(tags=["admin"])
+MAX_DAYS = 400  # one report covers at most about 13 months (the retention period)
 
 
 @router.get("/admin/retention-policies")
@@ -25,4 +32,33 @@ async def retention_policies(
          "setting": "SUMMARY_EVERY_MESSAGES", "value": s.summary_every_messages},
         {"what": "sent events (outbox)", "rule": f"removed {s.outbox_purge_days} days after sending",
          "setting": "OUTBOX_PURGE_DAYS", "value": s.outbox_purge_days},
+        {"what": "token usage records (llm_usage, chat and knowledge)",
+         "rule": f"removed {s.llm_usage_retention_months} months after the call",
+         "setting": "LLM_USAGE_RETENTION_MONTHS", "value": s.llm_usage_retention_months},
     ]}
+
+
+def _period(start: date | None, end: date | None) -> tuple[date, date]:
+    today = datetime.now(timezone.utc).date()
+    start, end = start or today, end or today
+    if end < start:
+        raise HTTPException(422, "'to' must not be before 'from'.")
+    if (end - start).days > MAX_DAYS:
+        raise HTTPException(422, f"At most {MAX_DAYS} days per report.")
+    return start, end
+
+
+@router.get("/admin/usage")
+async def usage_report(
+    start: date | None = Query(default=None, alias="from", description="first day (UTC), default today"),
+    end: date | None = Query(default=None, alias="to", description="last day (UTC, included), default today"),
+    user: UserPrincipal = Depends(auth.require_role("finance_admin", "auditor")),  # read-only view
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """Exact totals from the llm_usage table (not from Prometheus): calls, tokens, saved, cost,
+    by day, step and model. Knowledge's own numbers (embeddings) come from Knowledge's /admin/usage."""
+    start, end = _period(start, end)
+    result = await usage.report(session, start, end)
+    knowledge = await wiring.pipeline.knowledge.usage(user.token, start, end)
+    result["knowledge"] = knowledge if knowledge is not None else "unavailable"
+    return result

@@ -21,7 +21,7 @@ cache: AnswerCache = (
     else NoopCache()
 )
 guard = InputGuard(settings.guard_rules_path)
-llm = LLMClient()
+llm = LLMClient(guard)  # the same guard rules run inside the model-call middleware chain
 embedder = MemoryEmbedder()
 pipeline = ChatPipeline(
     settings=settings, llm=llm, knowledge=KnowledgeClient(), cache=cache, guard=guard,

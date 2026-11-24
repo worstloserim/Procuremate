@@ -2,9 +2,11 @@ import uuid
 
 from fastapi import APIRouter, Depends
 from ff_auth import UserPrincipal
+from ff_observability.request_id import get_request_id
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import usage
 from app.core.auth import auth
 from app.db import get_session
 from app.services import citation_service, search_service
@@ -29,10 +31,12 @@ async def search(
     user: UserPrincipal = Depends(auth.current_user),  # roles only from the verified token
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    chunks = await search_service.search(
-        session, body.query, sorted(user.role_keys), body.k,
-        get_settings().search_candidates_per_leg,
-    )
+    # usage context: the query embedding gets an llm_usage row (written in its own session)
+    async with usage.context(user.user_id, usage.role_group(user), get_request_id()):
+        chunks = await search_service.search(
+            session, body.query, sorted(user.role_keys), body.k,
+            get_settings().search_candidates_per_leg,
+        )
     return {"chunks": [c.model_dump(mode="json") for c in chunks]}
 
 

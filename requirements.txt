@@ -28,6 +28,7 @@ langchain-core>=0.3
 langgraph>=0.2
 langchain-groq>=0.2          # Groq models (light and heavy tiers)
 langchain-ollama>=0.2        # Ollama: nomic-embed-text and local backup chat model
+ollama>=0.6                  # Ollama client: embeddings called directly to get exact token counts
  
 # --- Cache, events, files ---
 redis>=5.0                   # answer cache (needs Redis installed; Noop cache until then)

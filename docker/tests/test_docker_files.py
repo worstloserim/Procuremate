@@ -95,6 +95,8 @@ def test_nginx_routes_and_blocks():
     assert "(search|citations/validate)" in conf
     assert "metrics(/|$)" in conf
     assert "location = /handoffs " in conf and "location = /api/support/handoffs " in conf
+    # the token usage report lives in Chat (other /admin paths go to Knowledge)
+    assert re.search(r"location /admin/usage \{[^}]*proxy_pass http://chat:8003;", conf)
     # SSE: no buffering on both chat entries
     for prefix in ("/api/chat/", "/v1/"):
         block = conf[conf.index(f"location {prefix} {{"):]

@@ -3,7 +3,10 @@ document_chunks has no ORM model: its vector column is written and searched with
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import TIMESTAMP, BigInteger, Date, ForeignKey, Identity, Integer, String, Text, text
+from decimal import Decimal
+
+from sqlalchemy import (TIMESTAMP, BigInteger, Boolean, Date, ForeignKey, Identity, Integer, Numeric, String,
+                        Text, text)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -81,3 +84,29 @@ class OutboxEvent(Base):
     occurred_at: Mapped[datetime] = _now()
     sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+
+
+class LlmUsage(Base):
+    """One row per model attempt (also failed fallback attempts) or per cache hit (step 'cache_hit').
+    Token numbers are only what the provider returned; NULL when it returned none (k0002)."""
+
+    __tablename__ = "llm_usage"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+    request_id: Mapped[str | None] = mapped_column(Text)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    role: Mapped[str | None] = mapped_column(Text)  # role group: sorted role keys, comma separated
+    service: Mapped[str] = mapped_column(String(30))
+    step: Mapped[str] = mapped_column(String(40))
+    provider: Mapped[str] = mapped_column(String(20))
+    model: Mapped[str] = mapped_column(String(100))
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer)
+    total_tokens: Mapped[int | None] = mapped_column(Integer)
+    cached_prompt_tokens: Mapped[int | None] = mapped_column(Integer)
+    success: Mapped[bool] = mapped_column(Boolean)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    cost_inr: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))
+    tokens_saved: Mapped[int | None] = mapped_column(Integer)
+    cost_saved_inr: Mapped[Decimal | None] = mapped_column(Numeric(14, 6))

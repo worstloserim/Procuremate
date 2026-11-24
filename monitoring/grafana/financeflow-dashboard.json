@@ -1019,6 +1019,302 @@
         }
       },
       "id": 24
+    },
+    {
+      "id": 25,
+      "type": "row",
+      "title": "Tokens and cost (today)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 53,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 26,
+      "type": "bargauge",
+      "title": "Tokens today by step",
+      "description": "Prompt + completion tokens from the provider's usage data (ff_llm_usage_tokens_total). Exact numbers: GET /admin/usage. Grafana shows Prometheus counters (increase() can extrapolate slightly).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 8,
+        "h": 8
+      },
+      "timeFrom": "now/d",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (service, step) (increase(ff_llm_usage_tokens_total[$__range]))",
+          "legendFormat": "{{service}} {{step}}",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "horizontal",
+        "displayMode": "basic"
+      }
+    },
+    {
+      "id": 27,
+      "type": "stat",
+      "title": "Tokens saved today (cache)",
+      "description": "Generate tokens not spent because the answer came from the cache. Exact numbers: GET /admin/usage. Grafana shows Prometheus counters (increase() can extrapolate slightly).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 54,
+        "w": 4,
+        "h": 4
+      },
+      "timeFrom": "now/d",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(ff_llm_tokens_saved_total[$__range]))",
+          "legendFormat": "saved",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 28,
+      "type": "stat",
+      "title": "Cost today vs saved (INR)",
+      "description": "Prices from LLM_PRICES_INR (INR per 1M tokens). Exact numbers: GET /admin/usage. Grafana shows Prometheus counters (increase() can extrapolate slightly).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 54,
+        "w": 6,
+        "h": 4
+      },
+      "timeFrom": "now/d",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(ff_llm_cost_inr_total[$__range]))",
+          "legendFormat": "spent",
+          "instant": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(ff_llm_cost_saved_inr_total[$__range]))",
+          "legendFormat": "saved by cache",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyINR"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 29,
+      "type": "stat",
+      "title": "Cache hit % today",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 54,
+        "w": 6,
+        "h": 4
+      },
+      "timeFrom": "now/d",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(ff_cache_lookups_total{result=\"hit\"}[$__range])) / clamp_min(sum(increase(ff_cache_lookups_total{result=~\"hit|miss\"}[$__range])), 1)",
+          "legendFormat": "hit rate",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 30,
+      "type": "stat",
+      "title": "Tokens per answer today (chat, average)",
+      "description": "All chat model tokens today divided by answered questions (cache hits included).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 58,
+        "w": 10,
+        "h": 4
+      },
+      "timeFrom": "now/d",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(ff_llm_usage_tokens_total{service=\"chat\"}[$__range])) / clamp_min(sum(increase(ff_pipeline_step_total{step=\"respond\",result=\"ANSWERED\"}[$__range])), 1)",
+          "legendFormat": "tokens per answer",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 31,
+      "type": "stat",
+      "title": "Calls without usage today",
+      "description": "Successful calls whose provider returned no token numbers (stored as NULL, never estimated).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 58,
+        "w": 6,
+        "h": 4
+      },
+      "timeFrom": "now/d",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(ff_llm_usage_missing_total[$__range]))",
+          "legendFormat": "usage missing",
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
     }
   ],
   "annotations": {

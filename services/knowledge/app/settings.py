@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     embed_dim: int = 768
     embed_batch_size: int = 32
 
+    # Token usage (llm_usage). Local Ollama costs 0; prices only for hosted models (INR per 1M tokens).
+    llm_prices_inr: dict[str, dict[str, float]] = {}
+    llm_usage_retention_months: int = 13
+
     # Search
     search_candidates_per_leg: int = 30
 

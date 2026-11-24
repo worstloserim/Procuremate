@@ -21,6 +21,7 @@ from app.core import wiring
 from app.core.auth import auth
 from app.db import SessionLocal, get_session
 from app.events.publisher import publish
+from app.llm import usage
 from app.models import Conversation, ConversationSummary, Message, MessageFeedback
 
 router = APIRouter(tags=["chat"])
@@ -100,6 +101,7 @@ async def _save_answer(session: AsyncSession, conversation: Conversation, user: 
     publish(session, "question.answered", conversation_id=str(conversation.id),
             message_id=str(answer.id), user_id=str(user.user_id),
             status=result["status"], from_cache=str(bool(result.get("from_cache"))).lower())
+    await usage.add_to(session)  # llm_usage rows of this request, in the same commit as the answer
     await session.commit()
 
     clean, standalone = result.get("clean_question"), result.get("standalone_question")
@@ -126,11 +128,14 @@ async def chat(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     started = time.perf_counter()
-    conversation, history, memory_text = await _prepare(session, body, user)
-    result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text)
-    reply = await _save_answer(session, conversation, user, result, started, get_request_id(), memory_text)
+    request_id, role = get_request_id(), usage.role_group(user)
+    async with usage.context(user.user_id, role, request_id):
+        conversation, history, memory_text = await _prepare(session, body, user)
+        result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text)
+        reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text)
     # after the reply is sent: a new summary every SUMMARY_EVERY_MESSAGES messages
-    background.add_task(memory.summarize_if_needed, conversation.id, user.user_id, wiring.llm, wiring.embedder)
+    background.add_task(memory.summarize_if_needed, conversation.id, user.user_id, wiring.llm, wiring.embedder,
+                        role=role, request_id=request_id)
     return reply
 
 
@@ -152,20 +157,20 @@ async def chat_stream(body: ChatRequest, user: UserPrincipal = Depends(auth.curr
     or {"type":"error"}. Only the CHECKED answer is streamed: the pipeline (including output_validate)
     finishes first, so an amount that is not in the sources is never shown (design: evidence gate).
     """
-    request_id = get_request_id()
+    request_id, role = get_request_id(), usage.role_group(user)
     after_reply = BackgroundTasks()
     delay = wiring.settings.stream_word_delay_ms / 1000
 
     async def events():
         started = time.perf_counter()
         try:
-            async with SessionLocal() as session:
+            async with usage.context(user.user_id, role, request_id), SessionLocal() as session:
                 conversation, history, memory_text = await _prepare(session, body, user)
                 yield _sse({"type": "started", "conversation_id": str(conversation.id), "request_id": request_id})
                 result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text)
                 reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text)
             after_reply.add_task(memory.summarize_if_needed, conversation.id, user.user_id,
-                                 wiring.llm, wiring.embedder)
+                                 wiring.llm, wiring.embedder, role=role, request_id=request_id)
             for piece in _pieces(reply["answer"]):
                 yield _sse({"type": "delta", "text": piece})
                 await asyncio.sleep(delay)

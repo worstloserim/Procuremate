@@ -1,4 +1,5 @@
-"""Knowledge housekeeping: remove outbox rows 7 days after they were sent. Unsent rows are never deleted.
+"""Knowledge housekeeping: remove outbox rows 7 days after they were sent (unsent rows are never deleted)
+and llm_usage rows after LLM_USAGE_RETENTION_MONTHS (default 13).
 
 Run from services\\knowledge:
     python -m app.jobs housekeeping [--dry-run] [--days-ahead N]
@@ -12,6 +13,7 @@ from ff_observability.logging_setup import setup_logging
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import usage
 from app.db import SessionLocal, engine
 from app.models import OutboxEvent
 from app.settings import get_settings
@@ -30,7 +32,9 @@ async def purge_outbox(session: AsyncSession, now: datetime, *, dry_run: bool = 
 
 async def housekeeping(now: datetime, *, dry_run: bool = False) -> dict:
     async with SessionLocal() as session:
-        counts = {"outbox_rows_deleted": await purge_outbox(session, now, dry_run=dry_run), "dry_run": dry_run}
+        counts = {"outbox_rows_deleted": await purge_outbox(session, now, dry_run=dry_run),
+                  "llm_usage_rows_deleted": await usage.purge(session, now, dry_run=dry_run),
+                  "dry_run": dry_run}
         await (session.rollback() if dry_run else session.commit())
     log.info("housekeeping_finished", extra=counts)
     return counts

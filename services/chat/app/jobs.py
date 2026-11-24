@@ -1,4 +1,5 @@
-"""Chat retention jobs (design: archive after 30 days; archived chats readable 6 months, then cold storage).
+"""Chat retention jobs (design: archive after 30 days; archived chats readable 6 months, then cold storage;
+llm_usage rows removed after LLM_USAGE_RETENTION_MONTHS, default 13).
 
 Run from services\\chat:
     python -m app.jobs retention                 # do it
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import SessionLocal, engine
 from app.events.publisher import publish
+from app.llm import usage
 from app.models import Conversation, ConversationSummary, Message, MessageFeedback, OutboxEvent
 from app.settings import get_settings
 
@@ -115,6 +117,7 @@ async def retention(now: datetime, *, dry_run: bool = False, cold_dir: Path | No
             "archived": await archive_inactive(session, now, dry_run=dry_run),
             "moved_to_cold_storage": await move_to_cold_storage(session, now, cold_dir, dry_run=dry_run),
             "outbox_rows_deleted": await purge_outbox(session, now, dry_run=dry_run),
+            "llm_usage_rows_deleted": await usage.purge(session, now, dry_run=dry_run),
             "dry_run": dry_run,
         }
         if dry_run:

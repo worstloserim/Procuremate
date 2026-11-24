@@ -8,8 +8,10 @@ import uuid
 from datetime import datetime, timezone
 from typing import Protocol
 
+from ff_observability.request_id import get_request_id
 from sqlalchemy import text
 
+from app import usage
 from app.db import SessionLocal
 from app.events.publisher import publish
 from app.ingestion.chunking import chunk_sections
@@ -43,7 +45,7 @@ class InProcessIngestQueue:
         self.store = store
 
     async def submit(self, version_id: uuid.UUID) -> None:
-        await ingest(version_id, self.store)
+        await ingest(version_id, self.store, request_id=get_request_id())
 
 
 async def _mark_failed(session, version: DocumentVersion, message: str) -> None:
@@ -57,7 +59,17 @@ async def _mark_failed(session, version: DocumentVersion, message: str) -> None:
     await session.commit()
 
 
-async def ingest(version_id: uuid.UUID, store: ObjectStore) -> None:
+async def ingest(version_id: uuid.UUID, store: ObjectStore, *, request_id: str | None = None) -> None:
+    """Background work: its own usage context (uploader, upload request id); the embedding rows are
+    written in their own session when it closes, whatever the result."""
+    async with SessionLocal() as session:
+        version = await session.get(DocumentVersion, version_id)
+        uploader = version.uploaded_by if version is not None else None
+    async with usage.context(uploader, None, request_id):
+        await _ingest(version_id, store)
+
+
+async def _ingest(version_id: uuid.UUID, store: ObjectStore) -> None:
     settings = get_settings()
     async with SessionLocal() as session:
         version = await session.get(DocumentVersion, version_id)

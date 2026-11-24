@@ -12,6 +12,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import SessionLocal
+from app.llm import usage
 from app.llm.embeddings import MemoryEmbedder, to_pgvector
 from app.llm.provider import AllModelsFailed, LLMClient
 from app.models import ConversationSummary, Message
@@ -93,9 +94,19 @@ async def build_memory(
 
 
 async def summarize_if_needed(
+    conversation_id: uuid.UUID, user_id: uuid.UUID, llm: LLMClient, embedder: MemoryEmbedder,
+    *, role: str | None = None, request_id: str | None = None,
+) -> None:
+    """Runs after the reply is sent. Every SUMMARY_EVERY_MESSAGES new messages -> one new summary.
+    Background work: its own usage context; its llm_usage rows are written in their own session."""
+    async with usage.context(user_id, role, request_id):
+        with usage.step("summarize"):
+            await _summarize(conversation_id, user_id, llm, embedder)
+
+
+async def _summarize(
     conversation_id: uuid.UUID, user_id: uuid.UUID, llm: LLMClient, embedder: MemoryEmbedder
 ) -> None:
-    """Runs after the reply is sent. Every SUMMARY_EVERY_MESSAGES new messages -> one new summary."""
     s = get_settings()
     async with SessionLocal() as session:
         total = await session.scalar(

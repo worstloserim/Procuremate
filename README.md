@@ -94,7 +94,7 @@ The old HTML pages (`/demo`, `/agent`, `/admin`) were removed on 19 Nov; the Rea
 (Chat screen, Support desk, Documents / Users / Retention).
 
 **Gateway routes:** `/api/<service>/...` works exactly like the Vite proxy. Direct paths: `/auth`, `/users`,
-`/.well-known`, `/admin/users` → Identity; `/v1`, `/admin/retention-policies` → Chat (streaming not buffered);
+`/.well-known`, `/admin/users` → Identity; `/v1`, `/admin/retention-policies`, `/admin/usage` → Chat (streaming not buffered);
 `/documents`, other `/admin` → Knowledge; `/handoffs`, `/agent` → Human Support. Internal endpoints give 404 at
 the gateway: `/search`, `/citations/validate`, `/metrics`, `POST /handoffs` (they stay reachable on the service
 ports for Chat and Prometheus).

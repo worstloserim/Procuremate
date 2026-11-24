@@ -61,6 +61,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
   replaced by the React app in `frontend/`. Services serve only APIs.
 - Shared packages: `ff_auth` (JWT check, `UserPrincipal`, `require_role`), `ff_observability` (request id, JSON logs,
   `/health/live`, `/health/ready`, `/metrics`). `app/core/telemetry.py` adds secret masking and the `ff_*` metrics.
+- Every model and embedding call records exact usage through `app/llm/usage.py` (chat) / `app/usage.py` (knowledge):
+  only provider numbers, NULL when missing, never estimated. Prices: `LLM_PRICES_INR` (INR per 1M tokens).
 - New metrics come from log events in `telemetry.py`, not from metric calls in business code. Do not reuse names that
   `ff_observability` owns (`ff_http_*`).
 - Every threshold is a setting with the default given in the design.
@@ -100,7 +102,9 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [ ] 8. RabbitMQ (events, ingestion worker), MinIO image choice, gateway rate limits and scaling, scheduler container
 - [ ] 9. Hardening (evaluation set, thresholds, traces, load test, security review, separate DB user for Human Support)
 
-Tests today: Identity 59, Knowledge 27, Chat 39, Human Support 6, ff_auth 10, Docker files 30 (`docker\tests`),
+- [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
+
+Tests today: Identity 59, Knowledge 34, Chat 62, Human Support 6, ff_auth 10, Docker files 30 (`docker\tests`),
 frontend 14.
 
 ## Open decisions (ask the owner, do not guess)
