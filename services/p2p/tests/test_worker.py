@@ -15,12 +15,29 @@ def settings(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_run_once_logs_no_timers_and_touches_heartbeat(settings, caplog):
+async def test_run_once_logs_no_timers_and_touches_heartbeat(settings, caplog, monkeypatch):
+    # The real timers are tested in test_approval.py inside a rolled-back transaction; here the dev
+    # database is never touched.
+    async def nothing_due(s):
+        return 0
+
+    monkeypatch.setattr(worker, "run_due_timers", nothing_due)
     caplog.set_level(logging.INFO, logger="p2p.worker")
     assert await worker.run_once(settings) == 0
     assert any(r.getMessage() == "no timers" for r in caplog.records)
     assert settings.p2p_heartbeat_file.exists()
     assert worker.heartbeat_is_fresh(settings.p2p_heartbeat_file, 300)
+
+
+@pytest.mark.asyncio
+async def test_run_once_counts_the_timers_that_ran(settings, caplog, monkeypatch):
+    async def two_due(s):
+        return 2
+
+    monkeypatch.setattr(worker, "run_due_timers", two_due)
+    caplog.set_level(logging.INFO, logger="p2p.worker")
+    assert await worker.run_once(settings) == 2
+    assert any(r.getMessage() == "timers_run" and r.due == 2 for r in caplog.records)
 
 
 def test_heartbeat_older_than_two_intervals_is_stale(settings):

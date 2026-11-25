@@ -1,5 +1,6 @@
 """P2P worker (docs/P2P_DESIGN.md section 11): wakes every P2P_TIMER_INTERVAL_SECONDS (default 300)
-and runs the supervisor's due timers. Batch P2P-0 has no timers yet, so each tick only logs "no timers".
+and runs the supervisor's due timers (P1.6: partner approval reminders and the day-3 close, with TIME_SCALE).
+A tick with nothing due logs "no timers".
 
 Run inside services\\p2p:
     python -m app.worker                 # loop forever
@@ -33,11 +34,21 @@ def heartbeat_is_fresh(path: Path, interval_seconds: int, now: float | None = No
     return age < 2 * interval_seconds
 
 
+async def run_due_timers(settings: Settings) -> int:
+    """The supervisor's due timers (P1.6: partner approval day 1 and 2 notes, day 3 close). Imported here so
+    --check-health stays light (no database engine)."""
+    from app.db import SessionLocal
+    from app.supervisor.approval import run_due
+    async with SessionLocal() as session:
+        return await run_due(session, settings=settings)
+
+
 async def run_once(settings: Settings) -> int:
-    """One tick. Returns how many timers ran (always 0 in Batch P2P-0)."""
+    """One tick. Returns how many timers ran."""
     started = time.perf_counter()
-    due = 0   # the supervisor will look up due timers here
-    log.info("no timers", extra={"due": due, "ms": round((time.perf_counter() - started) * 1000, 1)})
+    due = await run_due_timers(settings)
+    log.info("timers_run" if due else "no timers",
+             extra={"due": due, "ms": round((time.perf_counter() - started) * 1000, 1)})
     touch_heartbeat(settings.p2p_heartbeat_file)
     return due
 

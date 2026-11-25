@@ -23,7 +23,59 @@ RELATIVE = [
 ]
 DELIVERY_QUESTION = re.compile(
     r"(kab\s+tak|kab\s+aa|kitne\s+din|kitna\s+time|aa\s+jaye?g[ae]|aa\s+jayg[ae]|mil\s+jaye?g[ae]|how\s+long|"
-    r"when\s+will\s+(it|my\s+order)|delivery\s+time)", re.IGNORECASE)
+    r"when\s+will\s+(it|my\s+order)|delivery\s+time"
+    # P1.6: "will it arrive by X?" in other words
+    r"|\baa\s+j\w*g[ae]\b|\bmil\s+(?:j\w*g[aei]|sak\w*|sk\w*|pa\w*g[aei])\b"       # aa jyga, mil jyga, mil skte, mil payega
+    r"|\b(?:can|could)\s+i\s+(?:get|have|receive)\b[^.?!]*\b(?:by|before|till|until)\b"   # can I get it by 5 Dec?
+    r"|\b(?:get|have|receive)\s+(?:it|them|this|these|that|those)\s+(?:by|before|till|until)\b"
+    r"|\b(?:arrive|reach)\s+(?:by|before|till|until)\b"                              # arrive by Friday?
+    # will it arrive / can it be delivered / will the laptops come ("deliver by 22nd" is an instruction, not this)
+    r"|\b(?:will|would|can|could)\s+(?:it|they|this|these|the\s+\w+)\s+(?:be\s+)?(?:arrive|come|reach|delivered|"
+    r"here)\b)", re.IGNORECASE)
+
+# P1.6: weekdays, English and Hindi. "iss friday tak", "this Friday", "by friday", "next friday", "shukravar tak".
+WEEKDAYS = {name: n for n, names in enumerate((
+    ("monday", "mon", "somvar", "somwar"), ("tuesday", "tue", "tues", "mangalvar", "mangalwar"),
+    ("wednesday", "wed", "budhvar", "budhwar"), ("thursday", "thu", "thur", "thurs", "guruvar", "guruwar",
+                                                 "veervar", "brihaspativar"),
+    ("friday", "fri", "shukravar", "shukrawar"), ("saturday", "shanivar", "shaniwar"),   # no "sat": "sat tak" = till 7
+    ("sunday", "ravivar", "raviwar", "itvar", "itwar"))) for name in names}             # no "sun": "listen" in Hindi
+_WEEKDAY = "(" + "|".join(sorted(WEEKDAYS, key=len, reverse=True)) + ")"
+WEEKDAY_NEXT = re.compile(rf"\b(?:next|agle|agla|agli)\s+{_WEEKDAY}\b", re.IGNORECASE)
+WEEKDAY_THIS = re.compile(rf"(?:\b(?:this|iss|is|es|coming|by|till|until|before)\s+{_WEEKDAY}\b"
+                          rf"|\b{_WEEKDAY}\s+(?:tak|tk|ko)\b)", re.IGNORECASE)
+
+
+def coming_weekday(weekday: int, today: date) -> date:
+    """'this/iss Friday' = the coming Friday; today counts (owner decision, 25 Nov)."""
+    return today + timedelta(days=(weekday - today.weekday()) % 7)
+
+
+def next_week_weekday(weekday: int, today: date) -> date:
+    """'next/agle Friday' = the Friday of the next calendar week, Monday to Sunday (owner decision, 25 Nov).
+    Said on a Friday, "next Monday" is the coming Monday."""
+    return today + timedelta(days=7 - today.weekday() + weekday)
+
+
+def week_calendar(today: date) -> str:
+    """The same rule as plain dates for the extraction prompt, so the model and this file never disagree."""
+    names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    this = ", ".join(f"{names[d]} {coming_weekday(d, today).isoformat()}" for d in range(7))
+    nxt = ", ".join(f"{names[d]} {next_week_weekday(d, today).isoformat()}" for d in range(7))
+    return f'"this/iss <day>" (the coming one, today counts): {this}. "next/agle <day>" (next calendar week): {nxt}.'
+
+
+def weekday_date(text: str, today: date) -> date | None:
+    """A weekday phrase in the text: 'this/iss friday', 'friday tak', 'by friday' (coming one) or
+    'next/agle friday' (next calendar week); None when there is none."""
+    match = WEEKDAY_NEXT.search(text)
+    if match:
+        return next_week_weekday(WEEKDAYS[match.group(1).lower()], today)
+    match = WEEKDAY_THIS.search(text)
+    if not match:
+        return None
+    name = next(g for g in match.groups() if g)
+    return coming_weekday(WEEKDAYS[name.lower()], today)
 
 
 def _month_day(today: date, day: int, months_ahead: int) -> date | None:
@@ -58,7 +110,8 @@ def _day_only(today: date, day: int) -> date | None:
 
 def need_by_date(text: str, today: date, *, relative: bool = True) -> date | None:
     """An explicit date in the text ("30th Nov", "2 Dec", "24 tarik", "30 tk", "by 30th"), else (relative=True)
-    kal / parso / agle hafte. relative=False reads explicit dates only (used once the date is settled, where
+    a weekday ("iss friday tak", P1.6), kal / parso / agle hafte. relative=False reads explicit dates only (used
+    once the date is settled, where
     "kal tak codes bhejta hu" is not a new need-by date)."""
     match = DAY_MONTH.search(text)
     if match:
@@ -70,10 +123,26 @@ def need_by_date(text: str, today: date, *, relative: bool = True) -> date | Non
     if match:
         return _day_only(today, int(match.group(1)))
     if relative:
+        weekday = weekday_date(text, today)
+        if weekday:
+            return weekday
         for pattern, days in RELATIVE:
             if pattern.search(text):
                 return today + timedelta(days=days)
     return None
+
+
+def readable_date(d: date, today: date) -> str:
+    """'27 Nov (this Friday)', '26 Nov (tomorrow)', '5 Dec'; the year only when it is not this year."""
+    text = f"{d.day} {d:%b}" + ("" if d.year == today.year else f" {d.year}")
+    ahead = (d - today).days
+    if ahead == 0:
+        return f"{text} (today)"
+    if ahead == 1:
+        return f"{text} (tomorrow)"
+    if 1 < ahead < 7:
+        return f"{text} ({'this' if d.weekday() > today.weekday() else 'next'} {d:%A})"
+    return text
 
 
 STATUS_QUESTION = re.compile(
@@ -116,5 +185,6 @@ def date_choice(text: str) -> str | None:
 
 
 def asks_delivery_time(text: str) -> bool:
-    """'kya mera order aa jayga', 'kab tak aayega', 'how long will it take'."""
+    """'kya mera order aa jayga', 'kab tak aayega', 'how long will it take'; P1.6: 'kya mujhe vo iss friday tak
+    mil skte h', '30 tk mil jyga?', 'can I get it by 5 Dec?', 'will it arrive by Friday?'."""
     return bool(DELIVERY_QUESTION.search(text))

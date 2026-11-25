@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SERVICE_DIR = Path(__file__).resolve().parents[1]   # ...\services\p2p
@@ -45,8 +45,11 @@ class Settings(BaseSettings):
 
     # P2P worker (section 11): checks due timers every 5 minutes
     p2p_timer_interval_seconds: int = 300
-    # 1 = real time; 1440 = one day becomes one minute (demos). Read now, used by the supervisor later.
-    time_scale: float = 1.0
+    # 1 = real time; 1440 = one day becomes one minute (demos). Used for every P2P timer (P1.6: approval wait).
+    time_scale: float = Field(default=1.0, gt=0)
+    # Partner approval wait (sections 4 stage 5, 7, 14): requester updated daily, ticket closes on day 3.
+    approval_wait_days: int = Field(default=3, ge=1)
+    approval_reminder_every_days: int = Field(default=1, ge=1)
     # The worker touches this file every loop; the Docker healthcheck reads its age.
     p2p_heartbeat_file: Path = PROJECT_ROOT / "logs" / "p2p_worker.heartbeat"
 

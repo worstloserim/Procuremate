@@ -102,6 +102,11 @@ P2P_REFUSED = _metric(Counter, "ff_p2p_requests_refused_total", "P2P purchase re
                       ["reason"])
 P2P_UNASSIGNED = _metric(Counter, "ff_p2p_tickets_unassigned_total",
                          "RT tickets raised with no finance agent available")
+P2P_APPROVALS = _metric(Counter, "ff_p2p_approval_events_total",
+                        "Partner approval events: sent, approved, self_approved, rejected, expired, reminder, exception",
+                        ["event"])
+_APPROVAL_LOG_EVENTS = {"approval_sent": "sent", "approval_reminder_sent": "reminder",
+                        "approval_expired": "expired", "approval_exception": "exception"}
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -147,6 +152,11 @@ def _record_metrics(record: logging.LogRecord) -> None:
         P2P_REFUSED.labels(str(get("reason") or "?")).inc()
     elif event == "ticket_unassigned":
         P2P_UNASSIGNED.inc()
+    elif event in _APPROVAL_LOG_EVENTS:
+        P2P_APPROVALS.labels(_APPROVAL_LOG_EVENTS[event]).inc()
+    elif event == "approval_decided":
+        decision = str(get("decision") or "?")
+        P2P_APPROVALS.labels("self_approved" if decision == "approved" and get("self_approval") else decision).inc()
 
 
 class LogMetricsHandler(logging.Handler):
@@ -215,6 +225,8 @@ def _start_at_zero() -> None:
     for reason in ("no_reporting_partner", "project_not_found", "project_closed", "project_owner_not_partner",
                    "task_not_found", "task_closed", "budget_short"):
         P2P_REFUSED.labels(reason)
+    for event in ("sent", "approved", "self_approved", "rejected", "expired", "reminder", "exception"):
+        P2P_APPROVALS.labels(event)
 
 
 def install_logging_extras() -> None:

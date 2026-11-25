@@ -25,6 +25,8 @@ export const SCREENS = [
   { id: "retention", label: "Retention", roles: ["finance_admin", "auditor"] },
   { id: "dataadmin", label: "Data admin", roles: ["data_admin", "procurement"] },
   { id: "myprojects", label: "My projects", roles: ["partner"] },
+  { id: "approvals", label: "Approvals", roles: ["partner"] },
+  { id: "mailsim", label: "Mail simulator", roles: ["finance_support_agent", "data_admin", "finance_admin", "auditor"] },
   { id: "account", label: "My profile", roles: null },
 ];
 

@@ -80,6 +80,16 @@ def test_p2p_worker_uses_the_p2p_image_and_a_heartbeat_healthcheck():
     assert "ff_p2p:${P2P_DB_PASSWORD}@postgres:5432/ff_p2p_db" in api["environment"]["DATABASE_URL"]
 
 
+def test_p2p_timer_settings_come_from_the_p2p_env_docker_file():
+    """Manual test 25 Nov: TIME_SCALE / P2P_TIMER_INTERVAL_SECONDS in environment: hid services/p2p/.env.docker
+    (environment: wins over env_file). They must come only from the env_file, with app/settings.py defaults."""
+    for name in ("p2p", "p2p_worker"):
+        service = COMPOSE["services"][name]
+        assert "services/p2p/.env.docker" in service["env_file"], name
+        for key in ("TIME_SCALE", "P2P_TIMER_INTERVAL_SECONDS"):
+            assert key not in service["environment"], f"{name}.{key}"
+
+
 def test_migrate_runs_p2p():
     script = (ROOT / "docker" / "migrate" / "migrate.sh").read_text(encoding="utf-8")
     dockerfile = (ROOT / "docker" / "migrate" / "Dockerfile").read_text(encoding="utf-8")

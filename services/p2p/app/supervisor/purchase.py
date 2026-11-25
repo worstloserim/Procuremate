@@ -4,7 +4,7 @@ The Chat service's Request agent calls these three steps, one chat message each:
   start_request()  stage 1: item, quantity, need-by date, delivery location -> estimate (or "no vendor")
   check_codes()    stages 2 and 3: project and task code, approving partner (= project OWNER), budget
   confirm()        stage 4: raise the RT ticket (+ PT procurement ticket when no vendor exists), notes,
-                   assignment by load
+                   assignment by load; then stage 5 starts (app/supervisor/approval.py, P1.6)
 Every step re-checks the requester in Identity: a requester with no reporting partner who is not a partner is
 refused (CLAUDE.md open item; the hierarchy is still needed for the manager in CC). Identity down = 503,
 nothing saved (fail closed).
@@ -27,6 +27,7 @@ from app.masterdata import fields as F
 from app.masterdata import service as S
 from app.masterdata import settings_data as C
 from app.models import Item, Project, Requisition, RequisitionLine, Task, Ticket, TraceLink
+from app.supervisor import approval as APPROVAL
 from app.tools import check as CHECK
 from app.tools import ticket as T
 from app.tools.errors import PurchaseError
@@ -333,8 +334,12 @@ async def _ticket_answer(session: AsyncSession, req: Requisition, created: bool)
     if req.no_vendor:
         text = (f"Ticket {rt.ticket_number} is raised. No vendor is on record for this item; procurement is finding "
                 "vendors, and the cost will be shared for partner approval.")
+    elif req.self_approval:
+        text = (f"Ticket {rt.ticket_number} is raised. You own this project, so please approve it yourself in your "
+                "Approvals tab (self-approval).")
     else:
-        text = f"Ticket {rt.ticket_number} is raised and waits for partner approval."
+        text = (f"Ticket {rt.ticket_number} is raised and waits for partner approval; the partner got one email and "
+                "sees it in their Approvals tab.")
     return {**await request_view(session, req), "created": created, "ticket_number": rt.ticket_number,
             "ticket_status": rt.status, "procurement_ticket_number": pt.ticket_number if pt else None,
             "assigned": rt.assigned_agent_id is not None, "text": text}
@@ -395,7 +400,7 @@ async def confirm(session: AsyncSession, identity: IdentityClient, requester_id:
     elif req.self_approval:
         customer = (f"Your request {rt.ticket_number} is raised for {_qty(line.quantity)} {item.unit} {item.name}, "
                     f"estimated {CHECK.inr(req.estimate_total)} (GST extra). As the owner of project "
-                    f"{project.project_code} you approve it yourself (self-approval).")
+                    f"{project.project_code} you approve it yourself (self-approval) in your Approvals tab.")
     else:
         customer = (f"Your request {rt.ticket_number} is raised for {_qty(line.quantity)} {item.unit} {item.name}, "
                     f"estimated {CHECK.inr(req.estimate_total)} (GST extra). It waits for approval from "
@@ -406,6 +411,10 @@ async def confirm(session: AsyncSession, identity: IdentityClient, requester_id:
     await T.assign_by_load(session, identity, rt, project_code=project.project_code)
 
     req.status, req.manager_id, req.updated_at = "submitted", _manager_id(person), _now()
+    if not req.no_vendor:
+        # Stage 5 starts in the same transaction (P1.6): one email to the owner, the Approvals tab, the timers.
+        # With no vendor the partner approves the final quote later (P1.7 / Phase 2 call send_approval then).
+        await APPROVAL.send_approval(session, identity, rt, req)
     if req.estimate_trace_id:   # the estimate trace now also points at the ticket and the project
         session.add_all([TraceLink(trace_id=req.estimate_trace_id, entity_type="ticket", entity_id=rt.ticket_number),
                          TraceLink(trace_id=req.estimate_trace_id, entity_type="project",

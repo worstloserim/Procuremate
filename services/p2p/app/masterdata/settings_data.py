@@ -5,8 +5,8 @@ whole value; it is checked, saved, and ONE p2p.master_data_changed event with th
 outbox in the same transaction (rule 10). Saving the same value again writes no event (rule 12).
 Nothing is deleted: there is no "remove company details", only a new value.
 
-The mailbox is only stored here; the simulator mail adapter keeps working as before. Phase 2's Mail tool sends
-from this address (MAIL_MODE=graph).
+The mailbox address is the sender of every P2P email (app/tools/mail.py, P1.6); with MAIL_MODE=simulator the
+emails only go to the email_messages table. Phase 2 sends from this address through Graph (MAIL_MODE=graph).
 """
 import logging
 import uuid

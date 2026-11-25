@@ -7,12 +7,12 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models import (Item, Project, Requisition, RequisitionLine, Task, Ticket, TicketLink, TicketNote,
-                        TicketStatusHistory)
+from app.models import (Item, Project, Reminder, Requisition, RequisitionLine, Task, Ticket, TicketLink,
+                        TicketNote, TicketStatusHistory)
 from app.tools.errors import PurchaseError
 from app.tools.ticket import CLOSED
 
@@ -44,7 +44,7 @@ def _summary(t: Ticket, r: Requisition, line: RequisitionLine, item: Item, p: Pr
             "assigned_agent_id": str(t.assigned_agent_id) if t.assigned_agent_id else None,
             "created_at": _iso(t.created_at), "updated_at": _iso(t.updated_at), "closed_at": _iso(t.closed_at),
             "age_hours": _age_hours(t.created_at),
-            "next_due_reminder": None,   # timers come with the supervisor's timer batch
+            "next_due_reminder": None,   # filled from the reminders table by list_tickets / ticket_detail
             "item_code": item.item_code, "item_name": item.name,
             "quantity": format(line.quantity.normalize(), "f"), "unit": item.unit,
             "need_by": r.need_by.isoformat(), "delivery_location": r.delivery_location,
@@ -85,6 +85,16 @@ async def my_tickets(session: AsyncSession, requester_id: uuid.UUID) -> list[dic
     return views
 
 
+async def next_due(session: AsyncSession, ticket_ids: list[uuid.UUID]) -> dict[uuid.UUID, datetime]:
+    """The next due reminder per ticket, for the finance view (section 5; P1.6 reminders table)."""
+    if not ticket_ids:
+        return {}
+    rows = await session.execute(select(Reminder.ticket_id, func.min(Reminder.due_at))
+                                 .where(Reminder.ticket_id.in_(ticket_ids), Reminder.status == "due")
+                                 .group_by(Reminder.ticket_id))
+    return dict(rows.all())
+
+
 async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status: str | None,
                        agent_id: uuid.UUID | None, include_closed: bool) -> list[dict]:
     query = _base()
@@ -97,7 +107,8 @@ async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status
     if agent_id:
         query = query.where(Ticket.assigned_agent_id == agent_id)
     rows = (await session.execute(query.order_by(Ticket.created_at).limit(LIST_LIMIT))).all()
-    return [_summary(*row) for row in rows]
+    due = await next_due(session, [row[0].id for row in rows])
+    return [{**_summary(*row), "next_due_reminder": _iso(due.get(row[0].id))} for row in rows]
 
 
 async def get_ticket(session: AsyncSession, number: str, *, lock: bool = False) -> Ticket:
@@ -120,7 +131,8 @@ async def ticket_detail(session: AsyncSession, ticket: Ticket) -> dict:
         select(TicketLink, other).join(other, or_(
             (TicketLink.child_ticket_id == other.id) & (TicketLink.parent_ticket_id == ticket.id),
             (TicketLink.parent_ticket_id == other.id) & (TicketLink.child_ticket_id == ticket.id))))).all()
-    return {**_summary(*row), "notes": notes,
+    due = await next_due(session, [ticket.id])
+    return {**_summary(*row), "next_due_reminder": _iso(due.get(ticket.id)), "notes": notes,
             "status_history": [{"old_status": h.old_status, "new_status": h.new_status, "changed_by": h.changed_by,
                                 "changed_by_type": h.changed_by_type,
                                 "on_behalf_of": str(h.on_behalf_of) if h.on_behalf_of else None,

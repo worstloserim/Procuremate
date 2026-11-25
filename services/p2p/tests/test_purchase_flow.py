@@ -62,7 +62,8 @@ async def test_full_flow_estimate_codes_confirm(session, identity):
                                      .order_by(TicketStatusHistory.id))).all()
     assert [h.new_status for h in history] == ["new", "awaiting_partner_approval"]
     notes = await notes_of(session, rt)
-    assert [n.note_type for n in notes] == ["work", "customer"]
+    assert [n.note_type for n in notes] == ["work", "customer", "work"]   # P1.6: + "approval request emailed"
+    assert "Approval request emailed" in notes[2].body
     assert w.project.project_code in notes[0].body and notes[1].email_status == "queued"
     assert rt.ticket_number in notes[1].body and "GST extra" in notes[1].body
 

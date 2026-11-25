@@ -1,51 +1,64 @@
 """One interface for sending and reading P2P email; the mode is chosen in app/core/wiring.py.
 
-- SimulatorMailAdapter (MAIL_MODE=simulator): for local demos.
-  NOTE: today it keeps messages IN MEMORY, so each process (the API and the P2P worker) has its own
-  inbox and everything is lost on restart. Batch P2 moves it to the email_messages table, because
-  the API and the worker are separate processes and must see the same mail. That table is not created yet.
+- SimulatorMailAdapter (MAIL_MODE=simulator, default): for local demos. Since P1.6 (owner decision Q3, 25 Nov)
+  every message is a row of the email_messages table, written in the CALLER's transaction, so the change, its
+  outbox event and its email are saved together, and the API and the P2P worker (two processes) see the same
+  mail. The read-only Mail simulator page shows these rows. Nothing leaves the machine.
 - GraphMailAdapter (MAIL_MODE=graph): the shared Outlook mailbox through Microsoft Graph. Not built yet.
+
+Neither adapter commits and neither logs an address (rule 8).
 """
 import uuid
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-@dataclass(frozen=True)
-class MailMessage:
-    to: tuple[str, ...]
-    subject: str
-    body: str
-    cc: tuple[str, ...] = ()
-    message_id: str = field(default_factory=lambda: str(uuid.uuid4()))
-    sent_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+from app.models import EmailMessage
+
+INBOX_LIMIT = 200
 
 
 class MailAdapter(ABC):
-    @abstractmethod
-    def send(self, to: list[str], subject: str, body: str, cc: list[str] | None = None) -> MailMessage: ...
+    mode: str
 
     @abstractmethod
-    def inbox(self) -> list[MailMessage]: ...
+    async def send(self, session: AsyncSession, *, kind: str, to: list[str], subject: str, body: str,
+                   cc: list[str] | None = None, from_address: str | None = None,
+                   ticket_id: uuid.UUID | None = None, to_user_ids: list[uuid.UUID] | None = None,
+                   cc_user_ids: list[uuid.UUID] | None = None) -> EmailMessage: ...
+
+    @abstractmethod
+    async def inbox(self, session: AsyncSession, limit: int = INBOX_LIMIT) -> list[EmailMessage]: ...
 
 
 class SimulatorMailAdapter(MailAdapter):
-    def __init__(self) -> None:
-        self._messages: list[MailMessage] = []
+    mode = "simulator"
 
-    def send(self, to, subject, body, cc=None) -> MailMessage:
-        message = MailMessage(to=tuple(to), subject=subject, body=body, cc=tuple(cc or ()))
-        self._messages.append(message)
+    async def send(self, session, *, kind, to, subject, body, cc=None, from_address=None, ticket_id=None,
+                   to_user_ids=None, cc_user_ids=None) -> EmailMessage:
+        now = datetime.now(timezone.utc)
+        # No "@" in the id: audit events carry it, and they hold nothing that looks like an address.
+        message = EmailMessage(message_id=f"sim-{uuid.uuid4()}", direction="out", mail_mode=self.mode,
+                               kind=kind, ticket_id=ticket_id, from_address=from_address, to_addresses=list(to),
+                               cc_addresses=list(cc or []), to_user_ids=list(to_user_ids or []),
+                               cc_user_ids=list(cc_user_ids or []), subject=subject, body=body,
+                               status="sent", sent_at=now)   # "sent" to the local inbox at once
+        session.add(message)
+        await session.flush()
         return message
 
-    def inbox(self) -> list[MailMessage]:
-        return list(self._messages)
+    async def inbox(self, session, limit=INBOX_LIMIT) -> list[EmailMessage]:
+        return list((await session.scalars(select(EmailMessage).order_by(EmailMessage.created_at.desc(),
+                                                                         EmailMessage.id).limit(limit))).all())
 
 
 class GraphMailAdapter(MailAdapter):
-    def send(self, to, subject, body, cc=None) -> MailMessage:
+    mode = "graph"
+
+    async def send(self, session, **kwargs) -> EmailMessage:
         raise NotImplementedError("MAIL_MODE=graph (Microsoft Graph) is not built yet; use MAIL_MODE=simulator")
 
-    def inbox(self) -> list[MailMessage]:
+    async def inbox(self, session, limit=INBOX_LIMIT) -> list[EmailMessage]:
         raise NotImplementedError("MAIL_MODE=graph (Microsoft Graph) is not built yet; use MAIL_MODE=simulator")

@@ -19,6 +19,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, field_validator
 
 from app.llm.provider import LLMClient
+from app.pipeline import hinglish
 
 log = logging.getLogger("chat.p2p")
 
@@ -99,7 +100,10 @@ Rules:
 - If the assistant asked for the new delivery address, the latest message is that address: put it in
   delivery_location.
 - item: the thing to buy or repair as the base noun in singular ("laptops" -> "laptop", "AC repairs" -> "AC repair").
-- need_by: turn words like "next Friday" or "15 Dec" into a date on or after today.
+- need_by: turn words like "next Friday" or "15 Dec" into a date on or after today. Weekdays: "this Friday",
+  "iss Friday", "Friday tak", "by Friday" = the coming Friday (today counts); "next Friday", "agle Friday" = the
+  Friday of the next calendar week (Monday to Sunday). Use exactly these dates:
+  {week}
 - project_code and task_code exactly as written (e.g. PRJ-101, T01). Never invent a value."""
 
 PROMPT = ChatPromptTemplate.from_messages([("system", SYSTEM), ("human", "{message}")])
@@ -150,7 +154,8 @@ def build_messages(message: str, step: str | None, options: list[dict] | None, t
             f"{n}. {o['name']} ({o['item_code']})" for n, o in enumerate(options, start=1))
     asked = "the new delivery address" if (draft or {}).get("awaiting_address") else ASKED.get(step, ASKED[None])
     formatted = PROMPT.format_messages(
-        today=today.isoformat(), weekday=today.strftime("%A"), asked=asked, choices=choices,
+        today=today.isoformat(), weekday=today.strftime("%A"), week=hinglish.week_calendar(today),
+        asked=asked, choices=choices,
         summary=" ".join((summary or "none").split())[:SUMMARY_CHARS], history=_history_text(history),
         slots=_slots_text(draft), message=message)
     return [{"role": ROLES[m.type], "content": m.content} for m in formatted]

@@ -45,6 +45,7 @@ CONFIRM_REPLY = "Yes, send the approval request"
 KEEP_DATE_PREFIX = "Keep the date"
 LATER_REPLY = "I will choose a later date"
 DATE_PLAIN = "Please type a new date (for example 2 Dec) or say keep."
+KEEP_OR_LATER = "Keep this date or choose a later one?"
 
 
 def _same_address(a: str | None, b: str | None) -> bool:
@@ -114,6 +115,8 @@ class RequestAgent:
             return await self._status_in_dialog(principal, draft, message)   # bug G: no model call
         if facts is None and step == "confirm_date":
             facts = self._date_reply(draft, message, today)   # a date / later / keep reply: no model call (bug E)
+            if facts is not None and hinglish.asks_delivery_time(message):
+                facts = facts.model_copy(update={"asks_delivery_time": True})   # "30 tk mil jyga?" (P1.6)
         if facts is None:
             try:
                 facts = await p2p_extract.extract(self.llm, message, step=step, options=draft.get("options"),
@@ -126,7 +129,7 @@ class RequestAgent:
         if in_dialog and facts.intent == "status":
             return await self._status_in_dialog(principal, draft, message)
         result = await self._decide(principal, draft, open_step, facts, message, today)
-        return self._with_delivery_time(result, draft, facts)
+        return self._with_delivery_time(result, draft, facts, today)
 
     async def _decide(self, principal: UserPrincipal, draft: dict, open_step: dict | None, facts, message: str,
                       today: date) -> dict:
@@ -200,8 +203,14 @@ class RequestAgent:
         that purchase facts always mean the purchase goes on (a mixed message is never "other").
         Once the date is settled (need_codes, need_confirm) only explicit dates count ("30 tk", "2 Dec")."""
         updates = {}
-        if not facts.need_by:
-            found = hinglish.need_by_date(message, today, relative=step not in ("need_codes", "need_confirm"))
+        relative = step not in ("need_codes", "need_confirm")
+        weekday = hinglish.weekday_date(message, today) if relative else None
+        if weekday and facts.need_by != weekday.isoformat():
+            # owner decision 25 Nov: "this/iss Friday" = the coming one, "next/agle Friday" = next calendar week.
+            # The prompt has the same dates; if the model still reads it differently, the fixed rule wins.
+            updates["need_by"] = weekday.isoformat()
+        elif not facts.need_by:
+            found = hinglish.need_by_date(message, today, relative=relative)
             if found:
                 updates["need_by"] = found.isoformat()
         if not facts.asks_delivery_time and hinglish.asks_delivery_time(message):
@@ -218,11 +227,44 @@ class RequestAgent:
         days = f"{lead['min']}" if lead["min"] == lead["max"] else f"{lead['min']} to {lead['max']}"
         return f"{days} days"
 
-    def _with_delivery_time(self, result: dict, draft: dict, facts) -> dict:
-        """A side question about the delivery time is answered from P2P's lead time, in front of the reply."""
+    @staticmethod
+    def _asked_date(facts, today: date) -> date | None:
+        """The date in a "will it arrive by X?" question (already read by the model or hinglish), today or later."""
+        try:
+            asked = date.fromisoformat(facts.need_by) if facts.need_by else None
+        except ValueError:
+            return None
+        return asked if asked and asked >= today else None
+
+    def _verdict(self, asked: date, step: dict, today: date) -> str:
+        """P1.6: a direct answer first, against the lead time of the chosen item's vendors (same rule as the
+        lead-time warning, _lead_level; three levels, owner decision 25 Nov). No model call."""
+        if not step.get("item_code"):
+            return "The delivery time is known once the item is clear."
+        lead = step.get("lead_time_days")
+        when = hinglish.readable_date(asked, today)
+        level = self._lead_level(asked, lead, today)
+        if level is None:
+            return f"No usual delivery time is on record for this item yet, so I cannot say whether {when} works."
+        days = self._lead_text(lead)
+        return {"too_soon": f"{when} is too soon: usual delivery is {days}.",
+                "tight": f"{when} might be tight: usual delivery is {days}.",
+                "ok": f"{when} should work: usual delivery is {days}."}[level]
+
+    def _with_delivery_time(self, result: dict, draft: dict, facts, today: date) -> dict:
+        """A side question about the delivery time is answered from P2P's lead time, in front of the reply.
+        P1.6: a question with a date ("30 tk mil jyga?") gets a verdict first; at the lead-time warning the
+        warning's first sentence would only repeat it, so only its question and buttons follow."""
         if not (facts.asks_delivery_time and result.get("fixed_answer") and result.get("answer")):
             return result
-        step = result.get("p2p_next") or draft
+        step = {**draft, **(result.get("p2p_next") or {})}
+        asked = self._asked_date(facts, today)
+        if asked:
+            answer = result["answer"]
+            if step.get("step") == "confirm_date" and step.get("need_by"):
+                warning, _ = self._date_warning(step)
+                answer = answer.replace(warning, KEEP_OR_LATER)
+            return {**result, "answer": f"{self._verdict(asked, step, today)} {answer}"}
         if step.get("step") == "confirm_date":          # the warning already says how long delivery takes
             return result
         lead = self._lead_text(step.get("lead_time_days") or draft.get("lead_time_days"))
@@ -271,7 +313,7 @@ class RequestAgent:
     def _date_warning(self, draft: dict) -> tuple[str, list[dict]]:
         """Fix D3: a warning only, the requester may keep the date. Shown once, when the step starts."""
         text = (f"Usual delivery takes {self._lead_text(draft.get('lead_time_days'))}; {draft['need_by']} may be "
-                "too soon. Keep this date or choose a later one?")
+                f"too soon. {KEEP_OR_LATER}")
         return text, self._date_actions(draft)
 
     def _date_reask(self, draft: dict) -> tuple[str, list[dict]]:
@@ -323,11 +365,28 @@ class RequestAgent:
         question, actions = self._date_reask(draft)
         return _reply(" ".join(notes + [question]), draft, actions)
 
+    @staticmethod
+    def _lead_level(need_by: date, lead: dict | None, today: date) -> str | None:
+        """The one rule for the warning and the verdict, from the vendors' usual lead time (min, max):
+          too_soon  need_by < today + min            (warning + Keep / Later buttons, fix D3)
+          tight     today + min <= need_by < today + max   (verdict only, the flow goes on)
+          ok        need_by >= today + max
+        None = no lead time is known."""
+        if not lead or lead.get("min") is None:
+            return None
+        low = int(lead["min"])
+        high = int(lead["max"]) if lead.get("max") is not None else low
+        if need_by < today + timedelta(days=low):
+            return "too_soon"
+        if need_by < today + timedelta(days=high):
+            return "tight"
+        return "ok"
+
     def _too_soon(self, draft: dict, today: date) -> bool:
-        lead = draft.get("lead_time_days") or {}
-        if lead.get("min") is None or draft.get("date_ok") == draft.get("need_by"):
+        if draft.get("date_ok") == draft.get("need_by"):   # the requester kept the date: warn once only
             return False
-        return date.fromisoformat(draft["need_by"]) < today + timedelta(days=int(lead["min"]))
+        level = self._lead_level(date.fromisoformat(draft["need_by"]), draft.get("lead_time_days"), today)
+        return level == "too_soon"
 
     def _question(self, draft: dict, short: bool = False) -> tuple[str, list[dict]]:
         """The question of the current step and its buttons (asked again after an address change).

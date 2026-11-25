@@ -72,7 +72,8 @@ async def test_mixed_message_fills_the_date_keeps_the_dialog_and_warns_about_lea
     chat = Chat(make(script(), p2p))
     await chat.say(MSG1)
     result = await chat.say(MSG2)
-    assert result["answer"] == ("Usual delivery takes 5 to 7 days; 2026-11-24 may be too soon. "
+    # P1.6: MSG2 also asks "kya mera order aa jayga", so a direct verdict comes first, then the question
+    assert result["answer"] == ("24 Nov (next Tuesday) is too soon: usual delivery is 5 to 7 days. "
                                 "Keep this date or choose a later one?")
     assert chat.step["step"] == "confirm_date" and chat.step["need_by"] == "2026-11-24"
     assert [a["label"] for a in result["actions"]] == ["Keep 2026-11-24", "Choose a later date", "Cancel request"]

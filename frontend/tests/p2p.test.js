@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  TICKET_STATUSES, ageText, agentName, canCustomerNote, canReassign, rupees, statusLabel, ticketQuery, ticketTone,
+  MAX_REASON, TICKET_STATUSES, ageText, agentName, approvalAmountText, approvalLabel, approvalTone, canCustomerNote,
+  canDecide, canReassign, rejectReasonProblem, rupees, statusLabel, ticketQuery, ticketTone,
 } from "../src/lib/p2p.js";
 import { actionsFor, messageToItem } from "../src/lib/format.js";
 import { screensFor } from "../src/lib/roles.js";
@@ -52,6 +53,44 @@ test("age, agent names and rupees", () => {
   assert.equal(agentName("ffffffff-1111", agents), "ffffffff…");
   assert.equal(rupees("160000.00"), "₹1,60,000");
   assert.equal(rupees(null), "–");
+});
+
+test("Approvals tab is for partners only; the Mail simulator for admins (P1.6)", () => {
+  const ids = (roles) => screensFor(roles).map((s) => s.id);
+  assert.ok(ids(["employee", "partner"]).includes("approvals"));
+  assert.ok(!ids(["employee"]).includes("approvals"));
+  assert.ok(!ids(["finance_support_agent"]).includes("approvals"));
+  for (const role of ["finance_support_agent", "data_admin", "finance_admin", "auditor"]) {
+    assert.ok(ids([role]).includes("mailsim"), role);
+  }
+  for (const role of ["employee", "partner", "procurement"]) assert.ok(!ids([role]).includes("mailsim"), role);
+});
+
+test("approval labels, tones and who can decide", () => {
+  for (const status of ["pending", "approved", "rejected", "expired"]) {
+    assert.notEqual(approvalLabel(status), status);
+    assert.ok(["ok", "bad", "warn"].includes(approvalTone(status)));
+  }
+  assert.equal(approvalTone("approved"), "ok");
+  assert.equal(approvalTone("expired"), "bad");
+  assert.equal(canDecide({ approval_status: "pending" }), true);
+  assert.equal(canDecide({ approval_status: "approved" }), false);
+  assert.equal(canDecide(null), false);
+});
+
+test("a rejection needs a reason of at most 500 characters", () => {
+  assert.ok(rejectReasonProblem(""));
+  assert.ok(rejectReasonProblem("   "));
+  assert.ok(rejectReasonProblem(undefined));
+  assert.equal(rejectReasonProblem("Budget is for Q4"), null);
+  assert.equal(MAX_REASON, 500);
+  assert.ok(rejectReasonProblem("x".repeat(501)));
+  assert.equal(rejectReasonProblem("x".repeat(500)), null);
+});
+
+test("approval amount text", () => {
+  assert.equal(approvalAmountText({ amount: "160000.00", amount_basis: "estimate" }), "Estimated cost ₹1,60,000 (GST extra)");
+  assert.equal(approvalAmountText({ amount: "90000.00", amount_basis: "final_quote" }), "Final quoted cost ₹90,000 (GST extra)");
 });
 
 test("a reloaded chat in API order (question, then answer) shows the date buttons on the last answer", () => {

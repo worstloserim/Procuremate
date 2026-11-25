@@ -176,8 +176,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://ff_p2p:${P2P_DB_PASSWORD}@postgres:5432/ff_p2p_db
       # Identity /internal/partners and /internal/users/{id}/hierarchy (project owner check, P1.3a)
       INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?missing in the root .env}
-      P2P_TIMER_INTERVAL_SECONDS: ${P2P_TIMER_INTERVAL_SECONDS:-300}
-      TIME_SCALE: ${TIME_SCALE:-1}
+      # No TIME_SCALE / P2P_TIMER_INTERVAL_SECONDS here: environment: wins over env_file, so a value here would
+      # hide services/p2p/.env.docker (manual test, 25 Nov). Missing there -> app/settings.py defaults 1 and 300.
     ports:
       - "127.0.0.1:8005:8005"
 

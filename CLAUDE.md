@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 87, Knowledge 34, Chat 211, Human Support 6, P2P 171, ff_auth 10, Docker files 47
-(`docker\tests`), frontend 36.
+Tests today: Identity 87, Knowledge 34, Chat 262, Human Support 6, P2P 193, ff_auth 10, Docker files 47
+(`docker\tests`), frontend 40.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -233,15 +233,47 @@ Tests today: Identity 87, Knowledge 34, Chat 211, Human Support 6, P2P 171, ff_a
   ordinals only with by/till/until/before or a month; "5th floor" is never a date).
   Not in P1.5: partner approve/reject and the Approvals tab (stage 5).
 
+- Done in P1.6: partner approval (stage 5). Migration p0005: partner_approvals (one per ticket and round),
+  reminders (generic timers, status due/done/cancelled) and email_messages. The simulator mail adapter writes rows
+  in the caller's transaction (owner decision Q3, 25 Nov), so the "mail simulator moves to the DB" item is closed.
+  `app/supervisor/approval.py`:
+  - send_approval() is reusable (P1.7 passes amount= and amount_basis="final_quote"). confirm() calls it for
+    vendor tickets in the same transaction. It sends one email (to the owner, the requester's manager in CC),
+    adds reminders on day 1 and 2 and the expiry on day 3, a work note and p2p.approval_sent.
+  - decide() handles approve / reject from the Approvals tab. Reject needs a reason, which reaches the requester
+    as a customer note. Identity is re-checked at the click. Exception route (Q4): owner_not_partner or
+    owner_changed gives a 409, a work note and a customer note (once), and p2p.approval_exception on every try.
+    The timers keep running.
+  - run_due() is the P2P worker step, with one day = 1 day / TIME_SCALE.
+  - Events: approval_sent, approval_approved / approval_self_approved, approval_rejected (reason masked by
+    `fields.mask_text`), approval_expired, approval_reminder_sent, approval_exception, email_sent (recipients
+    by user id only), reminder_cancelled. Trace: partner_decision.
+  Q1: no self-approval threshold. Q2: no finance tracking ticket yet (Phase 4); approved = in_progress.
+  APIs: GET /approvals?state=pending|decided, POST /approvals/{number}/approve|reject (partner), and
+  GET /mail/simulator/messages (finance agent, data admin, finance admin, auditor). The ticket view fills
+  next_due_reminder. Settings: APPROVAL_WAIT_DAYS=3, APPROVAL_REMINDER_EVERY_DAYS=1, TIME_SCALE > 0.
+  Metric: ff_p2p_approval_events_total{event}. Frontend: `pages/Approvals.jsx` (partner),
+  `pages/MailSimulator.jsx`, and a "Next reminder" line in P2P tickets.
+  Chat: a delivery-date question gets a verdict first. Three levels from the lead time (min, max) in
+  `_lead_level` (owner decision, 25 Nov), with no model call:
+  - before today+min: "too soon", then the warning with its buttons (the same rule as before);
+  - before today+max: "might be tight", then the normal next step;
+  - otherwise: "should work".
+  hinglish.py reads more question forms ("mil skte", "mil jyga", "can I get it by", "arrive by") and weekday
+  dates (no "sat"/"sun"). Weekday rule (25 Nov): "this/iss Friday" = the coming one (today counts),
+  "next/agle Friday" = next calendar week. The extraction prompt gets the same dates from
+  `hinglish.week_calendar()`, and a weekday phrase in the message overrides the model's date in `_fill_gaps`.
+
 ## P2P open items for later batches
+- Approval exception (owner decision Q4, 25 Nov): pause timers and re-send to the new owner when the data admin
+  fixes the project owner.
+- Approval by a one-time signed link in the partner's email (section 12) is not built; the email points to the
+  Approvals tab. Approve / reject in chat (section 11) is not built.
 - Unsubmitted P2P draft requisitions (cancelled or superseded) need a cleanup or expiry rule later.
 - Customer note emails (requester, manager in CC), the partner shortfall email and the finance
-  support notice for on_hold_budget are recorded but not sent until mail is database-backed (P2).
-- At approval time P2P must re-check through GET /internal/users/{id}/hierarchy that the
-  project owner is still an active partner. Identity cannot see P2P projects, so revoking the
-  partner role does not update them. If the owner is no longer an active partner, the request
-  goes to an exception route (finance support / data admin fixes the owner) instead of being
-  approved.
+  support notice for on_hold_budget are recorded ('queued') but not sent yet. Mail is now database-backed
+  (P1.6); a later batch sends the queued customer notes through the Mail tool.
+- (Done in P1.6: the owner is re-checked through Identity at approval time; exception route as above.)
 - Phase 2 decides whether the PO sequence restarts each financial year (relevant when the
   format uses {FY}). Each PO must also store a copy of its penalty terms and company details,
   so later edits do not change old POs.

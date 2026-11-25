@@ -130,6 +130,7 @@ function Summary({ t, agents }) {
         <dt>Estimate</dt><dd>{t.no_vendor ? "No vendor on record" : `${rupees(t.estimate_total)} (GST extra)`}</dd>
         <dt>Need by</dt><dd>{t.need_by} · deliver to {t.delivery_location}</dd>
         <dt>Assigned to</dt><dd>{agentName(t.assigned_agent_id, agents)}</dd>
+        {t.next_due_reminder && <><dt>Next reminder</dt><dd>{when(t.next_due_reminder)}</dd></>}
         <dt>Raised</dt><dd>{when(t.created_at)} · age {ageText(t.age_hours)}{t.self_approval && " · self-approval"}</dd>
         {t.links?.length > 0 && (
           <>

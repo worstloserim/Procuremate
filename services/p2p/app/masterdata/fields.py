@@ -294,3 +294,21 @@ def mask_id(value: str | None) -> str | None:
     if not value:
         return value
     return "*" * max(len(value) - 4, 0) + value[-4:]
+
+
+# Free text in audit events (P1.6: a rejection reason). GSTIN first: it contains a PAN.
+_TEXT_MASKS = (
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), lambda m: "[email]"),
+    (re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b", re.IGNORECASE), lambda m: mask_id(m.group())),
+    (re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b", re.IGNORECASE), lambda m: mask_id(m.group())),
+    (re.compile(r"(?<!\w)\+?\d[\d -]{8,}\d\b"), lambda m: mask_id(re.sub(r"\D", "", m.group()))),
+)
+
+
+def mask_text(value: str | None) -> str | None:
+    """Emails become [email]; PAN, GSTIN and phone numbers keep only their last 4 characters."""
+    if not value:
+        return value
+    for pattern, replace in _TEXT_MASKS:
+        value = pattern.sub(replace, value)
+    return value

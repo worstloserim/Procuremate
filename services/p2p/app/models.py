@@ -1,11 +1,11 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
-p0004 requests and tickets)."""
+p0004 requests and tickets, p0005 partner approval, reminders and email messages)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import TIMESTAMP, BigInteger, Boolean, Date, ForeignKey, Identity, Integer, Numeric, Text, text
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -274,3 +274,67 @@ class TicketStatusHistory(Base):
     on_behalf_of: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _now()
+
+
+# ---------------------------------------------------------------- partner approval (section 4 stage 5; p0005)
+class PartnerApproval(Base):
+    """One approval request to the project owner. status: pending -> approved | rejected | expired."""
+    __tablename__ = "partner_approvals"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    round: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
+    partner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    requester_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    requester_name: Mapped[str | None] = mapped_column(Text)
+    self_approval: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    amount_basis: Mapped[str] = mapped_column(Text, server_default=text("'estimate'"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
+    channel: Mapped[str | None] = mapped_column(Text)
+    decided_by: Mapped[str | None] = mapped_column(Text)
+    decided_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    reason: Mapped[str | None] = mapped_column(Text)
+    exception_reason: Mapped[str | None] = mapped_column(Text)
+    exception_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("decision_traces.id"))
+    sent_at: Mapped[datetime] = _now()
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+
+
+class Reminder(Base):
+    """A due timer for the P2P worker (section 7). Never deleted: done or cancelled."""
+    __tablename__ = "reminders"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text)                           # approval_reminder | approval_expiry
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    approval_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("partner_approvals.id"))
+    seq: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    due_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'due'"))   # due | done | cancelled
+    done_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = _now()
+
+
+class EmailMessage(Base):
+    """Every P2P email. The simulator writes it in the caller's transaction (owner decision Q3, 25 Nov)."""
+    __tablename__ = "email_messages"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    message_id: Mapped[str] = mapped_column(Text, unique=True)
+    direction: Mapped[str] = mapped_column(Text, server_default=text("'out'"))
+    mail_mode: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    ticket_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    from_address: Mapped[str | None] = mapped_column(Text)
+    to_addresses: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
+    cc_addresses: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
+    to_user_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), server_default=text("'{}'"))
+    cc_user_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), server_default=text("'{}'"))
+    subject: Mapped[str] = mapped_column(Text)
+    body: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'queued'"))   # queued | sent | failed
+    created_at: Mapped[datetime] = _now()
+    sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))

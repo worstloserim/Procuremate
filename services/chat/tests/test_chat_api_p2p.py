@@ -18,7 +18,7 @@ from app.pipeline import p2p_agent
 
 from tests.test_purchase_flow import FakeP2P, ScriptLLM, make
 
-START = "I need 2 laptops by next Friday"
+START = "I need 2 laptops by this Friday"   # 27 Nov; "next Friday" = 4 Dec (owner decision, 25 Nov)
 BUTTONS = ["Keep 2026-11-27", "Choose a later date", "Cancel request"]
 
 

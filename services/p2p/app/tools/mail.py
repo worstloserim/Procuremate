@@ -1,2 +1,40 @@
-"""Mail tool (section 10): sends and receives email through the mail adapter (app/mail/adapter.py)
-and links replies to tickets by the ticket number in the subject. Empty in Batch P2P-0."""
+"""Mail tool (docs/P2P_DESIGN.md sections 10, 13): sends email through the mail adapter (app/mail/adapter.py).
+Plain code, no AI. Reading replies and linking them to tickets by the ticket number in the subject comes in
+Phase 2.
+
+send() writes the email and its audit event p2p.email_sent in the CALLER's transaction (rule 10). The event
+names recipients by Identity user id only, never by address (no email or address in logs or events).
+"""
+import logging
+import uuid
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.wiring import get_mail_adapter
+from app.events.publisher import publish
+from app.masterdata import settings_data as C
+from app.models import EmailMessage, Ticket
+
+log = logging.getLogger("p2p.mail")
+
+
+def _people(people: list[dict]) -> tuple[list[str], list[uuid.UUID]]:
+    """[{user_id, email}] -> (addresses, ids). People without an address are left out."""
+    people = [p for p in people if p and p.get("email")]
+    return [p["email"] for p in people], [uuid.UUID(str(p["user_id"])) for p in people]
+
+
+async def send(session: AsyncSession, *, kind: str, to: list[dict], subject: str, body: str,
+               cc: list[dict] | None = None, ticket: Ticket | None = None) -> EmailMessage:
+    to_addresses, to_ids = _people(to)
+    cc_addresses, cc_ids = _people(cc or [])
+    mailbox = await C.get_value(session, C.MAILBOX)
+    message = await get_mail_adapter().send(
+        session, kind=kind, to=to_addresses, cc=cc_addresses, subject=subject, body=body,
+        from_address=(mailbox or {}).get("address"), ticket_id=ticket.id if ticket else None,
+        to_user_ids=to_ids, cc_user_ids=cc_ids)
+    publish(session, "p2p.email_sent", message_id=message.message_id, kind=kind, mail_mode=message.mail_mode,
+            ticket_number=ticket.ticket_number if ticket else None, subject=subject,
+            to_user_ids=[str(i) for i in to_ids], cc_user_ids=[str(i) for i in cc_ids])
+    log.info("email_sent", extra={"kind": kind, "to_count": len(to_ids), "cc_count": len(cc_ids)})
+    return message

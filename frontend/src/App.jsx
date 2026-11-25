@@ -13,10 +13,13 @@ import DataAdmin from "./pages/DataAdmin.jsx";
 import MyProjects from "./pages/MyProjects.jsx";
 import MyRequests from "./pages/MyRequests.jsx";
 import P2PTickets from "./pages/P2PTickets.jsx";
+import Approvals from "./pages/Approvals.jsx";
+import MailSimulator from "./pages/MailSimulator.jsx";
 
 const PAGES = {
   chat: Chat, myrequests: MyRequests, desk: SupportDesk, p2ptickets: P2PTickets, documents: Documents,
   users: Users, retention: Retention, dataadmin: DataAdmin, myprojects: MyProjects, account: Account,
+  approvals: Approvals, mailsim: MailSimulator,
 };
 
 export default function App() {

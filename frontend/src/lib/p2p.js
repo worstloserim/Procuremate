@@ -71,3 +71,42 @@ export function rupees(value) {
   if (value == null || value === "") return "–";
   return `₹${Number(value).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
 }
+
+// ---------------------------------------------------------------- Approvals tab (Batch P1.6)
+export const MAX_REASON = 500;   // same limit as P2P
+
+const APPROVAL_LABELS = {
+  pending: "Waiting for you",
+  approved: "Approved",
+  rejected: "Rejected",
+  expired: "Closed without approval",
+};
+
+export function approvalLabel(status) {
+  return APPROVAL_LABELS[status] ?? status;
+}
+
+export function approvalTone(status) {
+  if (status === "approved") return "ok";
+  if (status === "rejected" || status === "expired") return "bad";
+  return "warn";
+}
+
+/** A pending approval can be decided; one on hold (owner check failed) is shown but P2P will refuse it. */
+export function canDecide(approval) {
+  return approval?.approval_status === "pending";
+}
+
+/** Problem with a rejection reason, or null. P2P checks the same rule again. */
+export function rejectReasonProblem(reason) {
+  const text = (reason ?? "").trim();
+  if (!text) return "Please give a reason; it is shared with the requester.";
+  if (text.length > MAX_REASON) return `At most ${MAX_REASON} characters.`;
+  return null;
+}
+
+/** "Estimated cost ₹1,60,000 (GST extra)" or "Final quoted cost …". */
+export function approvalAmountText(approval) {
+  const label = approval?.amount_basis === "final_quote" ? "Final quoted cost" : "Estimated cost";
+  return `${label} ${rupees(approval?.amount)} (GST extra)`;
+}
