@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import {
   MAX_REASON, NOTE_ONLY_HINT, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, approvalAmountText, approvalLabel,
   approvalTone, canCancelSourcing, canConfirmCost, canCustomerNote, canDecide, canReassign, canSource, costText,
-  defaultNoteType, noteHint, rejectReasonProblem, rupees, statusLabel, ticketQuery, ticketTone, vendorFoundProblem,
-  waitProblem,
+  defaultNoteType, noteHint, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees, statusLabel, ticketQuery,
+  ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
 } from "../src/lib/p2p.js";
 import { actionsFor, messageToItem } from "../src/lib/format.js";
 import { screensFor } from "../src/lib/roles.js";
@@ -193,4 +193,28 @@ test("stored answers keep their reply buttons; only the newest answer shows them
   assert.deepEqual(actionsFor(items, 2), [yes]);
   assert.deepEqual(actionsFor(items, 1), []);           // a user message has none
   assert.deepEqual(messageToItem({ message_id: "4", role: "assistant", content: "Hi" }).actions, []);
+});
+
+// ---------------------------------------------------------------- RFQ panel (Batch P2.1)
+test("RFQ vendor statuses read plainly, with the not-sent reason", () => {
+  assert.equal(rfqStatusLabel("sent"), "Asked, waiting");
+  assert.equal(rfqStatusLabel("not_sent", "no_quote_email"), "Not sent (no quote email in master data)");
+  assert.equal(rfqStatusLabel("replied"), "Quote received");
+  assert.equal(rfqTone("sent"), "warn");
+  assert.equal(rfqTone("replied"), "ok");
+  assert.equal(rfqTone("not_sent"), "bad");
+});
+
+test("RFQ header counts vendors and flags fewer than the minimum", () => {
+  const rfq = { round: 1, vendors_asked: 2, min_quotes: 3, received: 0, below_minimum: true };
+  assert.equal(rfqHeader(rfq), "RFQ round 1 · 2 of 3 vendors asked · 0 quotes received · below minimum");
+  assert.equal(rfqHeader({ ...rfq, vendors_asked: 3, received: 1, below_minimum: false }),
+    "RFQ round 1 · 3 of 3 vendors asked · 1 quote received");
+  assert.equal(rfqHeader(null), "");
+});
+
+test("an approved sourcing RT has no RFQ and waits for the PO", () => {
+  assert.equal(waitsForPo({ source: "non_catalogue", status: "in_progress", rfq: null }), true);
+  assert.equal(waitsForPo({ source: "non_catalogue", status: "awaiting_partner_approval", rfq: null }), false);
+  assert.equal(waitsForPo({ source: "catalogue", status: "in_progress", rfq: null }), false);
 });

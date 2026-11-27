@@ -27,7 +27,8 @@ class MailAdapter(ABC):
     async def send(self, session: AsyncSession, *, kind: str, to: list[str], subject: str, body: str,
                    cc: list[str] | None = None, from_address: str | None = None,
                    ticket_id: uuid.UUID | None = None, to_user_ids: list[uuid.UUID] | None = None,
-                   cc_user_ids: list[uuid.UUID] | None = None) -> EmailMessage: ...
+                   cc_user_ids: list[uuid.UUID] | None = None,
+                   vendor_id: uuid.UUID | None = None) -> EmailMessage: ...
 
     @abstractmethod
     async def inbox(self, session: AsyncSession, limit: int = INBOX_LIMIT) -> list[EmailMessage]: ...
@@ -37,14 +38,14 @@ class SimulatorMailAdapter(MailAdapter):
     mode = "simulator"
 
     async def send(self, session, *, kind, to, subject, body, cc=None, from_address=None, ticket_id=None,
-                   to_user_ids=None, cc_user_ids=None) -> EmailMessage:
+                   to_user_ids=None, cc_user_ids=None, vendor_id=None) -> EmailMessage:
         now = datetime.now(timezone.utc)
         # No "@" in the id: audit events carry it, and they hold nothing that looks like an address.
         message = EmailMessage(message_id=f"sim-{uuid.uuid4()}", direction="out", mail_mode=self.mode,
                                kind=kind, ticket_id=ticket_id, from_address=from_address, to_addresses=list(to),
                                cc_addresses=list(cc or []), to_user_ids=list(to_user_ids or []),
                                cc_user_ids=list(cc_user_ids or []), subject=subject, body=body,
-                               status="sent", sent_at=now)   # "sent" to the local inbox at once
+                               vendor_id=vendor_id, status="sent", sent_at=now)   # "sent" to the local inbox at once
         session.add(message)
         await session.flush()
         return message

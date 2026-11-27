@@ -81,7 +81,7 @@ nav { display: flex; gap: 4px; flex-wrap: wrap; }
 .csv-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0 12px; margin-bottom: 8px; }
 .error-list { color: var(--bad); margin: 4px 0; padding-left: 20px; }
 .error-text { color: var(--bad); }
-.address-row { display: grid; grid-template-columns: 180px 1fr auto; gap: 8px; align-items: start; margin-bottom: 6px; }
+.address-row { display: grid; grid-template-columns: 180px 1fr 140px auto; gap: 8px; align-items: start; margin-bottom: 6px; }
 
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); padding: 8px; border-bottom: 1px solid var(--line); }

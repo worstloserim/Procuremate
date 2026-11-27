@@ -1,5 +1,5 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
-p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing)."""
+p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -311,10 +311,11 @@ class Reminder(Base):
     __tablename__ = "reminders"
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
-    kind: Mapped[str] = mapped_column(Text)   # approval_reminder | approval_expiry | sourcing_check | confirm_*
+    kind: Mapped[str] = mapped_column(Text)   # approval_* | sourcing_check | confirm_* | rfq_* (P2.1)
     ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
     approval_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("partner_approvals.id"))
     sourcing_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sourcing.id"))
+    rfq_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("rfqs.id"))   # P2.1
     seq: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     due_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     status: Mapped[str] = mapped_column(Text, server_default=text("'due'"))   # due | done | cancelled
@@ -367,5 +368,40 @@ class EmailMessage(Base):
     subject: Mapped[str] = mapped_column(Text)
     body: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text, server_default=text("'queued'"))   # queued | sent | failed
+    vendor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))   # P2.1
     created_at: Mapped[datetime] = _now()
     sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+
+
+# ---------------------------------------------------------------- RFQ (section 4 stage 6; p0007, P2.1)
+class Rfq(Base):
+    """One request for quotation per RT ticket and round. status: open -> closed (later batches)."""
+    __tablename__ = "rfqs"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
+    round: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'open'"))
+    sent_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    due_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    vendors_mapped: Mapped[int] = mapped_column(Integer)
+    vendors_asked: Mapped[int] = mapped_column(Integer)
+    min_quotes: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = _now()
+
+
+class RfqVendor(Base):
+    """One vendor of an RFQ. status: sent | replied | no_reply | declined | not_sent (reason no_quote_email)."""
+    __tablename__ = "rfq_vendors"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    rfq_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("rfqs.id"))
+    vendor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))
+    status: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(Text)
+    message_id: Mapped[str | None] = mapped_column(Text)
+    sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    due_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    replied_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = _now()

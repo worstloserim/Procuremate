@@ -87,6 +87,23 @@ async def test_company_create_update_unchanged_and_masked_event(api, session):
 
 
 @pytest.mark.asyncio
+async def test_delivery_address_city_is_optional(api, session):
+    """P2.1 (owner decision 27 Nov): the city is the only location an RFQ shows to vendors."""
+    await fresh(session)
+    admin = api("data_admin")
+    body = company(delivery_addresses=[{"label": "Pune office", "address": "1 MG Road, Pune", "city": "Pune"},
+                                       {"label": "Mumbai office", "address": "5 BKC, Mumbai"}])
+    r = await admin.put("/master/company", json=body)
+    assert r.status_code == 200, r.text
+    saved = r.json()["company"]["delivery_addresses"]
+    assert saved[0]["city"] == "Pune" and not saved[1].get("city")
+    r = await admin.put("/master/company", json=company(delivery_addresses=[
+        {"label": "Pune office", "address": "1 MG Road", "city": "P" * 61}]))
+    assert r.status_code == 422
+    assert r.json()["details"]["errors"][0]["field"] == "delivery_addresses[1].city"
+
+
+@pytest.mark.asyncio
 async def test_company_default_po_format(api, session):
     await fresh(session)
     body = company()

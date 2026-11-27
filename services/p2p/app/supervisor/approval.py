@@ -301,9 +301,10 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
         await T.set_status(session, ticket, "in_progress", by=str(actor), by_type="person", reason=how)
         await T.add_note(session, ticket, "work", f"Request {how} ({name}) in the Approvals tab.",
                          author_id=str(actor), author_type="person")
-        customer = (f"You approved your request {ticket.ticket_number} for {what} (self-approval)."
+        customer = (f"You approved your request {ticket.ticket_number} for {what} (self-approval)"
                     if approval.self_approval else
-                    f"Your request {ticket.ticket_number} for {what} is approved by {name}.")
+                    f"Your request {ticket.ticket_number} for {what} is approved by {name}")
+        customer += await _next_step(session, identity, ticket, req, now)
         event = "p2p.approval_self_approved" if approval.self_approval else "p2p.approval_approved"
     else:
         await T.set_status(session, ticket, "closed", by=str(actor), by_type="person",
@@ -313,9 +314,7 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
         customer = (f"Your request {ticket.ticket_number} for {what} was not approved by {name}. "
                     f"Reason: {sentence(reason)} The ticket is closed.")
         event = "p2p.approval_rejected"
-    await T.add_note(session, ticket, "customer", customer + (" Vendor quotes are collected next; you will get an "
-                                                              "update." if decision == APPROVE else ""),
-                     author_id=str(actor), author_type="person")
+    await T.add_note(session, ticket, "customer", customer, author_id=str(actor), author_type="person")
     publish(session, event, ticket_number=ticket.ticket_number, approval_id=str(approval.id),
             partner_id=str(actor), requester_id=str(approval.requester_id), self_approval=approval.self_approval,
             channel=CHANNEL, amount=str(approval.amount), reason=F.mask_text(reason), trace_id=str(trace.id))
@@ -323,6 +322,26 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
                                         "self_approval": approval.self_approval})
     await session.flush()
     return {"action": status, **await _view(session, approval)}
+
+
+async def _next_step(session: AsyncSession, identity: IdentityClient, ticket: Ticket, req: Requisition,
+                     now: datetime) -> str:
+    """After approval (P2.1, owner decisions 27 Nov), in the same transaction. Returns the end of the ONE customer
+    note: a catalogue request gets its RFQ now; a sourcing RT (P1.7: procurement already gave the vendor and the
+    cost) gets no RFQ and waits for the purchase order."""
+    from app.supervisor import rfq as RFQ    # rfq imports this module
+
+    if req.source == "non_catalogue":
+        await T.add_note(session, ticket, "work", "Sourcing request: vendor and cost already confirmed by procurement; "
+                                                  "no RFQ. Waits for the purchase order.",
+                         author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
+        publish(session, "p2p.rfq_not_needed", ticket_number=ticket.ticket_number, reason="non_catalogue")
+        log.info("rfq_not_needed", extra={"ticket": ticket.ticket_number})
+        return ". The purchase order is raised next; you will get an update."
+    rfq = await RFQ.send_rfqs(session, identity, ticket, req, now=now)
+    if rfq.vendors_asked == 0:
+        return ". Finance support is arranging vendor quotes; you will get an update."
+    return "; we have asked vendors for quotes."
 
 
 async def _view(session: AsyncSession, approval: PartnerApproval) -> dict:
@@ -347,20 +366,24 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
                   limit: int = DUE_BATCH, identity: IdentityClient | None = None) -> int:
     """Run every due reminder; one commit per reminder, so one failure does not undo the others.
     Returns how many reminders did something (cancelled ones are not counted)."""
+    from app.supervisor import rfq as RFQ             # rfq imports this module (day_length, _ref)
     from app.supervisor import sourcing as SOURCING   # sourcing imports this module (send_approval)
 
     now = now or _now()
     settings = settings or get_settings()
-    due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id)
+    due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id,
+                                        Reminder.rfq_id)
                                  .where(Reminder.status == "due", Reminder.due_at <= now)
                                  .order_by(Reminder.due_at, Reminder.id).limit(limit))).all()
     await session.commit()                         # end the read (nothing pending); one transaction per reminder
     ran = 0
-    for reminder_id, kind, approval_id, sourcing_id in due:
+    for reminder_id, kind, approval_id, sourcing_id, rfq_id in due:
         set_request_id(new_request_id())           # rule 9: every worker action has a request id
         try:
             if kind in SOURCING.KINDS:              # P1.7: items that are not in the catalogue
                 ran += await SOURCING.run_one(session, reminder_id, sourcing_id, now, settings, identity)
+            elif kind in RFQ.KINDS:                 # P2.1: RFQ 18 h vendor reminder and 24 h agent check
+                ran += await RFQ.run_one(session, reminder_id, rfq_id, now, settings, identity)
             else:
                 ran += await _run_one(session, reminder_id, approval_id, now, settings)
             await session.commit()

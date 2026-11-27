@@ -700,7 +700,7 @@ const loadCompany = async () => {
   return {
     values: c ? { ...c, delivery_addresses: c.delivery_addresses.map((a) => ({ ...a })) } : {
       legal_name: "", gstin: "", billing_address: "", po_number_format: r.po_format_default,
-      delivery_addresses: [{ label: "", address: "" }],
+      delivery_addresses: [{ label: "", address: "", city: "" }],
     },
   };
 };
@@ -720,7 +720,7 @@ function CompanyTab() {
     ...old, delivery_addresses: old.delivery_addresses.map((a, j) => (j === i ? { ...a, [name]: e.target.value } : a)),
   }));
   const addAddress = () => form.setValues((old) => ({
-    ...old, delivery_addresses: [...old.delivery_addresses, { label: "", address: "" }],
+    ...old, delivery_addresses: [...old.delivery_addresses, { label: "", address: "", city: "" }],
   }));
   const removeAddress = (i) => form.setValues((old) => ({
     ...old, delivery_addresses: old.delivery_addresses.filter((_, j) => j !== i),
@@ -747,10 +747,13 @@ function CompanyTab() {
             <br /><span className="muted">Parts: {"{YYYY} {YY} {MM} {FY} (April–March, e.g. 2026-27) {SEQ:n}"}</span>
           </p>
           <b className="small">Delivery addresses (the first one is the default)</b>
+          <p className="muted small">Vendors asked for a quote see only the city, never the full address.</p>
           {v.delivery_addresses.map((a, i) => (
             <div className="address-row" key={i}>
               <input aria-label={`Label ${i + 1}`} placeholder="Pune office" value={a.label} onChange={setAddress(i, "label")} />
               <textarea aria-label={`Address ${i + 1}`} rows={2} value={a.address} onChange={setAddress(i, "address")} />
+              <input aria-label={`City ${i + 1}`} placeholder="City (shown to vendors)" value={a.city ?? ""}
+                onChange={setAddress(i, "city")} />
               <button type="button" className="ghost small" disabled={v.delivery_addresses.length === 1}
                 onClick={() => removeAddress(i)}>Remove</button>
             </div>

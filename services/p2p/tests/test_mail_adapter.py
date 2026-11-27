@@ -24,6 +24,25 @@ async def test_simulator_writes_a_row_in_the_same_transaction(session):
 
 
 @pytest.mark.asyncio
+async def test_mail_tool_sends_to_a_vendor_by_vendor_code(session):
+    """P2.1: a vendor is not an Identity user; the row keeps vendor_id, the audit event names the vendor code."""
+    from app.models import OutboxEvent, Vendor
+    from app.tools import mail as MAIL
+    vendor = Vendor(vendor_code=f"VM{uuid.uuid4().hex[:6].upper()}", name="Mail Vendor",
+                    quote_email="quotes@vendor.example")
+    session.add(vendor)
+    await session.flush()
+    agent = uuid.uuid4()
+    sent = await MAIL.send(session, kind="rfq", to=[], vendor=vendor, subject="RFQ test", body="Please quote",
+                           cc=[{"user_id": agent, "email": "agent@company.com"}])
+    assert sent.to_addresses == ["quotes@vendor.example"] and sent.to_user_ids == [] and sent.vendor_id == vendor.id
+    assert sent.cc_user_ids == [agent]
+    event = await session.scalar(select(OutboxEvent).where(OutboxEvent.event_type == "p2p.email_sent")
+                                 .order_by(OutboxEvent.id.desc()).limit(1))
+    assert event.payload["vendor_code"] == vendor.vendor_code and "@" not in str(event.payload)
+
+
+@pytest.mark.asyncio
 async def test_graph_is_not_built_yet(session):
     mail = build_mail_adapter("graph")
     assert isinstance(mail, GraphMailAdapter)

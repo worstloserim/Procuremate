@@ -328,6 +328,7 @@ async def update_agent(user_id: str, body: AgentFields, user: UserPrincipal = De
 class DeliveryAddress(Body):
     label: str | None = None
     address: str | None = None
+    city: str | None = None          # optional; shown to vendors in an RFQ (P2.1)
 
 
 class CompanyBody(Body):

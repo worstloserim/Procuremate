@@ -3,8 +3,8 @@ import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
   MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canReassign, canSource,
-  costText, defaultNoteType, noteHint, rejectReasonProblem, rupees, statusLabel, ticketQuery, ticketTone,
-  vendorFoundProblem, waitProblem,
+  costText, defaultNoteType, noteHint, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees, statusLabel,
+  ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -111,6 +111,7 @@ export default function P2PTickets({ user }) {
           <>
             <Summary t={detail} agents={agents} />
             {canSource(user.roles, detail) && <SourcingPanel t={detail} onSaved={changed} />}
+            {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} />}
             <Notes t={detail} />
             <NoteForm key={detail.ticket_number} number={detail.ticket_number}
               customer={canCustomerNote(user.roles, detail)} initialType={defaultNoteType(user.roles, detail)}
@@ -189,6 +190,48 @@ function Notes({ t }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+/** Batch P2.1: each vendor asked for a quote, with status, sent and due time (finance agents only). */
+function RfqPanel({ t }) {
+  if (!t.rfq) {
+    return (
+      <div className="card">
+        <h4>RFQ</h4>
+        <p className="muted">No RFQ: vendor and cost were confirmed by procurement; this ticket waits for the
+          purchase order.</p>
+      </div>
+    );
+  }
+  const rfq = t.rfq;
+  return (
+    <div className="card">
+      <h4>RFQ</h4>
+      <p className="small">
+        {rfqHeader(rfq)} · sent {when(rfq.sent_at)} · quotes due {when(rfq.due_at)}
+        {rfq.below_minimum && (
+          <><br /><span className="error-text">Fewer than {rfq.min_quotes} vendors asked: add vendors in Data admin,
+            or go ahead with fewer quotes (add a work note).</span></>
+        )}
+      </p>
+      {rfq.vendors.length === 0 ? <p className="muted">No active vendor is mapped to this item.</p> : (
+        <table>
+          <thead><tr><th>Vendor</th><th>Contact</th><th>Status</th><th>Sent</th><th>Due</th></tr></thead>
+          <tbody>
+            {rfq.vendors.map((v) => (
+              <tr key={v.vendor_code}>
+                <td><b className="mono">{v.vendor_code}</b><div className="muted small">{v.vendor_name}</div></td>
+                <td>{v.contact_person || "–"}</td>
+                <td><span className={`pill ${rfqTone(v.status)}`}>{rfqStatusLabel(v.status, v.reason)}</span></td>
+                <td className="small">{v.sent_at ? when(v.sent_at) : "–"}</td>
+                <td className="small">{v.due_at ? when(v.due_at) : "–"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }

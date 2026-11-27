@@ -2,7 +2,7 @@
 
   my_tickets()     the requester's own RT tickets with CUSTOMER notes only (work notes stay internal, section 12)
   list_tickets()   finance view: tickets with status, agent and age (procurement sees only procurement tickets)
-  ticket_detail()  work and customer notes, status history, linked tickets
+  ticket_detail()  work and customer notes, status history, linked tickets, the RFQ panel (P2.1)
 """
 import uuid
 from datetime import datetime, timezone
@@ -11,8 +11,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models import (Item, Project, Reminder, Requisition, RequisitionLine, Sourcing, Task, Ticket, TicketLink,
-                        TicketNote, TicketStatusHistory, Vendor)
+from app.models import (Item, Project, Reminder, Requisition, RequisitionLine, Rfq, RfqVendor, Sourcing, Task, Ticket,
+                        TicketLink, TicketNote, TicketStatusHistory, Vendor)
 from app.tools.errors import PurchaseError
 from app.tools.ticket import CLOSED
 
@@ -148,6 +148,23 @@ async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status
     return [{**_summary(*row), "next_due_reminder": _iso(due.get(row[0].id))} for row in rows]
 
 
+async def rfq_view(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
+    """The latest RFQ of a ticket for the finance view (P2.1): each vendor with status, sent and due time.
+    No email addresses (the vendor page in Data admin has them)."""
+    rfq = await session.scalar(select(Rfq).where(Rfq.ticket_id == ticket_id).order_by(Rfq.round.desc()).limit(1))
+    if rfq is None:
+        return None
+    rows = (await session.execute(select(RfqVendor, Vendor).join(Vendor, Vendor.id == RfqVendor.vendor_id)
+                                  .where(RfqVendor.rfq_id == rfq.id).order_by(Vendor.vendor_code))).all()
+    return {"round": rfq.round, "status": rfq.status, "sent_at": _iso(rfq.sent_at), "due_at": _iso(rfq.due_at),
+            "vendors_mapped": rfq.vendors_mapped, "vendors_asked": rfq.vendors_asked, "min_quotes": rfq.min_quotes,
+            "below_minimum": rfq.vendors_asked < rfq.min_quotes,
+            "received": sum(1 for r, _ in rows if r.status == "replied"),
+            "vendors": [{"vendor_code": v.vendor_code, "vendor_name": v.name, "contact_person": v.contact_person,
+                         "status": r.status, "reason": r.reason, "sent_at": _iso(r.sent_at),
+                         "due_at": _iso(r.due_at), "replied_at": _iso(r.replied_at)} for r, v in rows]}
+
+
 async def get_ticket(session: AsyncSession, number: str, *, lock: bool = False) -> Ticket:
     query = select(Ticket).where(Ticket.ticket_number == number.strip().upper())
     if lock:
@@ -175,6 +192,7 @@ async def ticket_detail(session: AsyncSession, ticket: Ticket) -> dict:
         vendor = await session.get(Vendor, sourcing.vendor_id)
         summary["sourcing"] = {**summary["sourcing"], "vendor_code": vendor.vendor_code, "vendor_name": vendor.name}
     return {**summary, "next_due_reminder": _iso(due.get(ticket.id)), "notes": notes,
+            "rfq": await rfq_view(session, ticket.id),
             "status_history": [{"old_status": h.old_status, "new_status": h.new_status, "changed_by": h.changed_by,
                                 "changed_by_type": h.changed_by_type,
                                 "on_behalf_of": str(h.on_behalf_of) if h.on_behalf_of else None,

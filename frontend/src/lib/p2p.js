@@ -146,6 +146,42 @@ export function costText(sourcing) {
     + `${sourcing.lead_time_days} days`;
 }
 
+// ---------------------------------------------------------------- RFQ panel (Batch P2.1)
+const RFQ_LABELS = {
+  sent: "Asked, waiting",
+  replied: "Quote received",
+  no_reply: "No reply",
+  declined: "Declined",
+  not_sent: "Not sent",
+};
+const RFQ_REASONS = { no_quote_email: "no quote email in master data" };
+
+/** "not_sent" + "no_quote_email" -> "Not sent (no quote email in master data)". */
+export function rfqStatusLabel(status, reason) {
+  const label = RFQ_LABELS[status] ?? status;
+  return reason ? `${label} (${RFQ_REASONS[reason] ?? reason})` : label;
+}
+
+export function rfqTone(status) {
+  if (status === "replied") return "ok";
+  if (status === "not_sent" || status === "no_reply" || status === "declined") return "bad";
+  return "warn";
+}
+
+/** "RFQ round 1 · 2 of 3 vendors asked · 0 quotes received · below minimum" */
+export function rfqHeader(rfq) {
+  if (!rfq) return "";
+  const parts = [`RFQ round ${rfq.round}`, `${rfq.vendors_asked} of ${rfq.min_quotes} vendors asked`,
+    `${rfq.received} quote${rfq.received === 1 ? "" : "s"} received`];
+  if (rfq.below_minimum) parts.push("below minimum");
+  return parts.join(" · ");
+}
+
+/** A sourcing RT after approval has no RFQ: procurement already gave the vendor and the cost (owner, 27 Nov). */
+export function waitsForPo(ticket) {
+  return ticket?.source === "non_catalogue" && ticket?.status === "in_progress" && !ticket?.rfq;
+}
+
 // ---------------------------------------------------------------- Approvals tab (Batch P1.6)
 export const MAX_REASON = 500;   // same limit as P2P
 

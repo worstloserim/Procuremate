@@ -114,6 +114,10 @@ _SOURCING_LOG_EVENTS = {"sourcing_ticket_raised": "raised", "sourcing_reminder_s
                         "sourcing_cancelled": "cancelled", "sourcing_cost_expired": "cost_expired"}
 _APPROVAL_LOG_EVENTS = {"approval_sent": "sent", "approval_reminder_sent": "reminder",
                         "approval_expired": "expired", "approval_exception": "exception"}
+P2P_RFQ = _metric(Counter, "ff_p2p_rfq_events_total",
+                  "RFQ events: sent, below_minimum, vendor_reminder, agent_check, not_needed (P2.1)", ["event"])
+_RFQ_LOG_EVENTS = {"rfq_sent": "sent", "rfq_vendor_reminder_sent": "vendor_reminder",
+                   "rfq_agent_check_sent": "agent_check", "rfq_not_needed": "not_needed"}
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -163,6 +167,10 @@ def _record_metrics(record: logging.LogRecord) -> None:
         P2P_SOURCING.labels(_SOURCING_LOG_EVENTS[event]).inc()
     elif event in _APPROVAL_LOG_EVENTS:
         P2P_APPROVALS.labels(_APPROVAL_LOG_EVENTS[event]).inc()
+    elif event in _RFQ_LOG_EVENTS:
+        P2P_RFQ.labels(_RFQ_LOG_EVENTS[event]).inc()
+        if event == "rfq_sent" and get("below_minimum"):
+            P2P_RFQ.labels("below_minimum").inc()
     elif event == "approval_decided":
         decision = str(get("decision") or "?")
         P2P_APPROVALS.labels("self_approved" if decision == "approved" and get("self_approval") else decision).inc()
@@ -238,6 +246,8 @@ def _start_at_zero() -> None:
         P2P_APPROVALS.labels(event)
     for event in _SOURCING_LOG_EVENTS.values():
         P2P_SOURCING.labels(event)
+    for event in (*_RFQ_LOG_EVENTS.values(), "below_minimum"):
+        P2P_RFQ.labels(event)
 
 
 def install_logging_extras() -> None:

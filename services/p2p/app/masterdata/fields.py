@@ -253,6 +253,7 @@ COMPANY = {
 DELIVERY_ADDRESS = {
     "label": Field(text(60), required=True),
     "address": Field(text(500), required=True),
+    "city": Field(text(60)),      # optional (P2.1, owner decision 27 Nov): the only location vendors see in an RFQ
 }
 MAILBOX = {
     "address": Field(email, required=True),

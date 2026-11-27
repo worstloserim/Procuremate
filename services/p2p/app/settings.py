@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     sourcing_reminder_every_days: int = Field(default=1, ge=1)
     sourcing_agent_after_days: int = Field(default=3, ge=1)
     cost_confirm_wait_days: int = Field(default=3, ge=1)
+    # RFQ (sections 4 stage 6, 7, 14; P2.1, owner decision 27 Nov: calendar hours / TIME_SCALE). Quotes are due
+    # 24 hours after the RFQ; at 18 hours vendors with no reply get "quote due in 6 hours"; at 24 hours the agent
+    # is asked whether to go ahead. Fewer than MIN_QUOTES vendors asked -> the agent is alerted (section 6).
+    rfq_quote_hours: int = Field(default=24, ge=1)
+    rfq_vendor_reminder_hours: int = Field(default=18, ge=1)
+    min_quotes: int = Field(default=3, ge=1)
     # The worker touches this file every loop; the Docker healthcheck reads its age.
     p2p_heartbeat_file: Path = PROJECT_ROOT / "logs" / "p2p_worker.heartbeat"
 

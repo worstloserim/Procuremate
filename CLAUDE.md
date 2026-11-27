@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 314, Human Support 6, P2P 215, ff_auth 10, Docker files 48
-(`docker\tests`), frontend 47.
+Tests today: Identity 89, Knowledge 34, Chat 314, Human Support 6, P2P 234, ff_auth 10, Docker files 48
+(`docker\tests`), frontend 50.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -310,7 +310,42 @@ Tests today: Identity 89, Knowledge 34, Chat 314, Human Support 6, P2P 215, ff_a
       "Please give the project code..." line is dropped then). In a mixed message, the leftover text is the
       specification (_leftover_spec).
 
+- Done in P2.1: RFQ out (stage 6 first part; owner decisions 27 Nov; P2P_DESIGN.md section 4 stage 6).
+  - Migration p0007: rfqs (one per ticket and round, UNIQUE ticket_id+round, sent_at, due_at, vendors_mapped,
+    vendors_asked, min_quotes) and rfq_vendors (one per RFQ and vendor: sent | replied | no_reply | declined |
+    not_sent + reason). Reminder kinds rfq_vendor_reminder (18 h) and rfq_agent_check (24 h) with reminders.rfq_id,
+    and email_messages.vendor_id.
+  - `app/supervisor/rfq.py` send_rfqs(): approval.decide() calls it through _next_step() in the approve transaction
+    for catalogue requests.
+    - One fixed-template email per active mapped vendor, sent to its quote_email with the assigned agent in CC.
+      The subject is "RFQ RT… / V…", so P2.2 can link replies.
+    - The email asks for unit price excl. GST, GST %, total, delivery time, validity and payment terms, and shows
+      only the delivery city.
+    - Fewer than MIN_QUOTES vendors, or a vendor without a quote email (row not_sent, no_quote_email): work note
+      plus an rfq_agent_alert email. No PT ticket. Zero vendors: no timers.
+  - Sourcing RTs get no RFQ: a work note, p2p.rfq_not_needed, and the note "purchase order is raised next".
+  - One customer note for approval and RFQ: "...is approved by X; we have asked vendors for quotes."
+  - Mail tool: send(vendor=...) puts the vendor's quote email in To; p2p.email_sent carries vendor_code.
+  - Delivery city: optional city on the company delivery addresses (Data admin > Company). rfq.delivery_city()
+    matches req.delivery_location against "label: address"; no match gives "shared with the purchase order".
+  - Worker (approval.run_due dispatches by kind), calendar hours / TIME_SCALE:
+    - 18 h: vendors still sent get "quote due in 6 hours".
+    - 24 h: if any vendor is still sent, the agent gets "these quotes arrived (n of m), go ahead?" plus a work note.
+      Statuses stay sent.
+  - Events: p2p.rfq_sent, p2p.rfq_vendor_reminder_sent, p2p.rfq_agent_check_sent, p2p.rfq_not_needed.
+  - Settings: RFQ_QUOTE_HOURS=24, RFQ_VENDOR_REMINDER_HOURS=18, MIN_QUOTES=3.
+    Metric: ff_p2p_rfq_events_total{event}.
+  - Ticket detail has "rfq" (vendors, status, sent, due; no emails). Frontend: RfqPanel in P2P tickets (agents),
+    the "waits for the PO" line on sourcing RTs, City input in Data admin > Company, and helpers in lib/p2p.js.
+
 ## P2P open items for later batches
+- Real mail (Microsoft Graph), owner note 27 Nov:
+  - Sending must not happen inside the business transaction.
+  - Write the email row as queued in the same transaction, and let the worker send it after commit (outbox
+    pattern), with retry and a sent/failed status.
+  - The simulator can keep writing directly until then.
+- RFQ follow-ups (P2.1): there is no agent button yet for "go ahead with fewer quotes" (the agent writes a work
+  note), and vendors added after the RFQ are not asked automatically. Both come with the quote batches.
 - Procurement team mailbox setting in Data admin > Mailbox: when set, procurement emails go there instead of to
   each procurement user (owner prefers this later). Only `sourcing.procurement_recipients()` changes.
 - Approval exception (owner decision Q4, 25 Nov): pause timers and re-send to the new owner when the data admin

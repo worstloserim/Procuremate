@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.wiring import get_mail_adapter
 from app.events.publisher import publish
 from app.masterdata import settings_data as C
-from app.models import EmailMessage, Ticket
+from app.models import EmailMessage, Ticket, Vendor
 
 log = logging.getLogger("p2p.mail")
 
@@ -25,16 +25,22 @@ def _people(people: list[dict]) -> tuple[list[str], list[uuid.UUID]]:
 
 
 async def send(session: AsyncSession, *, kind: str, to: list[dict], subject: str, body: str,
-               cc: list[dict] | None = None, ticket: Ticket | None = None) -> EmailMessage:
+               cc: list[dict] | None = None, ticket: Ticket | None = None,
+               vendor: Vendor | None = None) -> EmailMessage:
+    """to / cc are Identity people. With vendor= (P2.1, RFQ) the email goes TO that vendor's quote email; the
+    vendor is not an Identity user, so the audit event names it by vendor code and the row keeps vendor_id."""
     to_addresses, to_ids = _people(to)
+    if vendor is not None:
+        to_addresses = [vendor.quote_email] + to_addresses
     cc_addresses, cc_ids = _people(cc or [])
     mailbox = await C.get_value(session, C.MAILBOX)
     message = await get_mail_adapter().send(
         session, kind=kind, to=to_addresses, cc=cc_addresses, subject=subject, body=body,
         from_address=(mailbox or {}).get("address"), ticket_id=ticket.id if ticket else None,
-        to_user_ids=to_ids, cc_user_ids=cc_ids)
+        to_user_ids=to_ids, cc_user_ids=cc_ids, vendor_id=vendor.id if vendor else None)
     publish(session, "p2p.email_sent", message_id=message.message_id, kind=kind, mail_mode=message.mail_mode,
             ticket_number=ticket.ticket_number if ticket else None, subject=subject,
-            to_user_ids=[str(i) for i in to_ids], cc_user_ids=[str(i) for i in cc_ids])
-    log.info("email_sent", extra={"kind": kind, "to_count": len(to_ids), "cc_count": len(cc_ids)})
+            to_user_ids=[str(i) for i in to_ids], cc_user_ids=[str(i) for i in cc_ids],
+            **({"vendor_code": vendor.vendor_code} if vendor else {}))
+    log.info("email_sent", extra={"kind": kind, "to_count": len(to_addresses), "cc_count": len(cc_ids)})
     return message
