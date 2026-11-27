@@ -67,3 +67,10 @@ class IdentityClient:
         if response.status_code != 200:
             raise IdentityUnavailable(f"status {response.status_code}")
         return response.json()["finance_agents"]
+
+    async def procurement_users(self) -> list[dict]:
+        """Active users with an active procurement role: [{id, full_name, email}] (P1.7)."""
+        response = await self._get("/internal/procurement-users")
+        if response.status_code != 200:
+            raise IdentityUnavailable(f"status {response.status_code}")
+        return response.json()["procurement_users"]

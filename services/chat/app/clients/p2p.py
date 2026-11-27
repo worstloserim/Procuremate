@@ -75,6 +75,15 @@ class P2PClient:
             body["delivery_location"] = delivery_location
         return await self._call(token, "POST", "/internal/requests/estimate", body=body)
 
+    async def start_sourcing(self, token: str, *, request_id: str, item_name: str, specification: str | None,
+                             quantity: str, need_by: str, delivery_location: str | None) -> dict:
+        """P1.7: an item that is not in the catalogue (no estimate)."""
+        body = {"request_id": request_id, "item_name": item_name, "quantity": quantity, "need_by": need_by,
+                "specification": specification or None}
+        if delivery_location:
+            body["delivery_location"] = delivery_location
+        return await self._call(token, "POST", "/internal/requests/sourcing", body=body)
+
     async def codes(self, token: str, requisition_id: str, project_code: str, task_code: str) -> dict:
         return await self._call(token, "POST", f"/internal/requests/{requisition_id}/codes",
                                 body={"project_code": project_code, "task_code": task_code})
@@ -93,3 +102,11 @@ class P2PClient:
 
     async def my_tickets(self, token: str) -> list[dict]:
         return (await self._call(token, "GET", "/my/tickets"))["tickets"]
+
+    async def confirm_cost(self, token: str, ticket_number: str) -> dict:
+        """P1.7: the requester sends procurement's cost for partner approval."""
+        return await self._call(token, "POST", f"/my/tickets/{ticket_number}/confirm-cost")
+
+    async def cancel_ticket(self, token: str, ticket_number: str) -> dict:
+        """P1.7: the requester cancels a sourcing request before it goes for approval."""
+        return await self._call(token, "POST", f"/my/tickets/{ticket_number}/cancel")

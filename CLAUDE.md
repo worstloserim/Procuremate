@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 87, Knowledge 34, Chat 262, Human Support 6, P2P 193, ff_auth 10, Docker files 47
-(`docker\tests`), frontend 40.
+Tests today: Identity 89, Knowledge 34, Chat 314, Human Support 6, P2P 215, ff_auth 10, Docker files 48
+(`docker\tests`), frontend 47.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -264,7 +264,55 @@ Tests today: Identity 87, Knowledge 34, Chat 262, Human Support 6, P2P 193, ff_a
   "next/agle Friday" = next calendar week. The extraction prompt gets the same dates from
   `hinglish.week_calendar()`, and a weekday phrase in the message overrides the model's date in `_fill_gaps`.
 
+- Done in P1.7: items that are not in the catalogue (owner decisions 25 and 26 Nov; P2P_DESIGN.md section 4
+  "When the item is not in the catalogue").
+  - Migration p0006: requisition_lines.item_id may be NULL (item_name and specification go on the line);
+    requisitions.source catalogue | non_catalogue; ticket statuses awaiting_procurement and
+    awaiting_requester_confirmation; a sourcing table (one row per sourcing RT); new reminder kinds
+    sourcing_check, confirm_reminder and confirm_expiry, plus reminders.sourcing_id.
+  - `app/supervisor/sourcing.py`:
+    - start_sourcing (POST /internal/requests/sourcing), then the usual /codes and /confirm. confirm() calls
+      raise_sourcing_ticket: an RT in awaiting_procurement (no PT ticket), a finance agent by load, and an email
+      to procurement.
+    - Procurement actions on POST /tickets/{n}/sourcing/wait | not-available | vendor-found (procurement role).
+      Vendor found needs an active master-data vendor; the catalogue item link is optional; nothing is written to
+      vendor_items. Procurement may now write customer notes on sourcing RTs, and each procurement note is an
+      update (procurement_noted).
+    - The requester answers on POST /my/tickets/{n}/confirm-cost | cancel. confirm-cost re-checks codes, owner
+      and budget against the final cost, then calls send_approval(amount_basis="final_quote"). cancel sends
+      procurement a work note and an email, and cancels every open reminder.
+    - Worker (approval.run_due dispatches by kind): a daily check emails procurement while no update came; a
+      wait-until date pauses it; after 3 quiet days the finance agent is alerted once. The requester gets 3 days
+      to confirm the cost: daily note, closed on day 3.
+    - procurement_recipients() is the one place that picks the email recipients (Identity
+      GET /internal/procurement-users today).
+  - Views: _base outer-joins the item and the sourcing row; V.line_item() names an item with or without the
+    catalogue; procurement sees PT tickets plus sourcing RTs (filter sourcing=true).
+  - Settings: SOURCING_REMINDER_EVERY_DAYS=1, SOURCING_AGENT_AFTER_DAYS=3, COST_CONFIRM_WAIT_DAYS=3.
+    Metric: ff_p2p_sourcing_events_total{event}.
+  - Chat: steps offer_sourcing (Ask procurement / Describe again; only a button or a clear yes starts it),
+    need_spec (no estimate, no verdict, no promised date; a reply the model cannot read becomes the
+    specification) and confirm_cost (Send for approval / Cancel under a status answer; no model call). The
+    extraction field `specification` is new.
+  - Frontend: P2P tickets gets a Sourcing only filter and a sourcing panel; My requests gets the cost with
+    Send for approval / Cancel.
+  - Fix: the reject note now has a full stop after the reason (approval.sentence()).
+  - Manual-test fixes:
+    - Names, not ids: P2P sends assigned_agent_name (Identity, fail-soft); the frontend falls back to
+      "Finance agent".
+    - Staff label "Awaiting requester confirmation" (statusLabel(s, "staff")).
+    - Sourcing panel: three actions on top ("Wait until..." / "Not available..." / "Vendor found..."), a
+      customer note by default for procurement, and the hint under the note box.
+    - offer_sourcing: a clear yes also counts with procurement/source words, or when the reply starts with a
+      yes word and has no new item words; negations never count. A reply with only date, quantity, codes or
+      address keeps the item and asks the short question again. Only different item words search again.
+    - need_spec: codes and address are kept (_keep_slots, checked right after the draft exists, P2P's
+      "Please give the project code..." line is dropped then). In a mixed message, the leftover text is the
+      specification (_leftover_spec).
+
 ## P2P open items for later batches
+- Procurement team mailbox setting in Data admin > Mailbox: when set, procurement emails go there instead of to
+  each procurement user (owner prefers this later). Only `sourcing.procurement_recipients()` changes.
 - Approval exception (owner decision Q4, 25 Nov): pause timers and re-send to the new owner when the data admin
   fixes the project owner.
 - Approval by a one-time signed link in the partner's email (section 12) is not built; the email points to the

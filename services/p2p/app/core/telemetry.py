@@ -105,6 +105,13 @@ P2P_UNASSIGNED = _metric(Counter, "ff_p2p_tickets_unassigned_total",
 P2P_APPROVALS = _metric(Counter, "ff_p2p_approval_events_total",
                         "Partner approval events: sent, approved, self_approved, rejected, expired, reminder, exception",
                         ["event"])
+P2P_SOURCING = _metric(Counter, "ff_p2p_sourcing_events_total",
+                       "Items not in the catalogue: raised, reminder, agent_alerted, wait_set, vendor_found, "
+                       "not_available, cancelled, cost_expired", ["event"])
+_SOURCING_LOG_EVENTS = {"sourcing_ticket_raised": "raised", "sourcing_reminder_sent": "reminder",
+                        "sourcing_agent_alerted": "agent_alerted", "sourcing_wait_set": "wait_set",
+                        "sourcing_vendor_found": "vendor_found", "sourcing_not_available": "not_available",
+                        "sourcing_cancelled": "cancelled", "sourcing_cost_expired": "cost_expired"}
 _APPROVAL_LOG_EVENTS = {"approval_sent": "sent", "approval_reminder_sent": "reminder",
                         "approval_expired": "expired", "approval_exception": "exception"}
 
@@ -152,6 +159,8 @@ def _record_metrics(record: logging.LogRecord) -> None:
         P2P_REFUSED.labels(str(get("reason") or "?")).inc()
     elif event == "ticket_unassigned":
         P2P_UNASSIGNED.inc()
+    elif event in _SOURCING_LOG_EVENTS:
+        P2P_SOURCING.labels(_SOURCING_LOG_EVENTS[event]).inc()
     elif event in _APPROVAL_LOG_EVENTS:
         P2P_APPROVALS.labels(_APPROVAL_LOG_EVENTS[event]).inc()
     elif event == "approval_decided":
@@ -227,6 +236,8 @@ def _start_at_zero() -> None:
         P2P_REFUSED.labels(reason)
     for event in ("sent", "approved", "self_approved", "rejected", "expired", "reminder", "exception"):
         P2P_APPROVALS.labels(event)
+    for event in _SOURCING_LOG_EVENTS.values():
+        P2P_SOURCING.labels(event)
 
 
 def install_logging_extras() -> None:

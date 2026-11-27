@@ -22,8 +22,8 @@ from app.tools.errors import PurchaseError
 log = logging.getLogger("p2p.tickets")
 
 BOT = "bot"
-STATUSES = ("new", "awaiting_partner_approval", "awaiting_vendor_details", "in_progress", "pending",
-            "closed", "cancelled")
+STATUSES = ("new", "awaiting_procurement", "awaiting_requester_confirmation",   # P1.7 (owner decision Q2, 26 Nov)
+            "awaiting_partner_approval", "awaiting_vendor_details", "in_progress", "pending", "closed", "cancelled")
 CLOSED = ("closed", "cancelled")
 NOTE_TYPES = ("work", "customer")
 TICKET_TYPES = ("rt", "procurement")

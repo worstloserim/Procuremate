@@ -28,6 +28,7 @@ from app.masterdata import service as S
 from app.masterdata import settings_data as C
 from app.models import Item, Project, Requisition, RequisitionLine, Task, Ticket, TraceLink
 from app.supervisor import approval as APPROVAL
+from app.tickets import views as V
 from app.tools import check as CHECK
 from app.tools import ticket as T
 from app.tools.errors import PurchaseError
@@ -131,10 +132,11 @@ async def _own(session: AsyncSession, requester_id: uuid.UUID, requisition_id: u
     return req
 
 
-async def _line_item(session: AsyncSession, req: Requisition) -> tuple[RequisitionLine, Item]:
+async def _line_item(session: AsyncSession, req: Requisition) -> tuple[RequisitionLine, Item | None]:
+    """The first line and its catalogue item (None for an item that is not in the catalogue, P1.7)."""
     line = await session.scalar(select(RequisitionLine).where(RequisitionLine.requisition_id == req.id,
                                                               RequisitionLine.line_no == 1))
-    return line, await session.get(Item, line.item_id)
+    return line, (await session.get(Item, line.item_id) if line.item_id else None)
 
 
 async def request_view(session: AsyncSession, req: Requisition) -> dict:
@@ -146,8 +148,10 @@ async def request_view(session: AsyncSession, req: Requisition) -> dict:
         estimate = {"total": str(req.estimate_total), "low": str(req.estimate_low), "currency": "INR",
                     "gst": "excluded", "vendors": len(req.estimate_basis.get("vendors", [])),
                     "lead_time_days": req.estimate_basis.get("lead_time_days")}
-    return {"requisition_id": str(req.id), "status": req.status,
-            "item": {"item_code": item.item_code, "name": item.name, "unit": item.unit, "item_type": item.item_type},
+    what = V.line_item(line, item)
+    return {"requisition_id": str(req.id), "status": req.status, "source": req.source,
+            "item": {"item_code": what["item_code"], "name": what["item_name"], "unit": what["unit"],
+                     "item_type": item.item_type if item else None, "specification": what["specification"]},
             "quantity": _qty(line.quantity), "need_by": req.need_by.isoformat(),
             "delivery_location": req.delivery_location, "no_vendor": req.no_vendor, "estimate": estimate,
             "project_code": project.project_code if project else None,
@@ -288,8 +292,12 @@ async def check_request_codes(session: AsyncSession, identity: IdentityClient, r
         else:
             text = (f"Project {project.project_code} / task {task.task_code} is valid. The cost is charged to this "
                     f"project and needs approval from {owner.get('full_name')}, the partner who owns it.")
-        text += (" Shall I raise the ticket so procurement can find vendors?" if req.no_vendor
-                 else " Shall I send the approval request?")
+        if req.source == "non_catalogue":   # P1.7: no cost yet; the partner approves once procurement has it
+            text += (" Shall I send the request to procurement? They check whether the item can be sourced; "
+                     "the cost goes for approval once it is known.")
+        else:
+            text += (" Shall I raise the ticket so procurement can find vendors?" if req.no_vendor
+                     else " Shall I send the approval request?")
     await session.flush()
     return {**await request_view(session, req),
             "approver": {"user_id": str(project.partner_user_id), "full_name": owner.get("full_name"),
@@ -331,7 +339,10 @@ async def _ticket_answer(session: AsyncSession, req: Requisition, created: bool)
     rt, pt = tickets.get("rt"), tickets.get("procurement")
     if rt is None:   # cannot happen for a submitted request; a clear error instead of a crash
         raise PurchaseError(409, "conflict", "This request has no ticket yet.")
-    if req.no_vendor:
+    if req.source == "non_catalogue":
+        text = (f"Ticket {rt.ticket_number} is raised. Procurement checks whether the item can be sourced; you "
+                "will be told the cost before anything goes for approval.")
+    elif req.no_vendor:
         text = (f"Ticket {rt.ticket_number} is raised. No vendor is on record for this item; procurement is finding "
                 "vendors, and the cost will be shared for partner approval.")
     elif req.self_approval:
@@ -369,6 +380,10 @@ async def confirm(session: AsyncSession, identity: IdentityClient, requester_id:
         if not budget.ok:
             await _budget_short(session, req, project, budget)
             raise PurchaseError(409, "budget_short", _on_hold_text(project), keep=True)
+    if req.source == "non_catalogue":   # P1.7: an RT for procurement to source, no PT ticket
+        from app.supervisor import sourcing as SOURCING   # sourcing imports this module
+        await SOURCING.raise_sourcing_ticket(session, identity, req, person, project, task)
+        return await _ticket_answer(session, req, created=True)
 
     line, item = await _line_item(session, req)
     approver = "self-approval by the project owner" if req.self_approval else \

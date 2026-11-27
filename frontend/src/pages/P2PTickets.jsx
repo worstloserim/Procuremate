@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
-  TICKET_STATUSES, ageText, agentName, canCustomerNote, canReassign, rupees, statusLabel, ticketQuery, ticketTone,
+  MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canReassign, canSource,
+  costText, defaultNoteType, noteHint, rejectReasonProblem, rupees, statusLabel, ticketQuery, ticketTone,
+  vendorFoundProblem, waitProblem,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -12,7 +14,7 @@ const REFRESH_MS = 15000;
  *  notes, reassign (docs/P2P_DESIGN.md sections 5, 8, 12). P2P checks every role again. */
 export default function P2PTickets({ user }) {
   const agent = canReassign(user.roles);
-  const [filters, setFilters] = useState({ type: "", status: "", mine: false, includeClosed: false });
+  const [filters, setFilters] = useState({ type: "", status: "", mine: false, includeClosed: false, sourcing: false });
   const [tickets, setTickets] = useState(null);
   const [agents, setAgents] = useState([]);
   const [selected, setSelected] = useState(null);   // ticket number
@@ -74,11 +76,14 @@ export default function P2PTickets({ user }) {
           )}
           <select value={filters.status} onChange={set("status")} aria-label="Status">
             <option value="">Any open status</option>
-            {TICKET_STATUSES.map((s) => <option key={s} value={s}>{statusLabel(s)}</option>)}
+            {TICKET_STATUSES.map((s) => <option key={s} value={s}>{statusLabel(s, "staff")}</option>)}
           </select>
         </div>
         <div className="row tight small">
           {agent && <label className="row tight"><input type="checkbox" checked={filters.mine} onChange={set("mine")} /> Mine only</label>}
+          <label className="row tight">
+            <input type="checkbox" checked={filters.sourcing} onChange={set("sourcing")} /> Sourcing only
+          </label>
           <label className="row tight">
             <input type="checkbox" checked={filters.includeClosed} onChange={set("includeClosed")} /> Include closed
           </label>
@@ -91,7 +96,8 @@ export default function P2PTickets({ user }) {
             onClick={() => open(t.ticket_number)}>
             <span><b className="mono">{t.ticket_number}</b> {t.item_name}</span>
             <small>
-              {statusLabel(t.status)} · {ageText(t.age_hours)} · {agentName(t.assigned_agent_id, agents)}
+              {statusLabel(t.status, "staff")} · {ageText(t.age_hours)} ·{" "}
+              {agentName(t.assigned_agent_id, agents, t.assigned_agent_name)}
             </small>
           </button>
         ))}
@@ -104,8 +110,11 @@ export default function P2PTickets({ user }) {
         {detail && (
           <>
             <Summary t={detail} agents={agents} />
+            {canSource(user.roles, detail) && <SourcingPanel t={detail} onSaved={changed} />}
             <Notes t={detail} />
-            <NoteForm number={detail.ticket_number} customer={canCustomerNote(user.roles)} onSaved={changed} />
+            <NoteForm key={detail.ticket_number} number={detail.ticket_number}
+              customer={canCustomerNote(user.roles, detail)} initialType={defaultNoteType(user.roles, detail)}
+              hint={noteHint(user.roles, detail)} onSaved={changed} />
             {agent && detail.ticket_type === "rt" && detail.status !== "closed" && detail.status !== "cancelled" && (
               <Reassign t={detail} agents={agents} onSaved={changed} />
             )}
@@ -122,14 +131,32 @@ function Summary({ t, agents }) {
     <div className="card">
       <div className="ticket-head">
         <h2 className="mono">{t.ticket_number}</h2>
-        <span className={`pill ${ticketTone(t.status)}`}>{statusLabel(t.status)}</span>
+        <span className={`pill ${ticketTone(t.status)}`}>{statusLabel(t.status, "staff")}</span>
       </div>
       <dl className="facts">
-        <dt>Item</dt><dd>{t.quantity} {t.unit} · {t.item_name} <span className="mono small">{t.item_code}</span></dd>
+        <dt>Item</dt>
+        <dd>
+          {t.quantity} {t.unit} · {t.item_name} <span className="mono small">{t.item_code}</span>
+          {t.source === "non_catalogue" && <span className="pill info">Not in the catalogue</span>}
+        </dd>
+        {t.specification && <><dt>Specification</dt><dd>{t.specification}</dd></>}
         <dt>Project / task</dt><dd className="mono">{t.project_code ?? "–"} / {t.task_code ?? "–"}</dd>
-        <dt>Estimate</dt><dd>{t.no_vendor ? "No vendor on record" : `${rupees(t.estimate_total)} (GST extra)`}</dd>
+        {t.source === "non_catalogue" ? (
+          <>
+            <dt>Sourcing</dt>
+            <dd>
+              {t.sourcing?.status ?? "–"}
+              {t.sourcing?.wait_until && ` · wait until ${when(t.sourcing.wait_until)}`}
+              {t.sourcing?.vendor_code && ` · ${t.sourcing.vendor_code} ${t.sourcing.vendor_name}`}
+              {t.sourcing?.total && ` · ${costText(t.sourcing)}`}
+              {t.sourcing?.reason && ` · ${t.sourcing.reason}`}
+            </dd>
+          </>
+        ) : (
+          <><dt>Estimate</dt><dd>{t.no_vendor ? "No vendor on record" : `${rupees(t.estimate_total)} (GST extra)`}</dd></>
+        )}
         <dt>Need by</dt><dd>{t.need_by} · deliver to {t.delivery_location}</dd>
-        <dt>Assigned to</dt><dd>{agentName(t.assigned_agent_id, agents)}</dd>
+        <dt>Assigned to</dt><dd>{agentName(t.assigned_agent_id, agents, t.assigned_agent_name)}</dd>
         {t.next_due_reminder && <><dt>Next reminder</dt><dd>{when(t.next_due_reminder)}</dd></>}
         <dt>Raised</dt><dd>{when(t.created_at)} · age {ageText(t.age_hours)}{t.self_approval && " · self-approval"}</dd>
         {t.links?.length > 0 && (
@@ -166,8 +193,8 @@ function Notes({ t }) {
   );
 }
 
-function NoteForm({ number, customer, onSaved }) {
-  const [type, setType] = useState("work");
+function NoteForm({ number, customer, initialType = "work", hint, onSaved }) {
+  const [type, setType] = useState(customer ? initialType : "work");
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -204,6 +231,7 @@ function NoteForm({ number, customer, onSaved }) {
       )}
       <textarea rows={3} maxLength={4000} value={body} onChange={(e) => setBody(e.target.value)}
         placeholder={type === "customer" ? "Plain words for the requester" : "Internal note"} />
+      {hint && <p className="muted small">{hint}</p>}
       <div className="row">
         <button disabled={busy || !body.trim()}>{busy ? "Saving…" : "Add note"}</button>
         {done && <span className="note">{done}</span>}
@@ -264,6 +292,120 @@ function Reassign({ t, agents, onSaved }) {
   );
 }
 
+/** P1.7: procurement sources an item that is not in the catalogue (owner decisions 25 and 26 Nov).
+ *  Updates are plain notes (the form below); only these actions change the ticket: wait, not available,
+ *  vendor found. */
+function SourcingPanel({ t, onSaved }) {
+  const [vendors, setVendors] = useState([]);
+  const [open, setOpen] = useState(null);           // which action's form is shown
+  const [days, setDays] = useState("7");
+  const [reason, setReason] = useState("");
+  const [form, setForm] = useState({ vendor_code: "", unit_price: "", lead_time_days: "", item_code: "", note: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const [done, setDone] = useState(null);
+
+  useEffect(() => {
+    call("p2p", "/master/vendors")
+      .then((d) => setVendors((d.vendors || []).filter((v) => v.status === "active")))
+      .catch(() => setVendors([]));
+  }, []);
+
+  async function act(path, json, message) {
+    setBusy(true);
+    setError(null);
+    setDone(null);
+    try {
+      await call("p2p", `/tickets/${t.ticket_number}/sourcing/${path}`, { method: "POST", json });
+      setDone(message);
+      await onSaved();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const found = vendorFoundProblem(form);
+  const set = (key) => (e) => setForm({ ...form, [key]: e.target.value });
+  const foundBody = () => ({
+    vendor_code: form.vendor_code.trim(), unit_price: form.unit_price.replace(/,/g, "").trim(),
+    lead_time_days: Number(form.lead_time_days),
+    ...(form.item_code.trim() ? { item_code: form.item_code.trim() } : {}),
+    ...(form.note.trim() ? { note: form.note.trim() } : {}),
+  });
+
+  return (
+    <div className="card">
+      <h4>Sourcing actions</h4>
+      {/* P1.7 manual test fix 3: the three actions first, in one row, each with one help line */}
+      <div className="row tight">
+        {SOURCING_ACTIONS.map((a) => (
+          <div key={a.id}>
+            <button className={open === a.id ? "" : "ghost"} disabled={busy}
+              onClick={() => { setOpen(open === a.id ? null : a.id); setError(null); setDone(null); }}>
+              {a.label}
+            </button>
+            <div className="muted small">
+              {a.help}
+              {a.id === "wait" && t.next_due_reminder && ` Next reminder: ${when(t.next_due_reminder)}.`}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {open === "wait" && (
+        <div className="row tight">
+          <input type="number" min="1" max="90" value={days} onChange={(e) => setDays(e.target.value)}
+            aria-label="Wait days" style={{ width: 80 }} />
+          <span className="small">days</span>
+          <button disabled={busy || Boolean(waitProblem(days))}
+            onClick={() => act("wait", { days: Number(days) }, "Reminders paused; the requester is told the date.")}>
+            Pause reminders
+          </button>
+        </div>
+      )}
+
+      {open === "not-available" && (
+        <>
+          <textarea rows={2} maxLength={MAX_REASON} value={reason} onChange={(e) => setReason(e.target.value)}
+            placeholder="Reason (the requester sees it; the ticket closes)" />
+          <div className="row">
+            <button disabled={busy || Boolean(rejectReasonProblem(reason))}
+              onClick={() => act("not-available", { reason: reason.trim() }, "Marked not available.")}>
+              Close as not available
+            </button>
+          </div>
+        </>
+      )}
+
+      {open === "vendor-found" && (
+        <>
+          <div className="row tight">
+            <select value={form.vendor_code} onChange={set("vendor_code")} aria-label="Vendor">
+              <option value="">— active vendor —</option>
+              {vendors.map((v) => <option key={v.vendor_code} value={v.vendor_code}>{v.vendor_code} {v.name}</option>)}
+            </select>
+            <input value={form.unit_price} onChange={set("unit_price")} placeholder="Unit price ₹ (excl. GST)" />
+            <input value={form.lead_time_days} onChange={set("lead_time_days")} placeholder="Lead time (days)" />
+            <input value={form.item_code} onChange={set("item_code")} placeholder="Catalogue item code (optional)" />
+          </div>
+          <input value={form.note} maxLength={500} onChange={set("note")} placeholder="Note (optional, internal)" />
+          <div className="row">
+            <button disabled={busy || Boolean(found)}
+              onClick={() => act("vendor-found", foundBody(), "Cost sent to the requester for confirmation.")}>
+              Send the cost to the requester
+            </button>
+            {form.vendor_code && found && <span className="note">{found}</span>}
+          </div>
+        </>
+      )}
+      {done && <p className="note">{done}</p>}
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
 function History({ t }) {
   if (!(t.status_history || []).length) return null;
   return (
@@ -274,7 +416,9 @@ function History({ t }) {
           {t.status_history.map((h, i) => (
             <tr key={i}>
               <td className="small">{when(h.created_at)}</td>
-              <td className="small">{h.old_status ? statusLabel(h.old_status) : "–"} → <b>{statusLabel(h.new_status)}</b></td>
+              <td className="small">
+                {h.old_status ? statusLabel(h.old_status, "staff") : "–"} → <b>{statusLabel(h.new_status, "staff")}</b>
+              </td>
               <td className="small muted">{h.changed_by_type}{h.reason && ` · ${h.reason}`}</td>
             </tr>
           ))}

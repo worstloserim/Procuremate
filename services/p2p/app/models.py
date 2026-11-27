@@ -1,5 +1,5 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
-p0004 requests and tickets, p0005 partner approval, reminders and email messages)."""
+p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -203,6 +203,7 @@ class Requisition(Base):
     estimate_trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True),
                                                                 ForeignKey("decision_traces.id"))
     self_approval: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    source: Mapped[str] = mapped_column(Text, server_default=text("'catalogue'"))   # catalogue | non_catalogue
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
 
@@ -213,7 +214,9 @@ class RequisitionLine(Base):
     id: Mapped[uuid.UUID] = _uuid_pk()
     requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
     line_no: Mapped[int] = mapped_column(Integer)
-    item_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("items.id"))
+    item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("items.id"))  # None: P1.7
+    item_name: Mapped[str | None] = mapped_column(Text)          # the requester's words (not in the catalogue)
+    specification: Mapped[str | None] = mapped_column(Text)
     quantity: Mapped[Decimal] = mapped_column(Numeric(12, 3))
     unit_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
     line_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
@@ -308,14 +311,42 @@ class Reminder(Base):
     __tablename__ = "reminders"
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
-    kind: Mapped[str] = mapped_column(Text)                           # approval_reminder | approval_expiry
+    kind: Mapped[str] = mapped_column(Text)   # approval_reminder | approval_expiry | sourcing_check | confirm_*
     ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
     approval_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("partner_approvals.id"))
+    sourcing_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sourcing.id"))
     seq: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     due_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     status: Mapped[str] = mapped_column(Text, server_default=text("'due'"))   # due | done | cancelled
     done_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     created_at: Mapped[datetime] = _now()
+
+
+class Sourcing(Base):
+    """An item that is not in the catalogue, sourced by procurement (P1.7). status: open -> vendor_found ->
+    confirmed (sent for partner approval) | not_available | cancelled | expired (cost not confirmed in 3 days)."""
+    __tablename__ = "sourcing"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"), unique=True)
+    requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'open'"))
+    wait_until: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    last_update_at: Mapped[datetime] = _now()
+    last_check_at: Mapped[datetime] = _now()
+    agent_alerted_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    vendor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))
+    item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("items.id"))
+    unit_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    lead_time_days: Mapped[int | None] = mapped_column(Integer)
+    found_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    found_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    reason: Mapped[str | None] = mapped_column(Text)
+    confirm_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("decision_traces.id"))
+    created_at: Mapped[datetime] = _now()
+    closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
 
 
 class EmailMessage(Base):

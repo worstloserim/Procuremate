@@ -62,6 +62,18 @@ class FakeIdentity:
             raise IdentityUnavailable("ConnectError")
         return self.people.get(user_id)
 
+    async def procurement_users(self):
+        self.calls.append(("procurement_users",))
+        if self.down:
+            raise IdentityUnavailable("ConnectError")
+        return [{"id": p["user_id"], "full_name": p["full_name"], "email": p["email"]}
+                for p in self.people.values() if p["is_active"] and p.get("is_procurement")]
+
+    def add_procurement(self, email: str) -> uuid.UUID:
+        user_id = self.add(email, partner=False)
+        self.people[user_id]["is_procurement"] = True
+        return user_id
+
     async def partners(self):
         self.calls.append(("partners",))
         if self.down:

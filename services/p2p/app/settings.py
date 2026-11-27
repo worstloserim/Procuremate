@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     # Partner approval wait (sections 4 stage 5, 7, 14): requester updated daily, ticket closes on day 3.
     approval_wait_days: int = Field(default=3, ge=1)
     approval_reminder_every_days: int = Field(default=1, ge=1)
+    # Items not in the catalogue (P1.7, owner decisions 25/26 Nov): daily reminder to procurement while no update
+    # came; the RT's finance agent is brought in after 3 days without an update; the requester has 3 days to
+    # confirm the cost once a vendor is found.
+    sourcing_reminder_every_days: int = Field(default=1, ge=1)
+    sourcing_agent_after_days: int = Field(default=3, ge=1)
+    cost_confirm_wait_days: int = Field(default=3, ge=1)
     # The worker touches this file every loop; the Docker healthcheck reads its age.
     p2p_heartbeat_file: Path = PROJECT_ROOT / "logs" / "p2p_worker.heartbeat"
 

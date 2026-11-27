@@ -185,8 +185,9 @@ async def test_agents_see_all_tickets_procurement_only_pt_tickets(api, session, 
     assert [h["new_status"] for h in detail["status_history"]] == ["new", "awaiting_vendor_details"]
 
     proc = api("procurement")
-    types = {t["ticket_type"] for t in (await proc.get("/tickets?type=rt")).json()["tickets"]}
-    assert types <= {"procurement"}
+    # P1.7: procurement also sees the RTs it sources (items not in the catalogue), never other RTs
+    seen = (await proc.get("/tickets?type=rt")).json()["tickets"]
+    assert all(t["source"] == "non_catalogue" for t in seen) and rt not in {t["ticket_number"] for t in seen}
     assert (await proc.get(f"/tickets/{rt}")).status_code == 404
     assert (await proc.get(f"/tickets/{pt}")).json()["links"][0]["ticket_number"] == rt
     r = await proc.post(f"/tickets/{pt}/notes", json={"note_type": "work", "body": "Vendors by Friday"})

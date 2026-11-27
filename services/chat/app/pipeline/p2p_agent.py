@@ -11,6 +11,12 @@ Steps (what the bot asked last):
   need_codes     estimate shown, project code and task code asked (also after a wrong code or a budget hold)
   need_confirm   approver shown, "send the approval request?"
   raised         the ticket is raised; only an address change in the next message is answered (no change made)
+  P1.7 (items that are not in the catalogue, owner decisions 25 and 26 Nov):
+  offer_sourcing the item was not found: "Ask procurement" / "Describe again" (only a button or a clear yes
+                 starts sourcing, so a typo never raises a ticket)
+  need_spec      item name, specification, quantity, wanted date (no estimate, no verdict, no promised date);
+                 then need_codes and need_confirm as above, and the RT goes to procurement
+  confirm_cost   after a status answer: "Send for approval" / "Cancel request" for a cost procurement found
 At any step before the ticket the delivery address can be changed (awaiting_address = the bot asked for it).
 """
 import logging
@@ -33,7 +39,9 @@ NOT_UNDERSTOOD = "Sorry, I could not read that. "
 CANCEL = {"label": "Cancel request", "reply": "Cancel the purchase request"}
 RT_NUMBER = re.compile(r"\bRT\d{7}\b", re.IGNORECASE)
 STATUS_WORDS = {
-    "new": "new", "awaiting_partner_approval": "waiting for partner approval",
+    "new": "new", "awaiting_procurement": "waiting for procurement to source it",
+    "awaiting_requester_confirmation": "waiting for you to confirm the cost",
+    "awaiting_partner_approval": "waiting for partner approval",
     "awaiting_vendor_details": "waiting for vendor details from procurement", "in_progress": "in progress",
     "pending": "pending (waiting for you or the vendor)", "closed": "closed", "cancelled": "cancelled",
 }
@@ -46,6 +54,69 @@ KEEP_DATE_PREFIX = "Keep the date"
 LATER_REPLY = "I will choose a later date"
 DATE_PLAIN = "Please type a new date (for example 2 Dec) or say keep."
 KEEP_OR_LATER = "Keep this date or choose a later one?"
+# P1.7: items that are not in the catalogue (owner decisions 25 and 26 Nov)
+ASK_PROCUREMENT = {"label": "Ask procurement", "reply": "Ask procurement to source it"}
+DESCRIBE_AGAIN = {"label": "Describe again", "reply": "I will describe it again"}
+SOURCING_CONFIRM_REPLY = "Yes, send it to procurement"
+CLEAR_YES = re.compile(r"^(yes|yes please|yeah|yep|y|ok|okay|sure|haan|haa|ha|han|ji|ji haan|haan ji|kar do|"
+                       r"haan kar do|ask procurement|please ask procurement)[\s.!]*$", re.IGNORECASE)
+# P1.7 manual test fix 4: a yes word together with procurement / source is a clear yes too
+YES_WORD = re.compile(r"\b(yes|yeah|yep|ok|okay|sure|haan|haa|han|ha|ji|please|ask|kar do|bhej do|mangwa\w*)\b",
+                      re.IGNORECASE)
+SOURCING_WORD = re.compile(r"\b(procurement|source|sourcing|mangwa\w*)\b", re.IGNORECASE)
+# Second manual-test round: a reply that starts with one of these and has no new item words is a yes
+STARTS_WITH_YES = re.compile(r"^\W*(yes|ha|haan|haa|han|ok|okay|sure|ji|theek hai|thik hai|theek h|thik h)\b",
+                             re.IGNORECASE)
+# Words of a yes reply that never name an item: "yes,usne puch lo", "haan unse pooch lo", "ok kar do"
+YES_FILLER = {
+    "yes", "ha", "haan", "haa", "han", "ok", "okay", "sure", "ji", "theek", "thik", "hai", "h", "usne", "unse",
+    "unko", "usse", "inse", "inko", "puch", "puchh", "pooch", "poochh", "puchlo", "poochlo", "puchna", "lo", "le",
+    "lijiye", "lena", "kar", "karo", "kardo", "do", "de", "dijiye", "dena", "bhej", "bhejo", "go", "ahead", "please",
+    "pls", "them", "him", "her", "it", "team", "procurement", "source", "ask", "chalo", "chalega", "sahi", "fine",
+    "alright", "right", "thanks", "thank", "you", "bas", "wahi", "vahi"}
+# Words that never name an item ("20 dec tk chahiye aur ye h code"): a reply made only of these is not a new item
+ITEM_FILLER = {
+    "tk", "tak", "tarik", "tarikh", "tareekh", "chahiye", "chaiye", "chahie", "mujhe", "muje", "aur", "ye", "yeh",
+    "h", "hai", "he", "code", "codes", "project", "task", "lo", "le", "do", "de", "dena", "ka", "ki", "ke", "se",
+    "ko", "me", "mein", "m", "by", "till", "until", "before", "need", "needs", "want", "i", "it", "the", "a", "an",
+    "and", "is", "are", "please", "pls", "btaya", "bataya", "toh", "to", "to", "na", "bhi", "only", "same", "wahi",
+    "vahi", "hi", "piece", "pieces", "pcs", "nos", "units", "unit", "each", "qty", "quantity", "kal", "parso",
+    "agle", "next", "this", "iss", "is", "hafte", "week", "date", "deliver", "delivery", "address", "office",
+    "st", "nd", "rd", "th"}
+MONTH_WORD = re.compile(r"^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*$")
+# need_spec with a mixed message: these are taken out before the rest is the specification
+DATE_PATTERNS = (hinglish.DAY_MONTH, hinglish.MONTH_DAY, hinglish.DAY_OF_MONTH, hinglish.DAY_AFTER_BY,
+                 hinglish.WEEKDAY_NEXT, hinglish.WEEKDAY_THIS, *(p for p, _ in hinglish.RELATIVE))
+SPEC_SEPARATOR_WORDS = {"aur", "and", "also", "plus", "with", "lo", "h", "hai", "ye", "yeh", "code", "codes"}
+NO_SPEC = re.compile(r"^(none|no|nothing|no spec|no specification|nahi|kuch nahi|koi nahi|na)[\s.!]*$",
+                     re.IGNORECASE)
+NO_DATE_PROMISE = ("Procurement shares the delivery time once they find a vendor; your wanted date is noted for "
+                   "them.")
+SOURCING_STATUSES = {"awaiting_procurement": "procurement is checking whether it can be sourced",
+                     "awaiting_requester_confirmation": "waiting for you to confirm the cost"}
+
+
+def inr(value) -> str:
+    """'13500.00' -> '₹13,500' (Indian grouping, paise only when not zero), as P2P writes it."""
+    amount = Decimal(str(value)).quantize(Decimal("0.01"))
+    whole, _, paise = f"{amount:.2f}".partition(".")
+    head, tail, groups = whole[:-3], whole[-3:], []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    if head:
+        groups.insert(0, head)
+    return "₹" + ",".join(groups + [tail]) + ("" if paise == "00" else f".{paise}")
+
+
+def _word_forms(word: str) -> set[str]:
+    """A word and its simple singular ("desks" -> desk), the same rule as P2P's item search."""
+    forms = {word}
+    if len(word) > 3 and word.endswith("es"):
+        forms.add(word[:-2])
+    if len(word) > 2 and word.endswith("s"):
+        forms.add(word[:-1])
+    return forms
 
 
 def _same_address(a: str | None, b: str | None) -> bool:
@@ -109,6 +180,12 @@ class RequestAgent:
         draft = dict(open_step or {})
         draft.setdefault("request_id", f"chat-{uuid.uuid4()}")
         step = draft.get("step")
+        if step == "confirm_cost":                          # P1.7: buttons under a status answer
+            return await self._confirm_cost_reply(principal, draft, message)
+        if step == "offer_sourcing":                        # P1.7: ask procurement / describe again
+            offered = self._offer_reply(draft, message, today)
+            if offered is not None:                         # a button or a clear yes: no model call
+                return offered                              # anything else is read below, then _at_offer
         facts = self._button(draft, message)                # a button reply needs no model call (fix D5)
         in_dialog = bool(open_step) and step != RAISED
         if facts is None and in_dialog and hinglish.asks_status(message):
@@ -154,6 +231,8 @@ class RequestAgent:
                     return reopened
             if address_change:
                 return await self._change_address(principal, draft, address)
+            if step == "offer_sourcing":
+                return await self._at_offer(principal, draft, facts, message, today)
             if step == "need_confirm":
                 return await self._at_confirm(principal, draft, facts)
             if step == "need_codes":
@@ -174,7 +253,7 @@ class RequestAgent:
         Facts = p2p_extract.PurchaseFacts
         if text == CANCEL["reply"]:
             return Facts(intent="cancel")
-        if text == CONFIRM_REPLY and draft.get("step") == "need_confirm":
+        if text in (CONFIRM_REPLY, SOURCING_CONFIRM_REPLY) and draft.get("step") == "need_confirm":
             return Facts(intent="confirm")
         if draft.get("step") == "confirm_date" and text.startswith(KEEP_DATE_PREFIX):
             return Facts(intent="confirm")
@@ -258,6 +337,8 @@ class RequestAgent:
         if not (facts.asks_delivery_time and result.get("fixed_answer") and result.get("answer")):
             return result
         step = {**draft, **(result.get("p2p_next") or {})}
+        if step.get("source") == "non_catalogue" or step.get("step") == "offer_sourcing":   # P1.7: no verdict
+            return {**result, "answer": f"{NO_DATE_PROMISE} {result['answer']}"}
         asked = self._asked_date(facts, today)
         if asked:
             answer = result["answer"]
@@ -398,8 +479,14 @@ class RequestAgent:
             return "Please share the new delivery address.", [CANCEL]
         if step == "confirm_date":
             return self._date_reask(draft)                # after an address change etc.: not the full warning
+        if step == "offer_sourcing":
+            return self._offer_short(draft), self._offer_actions()
+        if step == "need_spec":
+            return self._spec_question(draft), [CANCEL]
         if step == "need_confirm":
-            return "Shall I send the approval request?", self._confirm_actions()
+            if draft.get("source") == "non_catalogue":
+                return "Shall I send the request to procurement?", self._confirm_actions(draft)
+            return "Shall I send the approval request?", self._confirm_actions(draft)
         if step == "need_codes":
             return "Please give the project code and task code.", [CANCEL]
         if step == "choose_item":
@@ -491,6 +578,8 @@ class RequestAgent:
 
     async def _at_details(self, principal: UserPrincipal, draft: dict, facts, message: str, today: date) -> dict:
         token, problems = principal.token, []
+        if draft.get("source") == "non_catalogue":       # P1.7: the item is not in the catalogue
+            return await self._at_spec(principal, draft, facts, message, today)
         if draft.get("step") == "confirm_date":          # fix D3 / bug E2: a reply to the lead-time warning
             handled = await self._at_confirm_date(principal, draft, facts, message)
             if handled is not None:
@@ -510,8 +599,12 @@ class RequestAgent:
         if facts.item and not draft.get("item_code"):    # catalogue match: the item must exist (section 9)
             items = await self.p2p.search_items(token, facts.item[:100]) if len(facts.item) >= 2 else []
             if not items:
-                problems.append(f"I could not find \"{facts.item}\" in the catalogue. "
-                                "Please describe the item in other words.")
+                # P1.7: ask once; only "Ask procurement" or a clear yes starts sourcing (a typo never raises a ticket)
+                draft.update(step="offer_sourcing", sourcing_item=" ".join(facts.item.split())[:200], options=None)
+                if facts.project_code or facts.task_code:   # fix 5: codes given with the item are kept
+                    self._keep_slots(draft, p2p_extract.PurchaseFacts(project_code=facts.project_code,
+                                                                     task_code=facts.task_code), today)
+                return _reply(" ".join(problems + [self._offer_text(draft)]), draft, self._offer_actions())
             elif len(items) == 1:
                 draft.update(item_code=items[0]["item_code"], item_name=items[0]["name"], options=None,
                              lead_time_days=items[0].get("lead_time_days"))
@@ -569,9 +662,216 @@ class RequestAgent:
             return {**codes, "answer": f"{text}\n\n{codes['answer']}"}
         return _reply(text, draft, [CANCEL])
 
+    # ------------------------------------------------------------ P1.7: an item that is not in the catalogue
+    @staticmethod
+    def _offer_text(draft: dict) -> str:
+        return (f"I could not find \"{draft.get('sourcing_item')}\" in the catalogue. Describe it in other words, or "
+                "shall I ask procurement to source it?")
+
+    @staticmethod
+    def _offer_actions() -> list[dict]:
+        return [ASK_PROCUREMENT, DESCRIBE_AGAIN, CANCEL]
+
+    @staticmethod
+    def _offer_short(draft: dict) -> str:
+        """The offer asked again in short (P1.7 manual test fix 4)."""
+        return f"Shall I ask procurement to source {draft.get('sourcing_item')}?"
+
+    def _clear_yes(self, text: str, draft: dict) -> bool:
+        """A clear yes to the offer, read by code (no model call). A negation (no, nahi, mat, not ...) never
+        counts. Yes is:
+          - a yes on its own ("yes", "haan", "ok");
+          - a yes word together with procurement / source ("haan procurement se mangwa do", "yes source it");
+          - a reply that STARTS with a yes word and has no new item words ("yes,usne puch lo", "haan unse pooch
+            lo", "ok kar do"; second manual-test round)."""
+        if hinglish.NEGATION.search(text):
+            return False
+        if CLEAR_YES.match(text) or (YES_WORD.search(text) and SOURCING_WORD.search(text)):
+            return True
+        if not STARTS_WITH_YES.match(text):
+            return False
+        known = set()
+        for w in self._item_words(draft.get("sourcing_item")):
+            known |= _word_forms(w)
+        return all(w in YES_FILLER or _word_forms(w) & known for w in self._item_words(text))
+
+    def _offer_reply(self, draft: dict, message: str, today: date) -> dict | None:
+        """The answer to the offer, read by code (no model call). None = read it with the model (_at_offer)."""
+        text = " ".join(message.split())
+        if text == ASK_PROCUREMENT["reply"] or self._clear_yes(text, draft):
+            found = hinglish.need_by_date(text, today)      # "haan, 20 dec tk, procurement se mangwa do"
+            if found and not draft.get("need_by"):
+                draft["need_by"] = found.isoformat()
+            draft.update(step="need_spec", source="non_catalogue", item_name=draft.pop("sourcing_item", None),
+                         item_code=None, lead_time_days=None, spec_asked=True)
+            log.info("p2p_sourcing_started")
+            return _reply(f"Okay, I will ask procurement to source {draft['item_name']}. "
+                          + self._spec_question(draft), draft, [CANCEL])
+        if text == DESCRIBE_AGAIN["reply"]:
+            draft.update(step="need_details", sourcing_item=None, item_code=None)
+            return _reply("Please describe the item in other words.", draft, [CANCEL])
+        return None
+
+    @staticmethod
+    def _item_words(text: str | None) -> set[str]:
+        """The words that name a thing: no numbers, dates, codes or filler words ("20 dec tk" -> nothing)."""
+        words = re.findall(r"[a-z][a-z\-]*", (text or "").casefold())
+        return {w for w in words if w not in ITEM_FILLER and not MONTH_WORD.match(w)}
+
+    def _new_item(self, facts, draft: dict) -> bool:
+        """Fix 4: only different item words are a new description. The same item again, or a reply that only
+        adds date, quantity, codes or address, is not."""
+        if facts.project_code and facts.item and facts.item.upper() in (facts.project_code, facts.task_code):
+            return False
+        words = self._item_words(facts.item)
+        if not words:
+            return False
+        known = set()
+        for w in self._item_words(draft.get("sourcing_item")):
+            known |= _word_forms(w)
+        return not all(_word_forms(w) & known for w in words)
+
+    async def _at_offer(self, principal: UserPrincipal, draft: dict, facts, message: str, today: date) -> dict:
+        """A reply to the offer that is not a button or a clear yes (fix 4). A new item -> a new search.
+        Otherwise the date, quantity, codes and address are kept for later and the short question comes again."""
+        if self._new_item(facts, draft):
+            draft.update(step="need_details", sourcing_item=None, options=None)
+            return await self._at_details(principal, draft, facts, message, today)
+        problems = self._keep_slots(draft, facts, today)
+        return _reply(" ".join(problems + [self._offer_short(draft)]), draft, self._offer_actions())
+
+    @staticmethod
+    def _leftover_spec(text: str, facts) -> str:
+        """Second manual-test round: "laser, colour -> 20 dec tk chahiye aur ye h code - PRJ-101 T01" -> "laser,
+        colour". Take out the codes, the address, the date phrases and the quantity, then filler words and
+        separators ("->", ",", "aur"); what is left is the specification ("" when nothing is left)."""
+        left = text
+        for value in (facts.project_code, facts.task_code, facts.delivery_location):
+            if value:
+                left = re.sub(re.escape(value), " ", left, flags=re.IGNORECASE)
+        for pattern in DATE_PATTERNS:
+            left = pattern.sub(" ", left)
+        if facts.quantity:
+            left = re.sub(rf"(?<![\w.]){re.escape(facts.quantity)}(?![\w.])", " ", left, count=1)
+        kept = []
+        for token in left.split():
+            word = re.sub(r"[^\w]", "", token).casefold()
+            if word and word not in ITEM_FILLER and word not in SPEC_SEPARATOR_WORDS:
+                kept.append(token)
+        return re.sub(r"^[\W_]+|[\W_]+$", "", " ".join(kept))
+
+    @staticmethod
+    def _keep_slots(draft: dict, facts, today: date) -> list[str]:
+        """Date, quantity, address and codes from this message, saved for the next steps (fixes 4 and 5).
+        Codes wait in pending_codes and are checked with P2P right after the draft request exists."""
+        problems = []
+        quantity, problem = _quantity(facts.quantity)
+        problems += [problem] if problem else []
+        need_by, problem = _need_by(facts.need_by, today)
+        problems += [problem] if problem else []
+        draft.update({k: v for k, v in (("quantity", quantity), ("need_by", need_by),
+                                        ("delivery_location", facts.delivery_location)) if v})
+        if facts.project_code or facts.task_code:
+            pending = draft.get("pending_codes") or {}
+            draft["pending_codes"] = {"project_code": facts.project_code or pending.get("project_code"),
+                                      "task_code": facts.task_code or pending.get("task_code")}
+        return problems
+
+    @staticmethod
+    def _spec_question(draft: dict) -> str:
+        missing = []
+        if not draft.get("spec_given"):
+            missing.append("the specification (size, model, brand or other details; say \"none\" if there are none)")
+        if not draft.get("quantity"):
+            missing.append("the quantity")
+        if not draft.get("need_by"):
+            missing.append("the date you want it by")
+        if not missing:
+            return "Please tell me the date you want it by."
+        text = "Please tell me " + ", ".join(missing[:-1]) + (" and " if len(missing) > 1 else "") + missing[-1] + "."
+        return text + " The date is noted for procurement; no delivery date can be promised yet."
+
+    async def _at_spec(self, principal: UserPrincipal, draft: dict, facts, message: str, today: date) -> dict:
+        """Item name, specification, quantity, wanted date and address. No estimate, no lead-time verdict, no
+        promised date (owner decision, 25 Nov)."""
+        codes_before = draft.get("pending_codes")
+        problems = self._keep_slots(draft, facts, today)    # fix 5: codes and address are kept too
+        spec = facts.specification
+        text = " ".join(message.split())
+        if spec is None and not draft.get("spec_given") and draft.get("spec_asked"):
+            other = (facts.quantity or facts.need_by or facts.delivery_location or facts.project_code
+                     or facts.task_code)
+            if NO_SPEC.match(text):
+                spec = "none"
+            elif not other and text:                      # the bot asked for it: the whole message is the spec
+                spec = text
+            elif other:                                   # a mixed message: what is left is the spec
+                spec = self._leftover_spec(text, facts) or None
+        if spec is not None:
+            draft.update(specification=None if NO_SPEC.match(spec) else spec[:2000], spec_given=True)
+        draft["spec_asked"] = True
+        if not (draft.get("spec_given") and draft.get("quantity") and draft.get("need_by")):
+            draft["step"] = "need_spec"
+            pending = draft.get("pending_codes")
+            if pending and pending != codes_before:          # never asked again later
+                codes = " / ".join(c for c in pending.values() if c)
+                problems.append(f"Noted {codes}; I will check the codes once the details are complete.")
+            return _reply(" ".join(problems + [self._spec_question(draft)]), draft, [CANCEL])
+        try:
+            answer = await self.p2p.start_sourcing(
+                principal.token, request_id=draft["request_id"], item_name=draft["item_name"],
+                specification=draft.get("specification"), quantity=draft["quantity"], need_by=draft["need_by"],
+                delivery_location=draft.get("delivery_location"))
+        except P2PRefused as error:
+            if error.code in ("no_reporting_partner", "requester_not_active"):
+                return _reply(error.message, None)
+            if error.code == "invalid_fields":
+                for field in [e.get("field") for e in error.details.get("errors", [])]:
+                    draft.pop(field, None)
+                draft["step"] = "need_spec"
+                return _reply(f"{error.message} {self._spec_question(draft)}", draft, [CANCEL])
+            return self._refused(error)
+        draft.update(step="need_codes", requisition_id=answer["requisition_id"],
+                     delivery_location=answer.get("delivery_location"))
+        pending = draft.pop("pending_codes", None)
+        if pending and (pending.get("project_code") or pending.get("task_code")):
+            # fix 5: the codes were given already, so P2P's "Please give the project code..." is not repeated
+            noted = answer["text"].split(" Please give the project code")[0]
+            reply = noted + f"\n\nDelivery to: {answer.get('delivery_location')}."
+            codes = await self._at_codes(principal, draft, p2p_extract.PurchaseFacts(**pending))
+            return {**codes, "answer": f"{reply}\n\n{codes['answer']}"}
+        reply = answer["text"] + f"\n\nDelivery to: {answer.get('delivery_location')}."
+        return _reply(reply, draft, [CANCEL])
+
+    @staticmethod
+    def _cost_actions(number: str) -> list[dict]:
+        return [{"label": "Send for approval", "reply": f"Send {number} for approval"},
+                {"label": "Cancel request", "reply": f"Cancel {number}"}]
+
+    async def _confirm_cost_reply(self, principal: UserPrincipal, draft: dict, message: str) -> dict:
+        """The buttons under a status answer for a ticket whose cost waits for the requester (no model call).
+        Any other message goes the normal way."""
+        number, text = draft.get("ticket_number"), " ".join(message.split())
+        actions = self._cost_actions(number) if number else []
+        if not actions or text not in (actions[0]["reply"], actions[1]["reply"]):
+            return {"p2p_left": True, "p2p_step": None}
+        try:
+            if text == actions[0]["reply"]:
+                answer = await self.p2p.confirm_cost(principal.token, number)
+            else:
+                answer = await self.p2p.cancel_ticket(principal.token, number)
+        except P2PUnavailable:
+            return _reply(UNAVAILABLE, draft, actions, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
+        except P2PRefused as error:
+            return self._refused(error)
+        log.info("p2p_cost_answered", extra={"action": answer.get("action")})
+        return _reply(answer.get("text") or f"{number}: {STATUS_WORDS.get(answer.get('status'), '')}.", None)
+
     # ------------------------------------------------------------ stages 2 and 3: codes, approver, budget
     @staticmethod
-    def _confirm_actions() -> list[dict]:
+    def _confirm_actions(draft: dict | None = None) -> list[dict]:
+        if (draft or {}).get("source") == "non_catalogue":
+            return [{"label": "Yes, send to procurement", "reply": SOURCING_CONFIRM_REPLY}, CANCEL]
         return [{"label": "Yes, send for approval", "reply": CONFIRM_REPLY}, CANCEL]
 
     async def _at_codes(self, principal: UserPrincipal, draft: dict, facts) -> dict:
@@ -599,7 +899,7 @@ class RequestAgent:
         if answer.get("status") == "on_hold_budget":  # stage 3: no figures for the requester; codes again later
             return _reply(answer["text"] + " You can give the codes again once funds are arranged.", draft, [CANCEL])
         draft["step"] = "need_confirm"
-        return _reply(answer["text"], draft, self._confirm_actions())
+        return _reply(answer["text"], draft, self._confirm_actions(draft))
 
     # ------------------------------------------------------------ stage 4: raise the RT ticket
     async def _at_confirm(self, principal: UserPrincipal, draft: dict, facts) -> dict:
@@ -607,7 +907,8 @@ class RequestAgent:
             draft.update(step="need_codes", project_code=None, task_code=None)
             return await self._at_codes(principal, draft, facts)
         if facts.intent != "confirm":
-            return _reply("Shall I send the approval request? Reply yes, or cancel.", draft, self._confirm_actions())
+            question, actions = self._question(draft)
+            return _reply(f"{question} Reply yes, or cancel.", draft, actions)
         try:
             answer = await self.p2p.confirm(principal.token, draft["requisition_id"])
         except P2PRefused as error:
@@ -647,17 +948,26 @@ class RequestAgent:
                 return _reply("You have no raised purchase requests yet; the one we are working on is not raised "
                               "yet.", None)
             return _reply("You have no purchase requests yet. You can start one by telling me what you need.", None)
-        lines = []
+        lines, waiting = [], None
         for t in tickets[:LATEST_TICKETS]:
             line = (f"{t['ticket_number']}: {t['quantity']} {t.get('unit') or ''} {t['item_name']}".replace("  ", " ")
                     + f", {STATUS_WORDS.get(t['status'], t['status'])}.")
+            sourcing = t.get("sourcing") or {}
+            if t["status"] == "awaiting_requester_confirmation" and sourcing.get("total"):
+                line += (f" Cost {inr(sourcing['total'])} (GST extra), usual delivery {sourcing.get('lead_time_days')}"
+                         " days after the order. Please confirm it to send it for partner approval, or cancel.")
+                waiting = waiting or t["ticket_number"]          # buttons for the newest one only
             notes = t.get("customer_notes") or []
-            if notes:
+            if notes:   # P1.7: for a sourcing request this is procurement's latest update
                 line += f" Latest update: {notes[-1]['body']}"
             lines.append("- " + line)
         more = f"\nYou have {len(tickets)} requests; all are on the My requests page." \
             if len(tickets) > LATEST_TICKETS else ""
-        return _reply("Your purchase requests:\n" + "\n".join(lines) + more, None)
+        answer = "Your purchase requests:\n" + "\n".join(lines) + more
+        if waiting and not in_dialog:
+            actions = self._cost_actions(waiting)
+            return _reply(answer, {"step": "confirm_cost", "ticket_number": waiting}, actions)
+        return _reply(answer, None)
 
     # ------------------------------------------------------------ "which projects are running under me?"
     async def projects(self, principal: UserPrincipal) -> dict:

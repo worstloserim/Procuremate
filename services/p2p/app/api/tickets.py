@@ -2,9 +2,12 @@
 
 Roles (deny by default):
   finance_support_agent   every P2P ticket: list, detail, work and customer notes, reassign (+ GET /tickets/agents)
-  procurement             procurement (PT) tickets only: list, detail, work notes
+  procurement             procurement (PT) tickets: list, detail, work notes. P1.7: also the RTs of items that are
+                          not in the catalogue: work and customer notes, and the sourcing actions
+                          POST /tickets/{number}/sourcing/wait | not-available | vendor-found
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
+import logging
 import uuid
 from typing import Literal
 
@@ -15,18 +18,21 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.master_data import get_identity
-from app.clients.identity import IdentityClient
+from app.clients.identity import IdentityClient, IdentityUnavailable
 from app.core.auth import auth
 from app.db import get_session
-from app.models import FinanceAgent, Ticket
+from app.models import FinanceAgent, Requisition, Ticket
+from app.supervisor import sourcing as SOURCING
 from app.tickets import views as V
 from app.tools import ticket as T
 from app.tools.errors import PurchaseError, commit_or_keep
 
+log = logging.getLogger("p2p.tickets")
 router = APIRouter(prefix="/tickets", tags=["tickets"])
-AGENT = "finance_support_agent"
-reader = auth.require_role(AGENT, "procurement")
+AGENT, PROCUREMENT = "finance_support_agent", "procurement"
+reader = auth.require_role(AGENT, PROCUREMENT)
 agent_only = auth.require_role(AGENT)
+procurement_only = auth.require_role(PROCUREMENT)
 
 
 class Body(BaseModel):
@@ -47,24 +53,48 @@ def _is_agent(user: UserPrincipal) -> bool:
     return user.has_any_role(AGENT)
 
 
+async def _is_sourcing(session: AsyncSession, ticket: Ticket) -> bool:
+    """An RT for an item that is not in the catalogue (P1.7): procurement works it."""
+    if ticket.ticket_type != "rt":
+        return False
+    req = await session.get(Requisition, ticket.requisition_id)
+    return req is not None and req.source == "non_catalogue"
+
+
 async def _visible(session: AsyncSession, user: UserPrincipal, number: str, *, lock: bool = False) -> Ticket:
     ticket = await V.get_ticket(session, number, lock=lock)
-    if not _is_agent(user) and ticket.ticket_type != "procurement":
+    if not _is_agent(user) and ticket.ticket_type != "procurement" and not await _is_sourcing(session, ticket):
         raise PurchaseError(404, "ticket_not_found", f"Ticket {number} does not exist.")
     return ticket
+
+
+async def agent_names(identity: IdentityClient) -> dict[str, str]:
+    """Names of the finance agents for "Assigned to" (P1.7 manual test: procurement saw raw ids). Fail-soft:
+    Identity down -> {} and the page shows "Finance agent"; names are only for reading, nothing is decided."""
+    try:
+        return {p["id"]: p["full_name"] for p in await identity.finance_agents()}
+    except IdentityUnavailable:
+        log.warning("agent_names_unavailable")
+        return {}
+
+
+def _with_agent_name(ticket: dict, names: dict[str, str]) -> dict:
+    return {**ticket, "assigned_agent_name": names.get(ticket.get("assigned_agent_id") or "")}
 
 
 @router.get("")
 async def list_tickets(ticket_type: Literal["rt", "procurement"] | None = Query(default=None, alias="type"),
                        status: Literal[T.STATUSES] | None = None,   # type: ignore[valid-type]
-                       mine: bool = False, include_closed: bool = False,
+                       mine: bool = False, include_closed: bool = False, sourcing: bool = False,
                        user: UserPrincipal = Depends(reader),
-                       session: AsyncSession = Depends(get_session)) -> dict:
-    if not _is_agent(user):
-        ticket_type = "procurement"   # procurement sees only its own tickets
+                       session: AsyncSession = Depends(get_session),
+                       identity: IdentityClient = Depends(get_identity)) -> dict:
+    # Procurement sees its PT tickets and the sourcing RTs (P1.7); finance agents see everything.
     tickets = await V.list_tickets(session, ticket_type=ticket_type, status=status,
-                                   agent_id=user.user_id if mine else None, include_closed=include_closed)
-    return {"tickets": tickets}
+                                   agent_id=user.user_id if mine else None, include_closed=include_closed,
+                                   procurement_only=not _is_agent(user), sourcing=sourcing)
+    names = await agent_names(identity) if any(t["assigned_agent_id"] for t in tickets) else {}
+    return {"tickets": [_with_agent_name(t, names) for t in tickets]}
 
 
 @router.get("/agents")
@@ -85,16 +115,23 @@ async def reassign_choices(user: UserPrincipal = Depends(agent_only),
 
 @router.get("/{number}")
 async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
-                        session: AsyncSession = Depends(get_session)) -> dict:
-    return await V.ticket_detail(session, await _visible(session, user, number))
+                        session: AsyncSession = Depends(get_session),
+                        identity: IdentityClient = Depends(get_identity)) -> dict:
+    detail = await V.ticket_detail(session, await _visible(session, user, number))
+    names = await agent_names(identity) if detail["assigned_agent_id"] else {}
+    return _with_agent_name(detail, names)
 
 
 async def _add_note(session, user: UserPrincipal, number: str, body: NoteBody) -> dict:
     ticket = await _visible(session, user, number, lock=True)
-    if body.note_type == "customer" and not _is_agent(user):
+    sourcing = await _is_sourcing(session, ticket)
+    # P1.7: procurement also writes customer notes (updates for the requester) on the RTs it sources.
+    if body.note_type == "customer" and not _is_agent(user) and not sourcing:
         raise AuthError(403, "forbidden", "Only finance agents add customer notes.")
     note = await T.add_note(session, ticket, body.note_type, body.body.strip(), author_id=str(user.user_id),
                             author_type="person")
+    if sourcing and user.has_any_role(PROCUREMENT):
+        await SOURCING.procurement_noted(session, ticket)   # an update: no reminder today, the 3-day count restarts
     return {"ticket_number": ticket.ticket_number, "note": V.note_view(note)}
 
 
@@ -117,3 +154,42 @@ async def reassign(number: str, body: ReassignBody, user: UserPrincipal = Depend
                    session: AsyncSession = Depends(get_session),
                    identity: IdentityClient = Depends(get_identity)) -> dict:
     return await commit_or_keep(session, _reassign(session, identity, user, number, body))
+
+
+# ---------------------------------------------------------------- P1.7: procurement sources an item
+class WaitBody(Body):
+    days: int | None = Field(default=None, ge=1, le=SOURCING.MAX_WAIT_DAYS)
+    until: str | None = Field(default=None, max_length=10)   # YYYY-MM-DD
+    note: str | None = Field(default=None, max_length=500)
+
+
+class NotAvailableBody(Body):
+    reason: str = Field(max_length=500)
+
+
+class VendorFoundBody(Body):
+    vendor_code: str = Field(min_length=1, max_length=30)
+    unit_price: str | float = Field()
+    lead_time_days: int = Field(ge=0, le=SOURCING.MAX_LEAD_DAYS)
+    item_code: str | None = Field(default=None, max_length=30)
+    note: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/{number}/sourcing/wait")
+async def sourcing_wait(number: str, body: WaitBody, user: UserPrincipal = Depends(procurement_only),
+                        session: AsyncSession = Depends(get_session)) -> dict:
+    return await commit_or_keep(session, SOURCING.wait(session, user.user_id, number,
+                                                       body.model_dump(exclude_none=True)))
+
+
+@router.post("/{number}/sourcing/not-available")
+async def sourcing_not_available(number: str, body: NotAvailableBody, user: UserPrincipal = Depends(procurement_only),
+                                 session: AsyncSession = Depends(get_session)) -> dict:
+    return await commit_or_keep(session, SOURCING.not_available(session, user.user_id, number, body.reason))
+
+
+@router.post("/{number}/sourcing/vendor-found")
+async def sourcing_vendor_found(number: str, body: VendorFoundBody, user: UserPrincipal = Depends(procurement_only),
+                                session: AsyncSession = Depends(get_session)) -> dict:
+    return await commit_or_keep(session, SOURCING.vendor_found(session, user.user_id, number,
+                                                               body.model_dump(exclude_none=True)))

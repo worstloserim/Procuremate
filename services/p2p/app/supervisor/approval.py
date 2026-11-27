@@ -60,6 +60,12 @@ def _qty(d: Decimal) -> str:
     return format(d.normalize(), "f")
 
 
+def sentence(text: str) -> str:
+    """A reason inside a note ends with a full stop: 'Budget is for Q4' -> 'Budget is for Q4.' (P1.7 fix)."""
+    text = text.strip()
+    return text if text.endswith((".", "!", "?")) else f"{text}."
+
+
 def _ref(person: dict | None) -> dict | None:
     """Identity's {id, full_name, email} or hierarchy answer -> {user_id, email, full_name} for the Mail tool."""
     if not person:
@@ -68,11 +74,20 @@ def _ref(person: dict | None) -> dict | None:
             "full_name": person.get("full_name")}
 
 
-async def _parts(session: AsyncSession, req: Requisition) -> tuple[RequisitionLine, Item, Project, Task]:
+async def _parts(session: AsyncSession, req: Requisition) -> tuple[RequisitionLine, dict, Project, Task]:
+    """The first line, what it asks for (V.line_item: catalogue item or, P1.7, the requester's own words),
+    project and task."""
     line = await session.scalar(select(RequisitionLine).where(RequisitionLine.requisition_id == req.id,
                                                               RequisitionLine.line_no == 1))
-    return (line, await session.get(Item, line.item_id), await session.get(Project, req.project_id),
+    item = await session.get(Item, line.item_id) if line.item_id else None
+    return (line, V.line_item(line, item), await session.get(Project, req.project_id),
             await session.get(Task, req.task_id))
+
+
+def _item_text(line: RequisitionLine, item: dict) -> str:
+    """'2 each Laptop Dell 5440 (IT001)' or '2 each Ergonomic chair (not in the catalogue)'."""
+    where = item["item_code"] if item["in_catalogue"] else "not in the catalogue"
+    return f"{_qty(line.quantity)} {item['unit']} {item['item_name']} ({where})"
 
 
 async def latest_approval(session: AsyncSession, ticket: Ticket, *, lock: bool = False) -> PartnerApproval | None:
@@ -84,11 +99,11 @@ async def latest_approval(session: AsyncSession, ticket: Ticket, *, lock: bool =
 
 
 # ---------------------------------------------------------------- send (stage 5 start)
-def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, item: Item, project: Project,
+def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, item: dict, project: Project,
                    task: Task, req: Requisition, amount: Decimal, amount_basis: str, self_approval: bool,
                    wait_days: int) -> tuple[str, str]:
     """Subject and body. The ticket number is in the subject so replies can be linked later (section 10)."""
-    subject = f"Approval needed: {ticket.ticket_number} - {_qty(line.quantity)} {item.unit} {item.name}"
+    subject = f"Approval needed: {ticket.ticket_number} - {_qty(line.quantity)} {item['unit']} {item['item_name']}"
     label = "Final quoted cost" if amount_basis == "final_quote" else "Estimated cost"
     who = ("You raised this request on your own project, so you approve it yourself (self-approval, marked in "
            "the audit trail)." if self_approval else
@@ -98,7 +113,8 @@ def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, it
         who, "",
         f"Ticket: {ticket.ticket_number}",
         f"Requester: {requester.get('full_name')} ({requester.get('email')})",
-        f"Item: {_qty(line.quantity)} {item.unit} {item.name} ({item.item_code})",
+        f"Item: {_item_text(line, item)}",
+        *([f"Specification: {line.specification}"] if line.specification else []),
         f"{label}: {CHECK.inr(amount)} (prices exclude GST)",
         f"Project / task: {project.project_code} / {task.task_code}",
         f"Need by: {req.need_by.isoformat()}", "",
@@ -274,10 +290,11 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
         proposal={"ask": "approve_or_reject", "round": approval.round},
         resolution={"decision": status, "reason": F.mask_text(reason), "self_approval": approval.self_approval},
         decided_by=str(actor), decided_by_type="person",
-        links=[("ticket", ticket.ticket_number), ("project", project.project_code), ("item", item.item_code)])
+        links=[("ticket", ticket.ticket_number), ("project", project.project_code)]
+        + ([("item", item["item_code"])] if item["item_code"] else []))
     approval.trace_id = trace.id
     name = person.get("full_name")
-    what = f"{_qty(line.quantity)} {item.unit} {item.name}"
+    what = f"{_qty(line.quantity)} {item['unit']} {item['item_name']}"
 
     if decision == APPROVE:
         how = "self-approved by the project owner" if approval.self_approval else "approved by the project owner"
@@ -293,8 +310,8 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
                            reason="rejected by the project owner")
         await T.add_note(session, ticket, "work", f"Request rejected by {name} in the Approvals tab. Reason: {reason}",
                          author_id=str(actor), author_type="person")
-        customer = (f"Your request {ticket.ticket_number} for {what} was not approved by {name}. Reason: {reason} "
-                    "The ticket is closed.")
+        customer = (f"Your request {ticket.ticket_number} for {what} was not approved by {name}. "
+                    f"Reason: {sentence(reason)} The ticket is closed.")
         event = "p2p.approval_rejected"
     await T.add_note(session, ticket, "customer", customer + (" Vendor quotes are collected next; you will get an "
                                                               "update." if decision == APPROVE else ""),
@@ -313,6 +330,13 @@ async def _view(session: AsyncSession, approval: PartnerApproval) -> dict:
     return approval_view(approval, V._summary(*row))
 
 
+async def cancel_ticket_reminders(session: AsyncSession, ticket: Ticket, now: datetime) -> int:
+    """Every due reminder of a ticket (approval and sourcing ones), e.g. when the requester cancels (P1.7)."""
+    result = await session.execute(update(Reminder).where(Reminder.ticket_id == ticket.id, Reminder.status == "due")
+                                   .values(status="cancelled", done_at=now))
+    return result.rowcount or 0
+
+
 async def _cancel_reminders(session: AsyncSession, approval: PartnerApproval, now: datetime) -> None:
     await session.execute(update(Reminder).where(Reminder.approval_id == approval.id, Reminder.status == "due")
                           .values(status="cancelled", done_at=now))
@@ -320,20 +344,25 @@ async def _cancel_reminders(session: AsyncSession, approval: PartnerApproval, no
 
 # ---------------------------------------------------------------- timers (P2P worker)
 async def run_due(session: AsyncSession, now: datetime | None = None, settings: Settings | None = None,
-                  limit: int = DUE_BATCH) -> int:
+                  limit: int = DUE_BATCH, identity: IdentityClient | None = None) -> int:
     """Run every due reminder; one commit per reminder, so one failure does not undo the others.
     Returns how many reminders did something (cancelled ones are not counted)."""
+    from app.supervisor import sourcing as SOURCING   # sourcing imports this module (send_approval)
+
     now = now or _now()
     settings = settings or get_settings()
-    due = (await session.execute(select(Reminder.id, Reminder.approval_id)
+    due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id)
                                  .where(Reminder.status == "due", Reminder.due_at <= now)
                                  .order_by(Reminder.due_at, Reminder.id).limit(limit))).all()
     await session.commit()                         # end the read (nothing pending); one transaction per reminder
     ran = 0
-    for reminder_id, approval_id in due:
+    for reminder_id, kind, approval_id, sourcing_id in due:
         set_request_id(new_request_id())           # rule 9: every worker action has a request id
         try:
-            ran += await _run_one(session, reminder_id, approval_id, now, settings)
+            if kind in SOURCING.KINDS:              # P1.7: items that are not in the catalogue
+                ran += await SOURCING.run_one(session, reminder_id, sourcing_id, now, settings, identity)
+            else:
+                ran += await _run_one(session, reminder_id, approval_id, now, settings)
             await session.commit()
         except Exception:
             await session.rollback()

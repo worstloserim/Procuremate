@@ -2,8 +2,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  MAX_REASON, TICKET_STATUSES, ageText, agentName, approvalAmountText, approvalLabel, approvalTone, canCustomerNote,
-  canDecide, canReassign, rejectReasonProblem, rupees, statusLabel, ticketQuery, ticketTone,
+  MAX_REASON, NOTE_ONLY_HINT, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, approvalAmountText, approvalLabel,
+  approvalTone, canCancelSourcing, canConfirmCost, canCustomerNote, canDecide, canReassign, canSource, costText,
+  defaultNoteType, noteHint, rejectReasonProblem, rupees, statusLabel, ticketQuery, ticketTone, vendorFoundProblem,
+  waitProblem,
 } from "../src/lib/p2p.js";
 import { actionsFor, messageToItem } from "../src/lib/format.js";
 import { screensFor } from "../src/lib/roles.js";
@@ -34,12 +36,85 @@ test("My requests is for everyone; P2P tickets for finance agents and procuremen
   assert.ok(ids(["procurement"]).includes("p2ptickets"));
 });
 
+// ---------------------------------------------------------------- P1.7: items not in the catalogue
+const SOURCING_RT = { source: "non_catalogue", status: "awaiting_procurement", sourcing: { status: "open" } };
+const CATALOGUE_RT = { source: "catalogue", status: "awaiting_partner_approval", sourcing: null };
+
+test("the two new statuses have their labels", () => {
+  assert.equal(statusLabel("awaiting_procurement"), "Awaiting procurement");
+  assert.equal(statusLabel("awaiting_requester_confirmation"), "Awaiting your confirmation");
+  assert.ok(TICKET_STATUSES.indexOf("awaiting_procurement") < TICKET_STATUSES.indexOf("awaiting_partner_approval"));
+});
+
+test("procurement writes customer notes and sources only on sourcing RTs", () => {
+  assert.equal(canCustomerNote(["procurement"], SOURCING_RT), true);
+  assert.equal(canCustomerNote(["procurement"], CATALOGUE_RT), false);
+  assert.equal(canCustomerNote(["finance_support_agent"], CATALOGUE_RT), true);
+  assert.equal(canSource(["procurement"], SOURCING_RT), true);
+  assert.equal(canSource(["finance_support_agent"], SOURCING_RT), false);
+  assert.equal(canSource(["procurement"], { ...SOURCING_RT, sourcing: { status: "vendor_found" } }), false);
+});
+
+test("procurement sees names, never ids (P1.7 manual test fix 1)", () => {
+  // procurement has no agent list: the name P2P sent with the ticket is used, else "Finance agent"
+  assert.equal(agentName("bb4abb27-0000", [], "Meera Shah"), "Meera Shah");
+  assert.equal(agentName("bb4abb27-0000", [], null), "Finance agent");
+  assert.equal(agentName("bb4abb27-0000", undefined, undefined), "Finance agent");
+  assert.equal(agentName(null, [], "Meera Shah"), "Unassigned");
+});
+
+test("staff and requester labels differ only for the requester's confirmation (fix 2)", () => {
+  assert.equal(statusLabel("awaiting_requester_confirmation", "staff"), "Awaiting requester confirmation");
+  assert.equal(statusLabel("awaiting_requester_confirmation"), "Awaiting your confirmation");
+  assert.equal(statusLabel("awaiting_procurement", "staff"), "Awaiting procurement");
+  for (const status of TICKET_STATUSES) assert.notEqual(statusLabel(status, "staff"), status);
+});
+
+test("sourcing panel: three labelled actions, customer note first, the hint (fix 3)", () => {
+  assert.deepEqual(SOURCING_ACTIONS.map((a) => a.label), ["Wait until...", "Not available...", "Vendor found..."]);
+  for (const action of SOURCING_ACTIONS) assert.ok(action.help.length > 10 && action.help.length < 80, action.id);
+  assert.equal(defaultNoteType(["procurement"], SOURCING_RT), "customer");
+  assert.equal(defaultNoteType(["procurement"], { ticket_type: "procurement", source: "catalogue" }), "work");
+  assert.equal(defaultNoteType(["finance_support_agent"], SOURCING_RT), "work");
+  assert.equal(noteHint(["procurement"], SOURCING_RT), NOTE_ONLY_HINT);
+  assert.ok(NOTE_ONLY_HINT.startsWith("A note does not change the ticket."));
+  assert.equal(noteHint(["procurement"], CATALOGUE_RT), null);
+  assert.equal(noteHint(["procurement"], { ...SOURCING_RT, sourcing: { status: "vendor_found" } }), null);
+});
+
+test("vendor found and wait forms", () => {
+  const ok = { vendor_code: "V0001", unit_price: "4,500.50", lead_time_days: "10" };
+  assert.equal(vendorFoundProblem(ok), null);
+  assert.ok(vendorFoundProblem({ ...ok, vendor_code: " " }));
+  assert.ok(vendorFoundProblem({ ...ok, unit_price: "0" }));
+  assert.ok(vendorFoundProblem({ ...ok, unit_price: "10.123" }));
+  assert.ok(vendorFoundProblem({ ...ok, lead_time_days: "2.5" }));
+  assert.ok(vendorFoundProblem({ ...ok, lead_time_days: "400" }));
+  assert.equal(waitProblem("7"), null);
+  assert.ok(waitProblem("0"));
+  assert.ok(waitProblem("91"));
+});
+
+test("the requester confirms after vendor found and cancels until approval", () => {
+  const found = { ...SOURCING_RT, status: "awaiting_requester_confirmation", sourcing: { status: "vendor_found" } };
+  assert.equal(canConfirmCost(found), true);
+  assert.equal(canConfirmCost(SOURCING_RT), false);
+  assert.equal(canCancelSourcing(SOURCING_RT), true);
+  assert.equal(canCancelSourcing(found), true);
+  assert.equal(canCancelSourcing({ ...found, status: "awaiting_partner_approval" }), false);
+  assert.equal(canCancelSourcing(CATALOGUE_RT), false);
+  assert.equal(costText({ total: "13500.00", unit_price: "4500.00", lead_time_days: 10 }),
+    "₹13,500 (₹4,500 each, GST extra), usual delivery 10 days");
+  assert.equal(costText(null), "–");
+});
+
 test("ticket list query follows the filters; procurement never sends a type", () => {
   const all = { type: "", status: "", mine: false, includeClosed: false };
   assert.equal(ticketQuery(all, ["finance_support_agent"]), "/tickets");
   assert.equal(ticketQuery({ ...all, type: "rt", status: "pending", mine: true, includeClosed: true },
     ["finance_support_agent"]), "/tickets?type=rt&status=pending&mine=true&include_closed=true");
   assert.equal(ticketQuery({ ...all, type: "rt" }, ["procurement"]), "/tickets");
+  assert.equal(ticketQuery({ ...all, sourcing: true }, ["procurement"]), "/tickets?sourcing=true");
 });
 
 test("age, agent names and rupees", () => {
@@ -50,7 +125,7 @@ test("age, agent names and rupees", () => {
   const agents = [{ user_id: "a1b2c3d4-0000", full_name: "Meera Shah" }];
   assert.equal(agentName("a1b2c3d4-0000", agents), "Meera Shah");
   assert.equal(agentName(null, agents), "Unassigned");
-  assert.equal(agentName("ffffffff-1111", agents), "ffffffff…");
+  assert.equal(agentName("ffffffff-1111", agents), "Finance agent");            // never a raw id (P1.7 fix 1)
   assert.equal(rupees("160000.00"), "₹1,60,000");
   assert.equal(rupees(null), "–");
 });

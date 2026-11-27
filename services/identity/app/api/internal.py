@@ -40,6 +40,14 @@ async def finance_agents(session: AsyncSession = Depends(get_session)) -> dict:
     return {"finance_agents": [{"id": str(u.id), "full_name": u.full_name, "email": u.email} for u in rows]}
 
 
+@router.get("/procurement-users", dependencies=[Depends(services_only)])
+async def procurement_users(session: AsyncSession = Depends(get_session)) -> dict:
+    """Active users with an active 'procurement' role (P1.7): P2P emails them sourcing reminders and
+    cancellations. Only id, name and email."""
+    rows = await hierarchy_service.active_users_with_role(session, "procurement")
+    return {"procurement_users": [{"id": str(u.id), "full_name": u.full_name, "email": u.email} for u in rows]}
+
+
 @router.get("/users/{user_id}/hierarchy", dependencies=[Depends(services_only)])
 async def user_hierarchy(user_id: uuid.UUID, session: AsyncSession = Depends(get_session)) -> dict:
     user = await admin_service.get_user(session, user_id)

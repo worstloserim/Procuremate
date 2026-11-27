@@ -11,8 +11,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models import (Item, Project, Reminder, Requisition, RequisitionLine, Task, Ticket, TicketLink,
-                        TicketNote, TicketStatusHistory)
+from app.models import (Item, Project, Reminder, Requisition, RequisitionLine, Sourcing, Task, Ticket, TicketLink,
+                        TicketNote, TicketStatusHistory, Vendor)
 from app.tools.errors import PurchaseError
 from app.tools.ticket import CLOSED
 
@@ -27,30 +27,55 @@ def _age_hours(created: datetime) -> float:
     return round((datetime.now(timezone.utc) - created).total_seconds() / 3600, 1)
 
 
+NON_CATALOGUE_UNIT = "each"
+
+
+def line_item(line: RequisitionLine, item: Item | None) -> dict:
+    """What was asked for: the catalogue item, or (P1.7) the requester's own item name and specification."""
+    if item is not None:
+        return {"item_code": item.item_code, "item_name": item.name, "unit": item.unit,
+                "specification": line.specification, "in_catalogue": True}
+    return {"item_code": None, "item_name": line.item_name, "unit": NON_CATALOGUE_UNIT,
+            "specification": line.specification, "in_catalogue": False}
+
+
 def _base():
-    """Ticket + its request, first line, item, project and task in one query."""
-    return (select(Ticket, Requisition, RequisitionLine, Item, Project, Task)
+    """Ticket + its request, first line, item (none for a P1.7 item), project, task and sourcing in one query."""
+    return (select(Ticket, Requisition, RequisitionLine, Item, Project, Task, Sourcing)
             .join(Requisition, Requisition.id == Ticket.requisition_id)
             .join(RequisitionLine, (RequisitionLine.requisition_id == Requisition.id) & (RequisitionLine.line_no == 1))
-            .join(Item, Item.id == RequisitionLine.item_id)
+            .outerjoin(Item, Item.id == RequisitionLine.item_id)
             .outerjoin(Project, Project.id == Requisition.project_id)
-            .outerjoin(Task, Task.id == Requisition.task_id))
+            .outerjoin(Task, Task.id == Requisition.task_id)
+            .outerjoin(Sourcing, Sourcing.ticket_id == Ticket.id))
 
 
-def _summary(t: Ticket, r: Requisition, line: RequisitionLine, item: Item, p: Project | None,
-             task: Task | None) -> dict:
+def sourcing_view(s: Sourcing | None) -> dict | None:
+    """Procurement's progress on an item that is not in the catalogue (no vendor id: the code is shown by the
+    finance view only)."""
+    if s is None:
+        return None
+    return {"status": s.status, "wait_until": _iso(s.wait_until), "last_update_at": _iso(s.last_update_at),
+            "unit_price": str(s.unit_price) if s.unit_price is not None else None,
+            "total": str(s.total) if s.total is not None else None, "lead_time_days": s.lead_time_days,
+            "confirm_expires_at": _iso(s.confirm_expires_at), "reason": s.reason}
+
+
+def _summary(t: Ticket, r: Requisition, line: RequisitionLine, item: Item | None, p: Project | None,
+             task: Task | None, s: Sourcing | None = None) -> dict:
     return {"ticket_number": t.ticket_number, "ticket_type": t.ticket_type, "status": t.status,
             "requester_id": str(t.requester_id),
             "assigned_agent_id": str(t.assigned_agent_id) if t.assigned_agent_id else None,
             "created_at": _iso(t.created_at), "updated_at": _iso(t.updated_at), "closed_at": _iso(t.closed_at),
             "age_hours": _age_hours(t.created_at),
             "next_due_reminder": None,   # filled from the reminders table by list_tickets / ticket_detail
-            "item_code": item.item_code, "item_name": item.name,
-            "quantity": format(line.quantity.normalize(), "f"), "unit": item.unit,
+            **line_item(line, item),
+            "quantity": format(line.quantity.normalize(), "f"),
             "need_by": r.need_by.isoformat(), "delivery_location": r.delivery_location,
             "project_code": p.project_code if p else None, "task_code": task.task_code if task else None,
             "estimate_total": str(r.estimate_total) if r.estimate_total is not None else None,
-            "no_vendor": r.no_vendor, "self_approval": r.self_approval}
+            "no_vendor": r.no_vendor, "self_approval": r.self_approval, "source": r.source,
+            "sourcing": sourcing_view(s)}
 
 
 def note_view(n: TicketNote) -> dict:
@@ -80,7 +105,8 @@ async def my_tickets(session: AsyncSession, requester_id: uuid.UUID) -> list[dic
         s = _summary(*row)
         views.append({k: s[k] for k in ("ticket_number", "status", "created_at", "updated_at", "item_code",
                                          "item_name", "quantity", "unit", "need_by", "delivery_location",
-                                         "project_code", "task_code", "estimate_total")}
+                                         "project_code", "task_code", "estimate_total", "source",
+                                         "specification", "sourcing")}
                      | {"customer_notes": notes.get(row[0].id, [])})
     return views
 
@@ -95,9 +121,20 @@ async def next_due(session: AsyncSession, ticket_ids: list[uuid.UUID]) -> dict[u
     return dict(rows.all())
 
 
+def procurement_scope():
+    """What procurement may see (P1.7): its PT tickets and the RT tickets of items that are not in the catalogue."""
+    return or_(Ticket.ticket_type == "procurement",
+               (Ticket.ticket_type == "rt") & (Requisition.source == "non_catalogue"))
+
+
 async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status: str | None,
-                       agent_id: uuid.UUID | None, include_closed: bool) -> list[dict]:
+                       agent_id: uuid.UUID | None, include_closed: bool, procurement_only: bool = False,
+                       sourcing: bool = False) -> list[dict]:
     query = _base()
+    if procurement_only:
+        query = query.where(procurement_scope())
+    if sourcing:                       # the "Sourcing" filter: items that are not in the catalogue
+        query = query.where(Ticket.ticket_type == "rt", Requisition.source == "non_catalogue")
     if ticket_type:
         query = query.where(Ticket.ticket_type == ticket_type)
     if status:
@@ -132,7 +169,12 @@ async def ticket_detail(session: AsyncSession, ticket: Ticket) -> dict:
             (TicketLink.child_ticket_id == other.id) & (TicketLink.parent_ticket_id == ticket.id),
             (TicketLink.parent_ticket_id == other.id) & (TicketLink.child_ticket_id == ticket.id))))).all()
     due = await next_due(session, [ticket.id])
-    return {**_summary(*row), "next_due_reminder": _iso(due.get(ticket.id)), "notes": notes,
+    summary = _summary(*row)
+    sourcing = row[-1]
+    if sourcing is not None and sourcing.vendor_id:    # finance and procurement see which vendor was found
+        vendor = await session.get(Vendor, sourcing.vendor_id)
+        summary["sourcing"] = {**summary["sourcing"], "vendor_code": vendor.vendor_code, "vendor_name": vendor.name}
+    return {**summary, "next_due_reminder": _iso(due.get(ticket.id)), "notes": notes,
             "status_history": [{"old_status": h.old_status, "new_status": h.new_status, "changed_by": h.changed_by,
                                 "changed_by_type": h.changed_by_type,
                                 "on_behalf_of": str(h.on_behalf_of) if h.on_behalf_of else None,

@@ -6,6 +6,7 @@ token, never a value from the body. The gateway never routes /internal (docker/n
 
   GET  /internal/items/search?q=               catalogue match (active items only)
   POST /internal/requests/estimate             stage 1 (201 new, 200 same request_id again)
+  POST /internal/requests/sourcing             stage 1 for an item NOT in the catalogue (P1.7, no estimate)
   POST /internal/requests/{id}/codes           stages 2 and 3
   PATCH /internal/requests/{id}/delivery       stage 1 later: new delivery address until the ticket is raised
   POST /internal/requests/{id}/confirm         stage 4 (201 raised, 200 already raised)
@@ -29,6 +30,7 @@ from app.db import get_session
 from app.models import Item, Vendor, VendorItem
 from app.settings import get_settings
 from app.supervisor import purchase as P
+from app.supervisor import sourcing as SOURCING
 from app.tools.errors import commit_or_keep
 
 
@@ -49,6 +51,15 @@ class Body(BaseModel):
 class EstimateBody(Body):
     request_id: str
     item_code: str
+    quantity: Decimal | str
+    need_by: date | str
+    delivery_location: str | None = None
+
+
+class SourcingBody(Body):
+    request_id: str
+    item_name: str
+    specification: str | None = None
     quantity: Decimal | str
     need_by: date | str
     delivery_location: str | None = None
@@ -115,6 +126,18 @@ async def estimate(body: EstimateBody, response: Response, user: UserPrincipal =
                    identity: IdentityClient = Depends(get_identity)) -> dict:
     answer, created = await commit_or_keep(session, P.start_request(session, identity, user.user_id,
                                                                      body.model_dump()))
+    if not created:
+        response.status_code = 200
+    return answer
+
+
+@router.post("/requests/sourcing", status_code=201)
+async def sourcing(body: SourcingBody, response: Response, user: UserPrincipal = Depends(auth.current_user),
+                   session: AsyncSession = Depends(get_session),
+                   identity: IdentityClient = Depends(get_identity)) -> dict:
+    """P1.7: an item that is not in the catalogue. No estimate; codes and confirm use the routes below."""
+    answer, created = await commit_or_keep(session, SOURCING.start_sourcing(session, identity, user.user_id,
+                                                                             body.model_dump()))
     if not created:
         response.status_code = 200
     return answer

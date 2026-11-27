@@ -119,6 +119,25 @@ If no active vendor is mapped to the item, the bot cannot estimate a cost, so th
 5.  Quotes. The bot runs stages 6 and 7: RFQ to each vendor separately, finance agent in CC, then the best quote goes to the finance agent, who finalises it.
 6.  Budget and partner approval. The bot checks the project budget against the final quote (stage 3), then sends the partner the final quote for approval (stage 5 rules: one email plus the Approvals tab, requester updated daily, ticket closes on day 3 without approval). No 10% re-approval is needed because the partner approved the real price.
 7.  PO onward. On approval the bot raises the PO (stage 8) and adds a customer note: "The PO has been raised for your item; please wait for delivery." Stages 9 to 12 run as normal.
+When the item is not in the catalogue (owner decisions, 25 and 26 Nov)
+1.  Ask once. When the item search finds nothing, the bot asks: "I could not find <item> in the catalogue. Describe it in other words, or shall I ask procurement to source it?", with the buttons Ask procurement and Describe again. Sourcing starts only on Ask procurement or a clear yes, so a typo never creates a ticket. Any other answer is read as a new description of the item.
+2.  Collect. The bot collects the item name, the specification (free text), the quantity, the delivery address (the company's default address, as today), the project and task code (checked as today) and the date the requester wants. It shows no estimate and no lead-time verdict, and promises no date; it says the wanted date is noted for procurement. The budget is not checked yet, because the cost is not known.
+3.  Raise. After the requester confirms, the bot raises an RT on their behalf. The RT uses the same prefix and gets no procurement (PT) ticket. Its status is Awaiting procurement, procurement works it, and a finance agent is assigned by load as today. Every active procurement user gets an email. The customer note says that procurement checks whether the item can be sourced, and that the requester will be told.
+4.  Procurement works outside FinanceFlow. In FinanceFlow they only:
+    - add updates (customer notes or work notes);
+    - set a "wait until" date, given as days or as a date;
+    - mark Not available with a reason: the ticket closes and the requester gets the reason;
+    - submit Vendor found: an active vendor from master data, the unit price without GST, and the lead time. The link to a catalogue item is optional, and the name and specification stay on the ticket. Nothing is written to vendor_items automatically.
+5.  Reminders, using the reminders table and the P2P worker with TIME_SCALE:
+    - Every day, while no procurement update has come since the last check, an email reminder goes to procurement (every active procurement user, from Identity; a team mailbox setting is an open item).
+    - A wait-until date pauses the reminders until that date. After it, a reminder says that the promised date has passed.
+    - After 3 days without an update (counted from the wait-until date when one was set), the RT's finance agent gets an email and a work note. This happens once.
+6.  Cost to the requester. On Vendor found, the requester gets a customer note with the cost (unit price × quantity, GST extra) and the lead time. The ticket moves to Awaiting your confirmation (awaiting_requester_confirmation); there is no partner approval before the cost is known. The requester answers in the chat (the status answer shows the cost and the buttons Send for approval and Cancel request) or on My requests.
+    - On Send for approval, the codes, the project owner and the budget are checked again against the final cost. If the budget is short, the stage 3 rules apply, the ticket keeps waiting, and the requester confirms again once funds are arranged.
+    - Then the partner approval of stage 5 runs with the final quoted cost, and the normal flow continues.
+    - Without a confirmation in 3 days (COST_CONFIRM_WAIT_DAYS), the requester gets a daily customer note and the ticket closes on day 3: "cost not confirmed in 3 days".
+7.  Cancel. The requester can cancel while the ticket is Awaiting procurement or Awaiting your confirmation. Procurement then gets a work note and an email, and all open reminders are cancelled.
+8.  Status. Status questions show the latest procurement update (the latest customer note).
 5. Tickets
 Every purchase is tracked as tickets with numbers, statuses and two kinds of notes, so the requester sees progress and finance sees everything.
 Numbers. RT + 7 digits from a database sequence (RT0000001, RT0000002, …), never reused. Procurement tickets use PT + 7 digits from their own sequence (PT0000001, …; owner decision, 24 Nov). Each RT ticket has a linked finance tracking ticket, and mismatch problems become child exception tickets under it.
@@ -145,7 +164,7 @@ At least 3 vendors added for the item
 Two kinds of notes.
 • Work notes are internal: PR created, RFQ sent, quotes received, PO raised, invoice received, match result. Only finance sees them; no email. Updates are written to both linked tickets.
 • Customer notes are for the requester: ticket raised, wrong project or task code, approval status, expected delivery date, please confirm delivery, item returned, ticket closed. Every customer note is shown on the ticket and emailed to the requester, reporting manager in CC.
-Statuses. New → Awaiting partner approval → In progress → Pending (waiting for the requester or vendor) → Closed, or Cancelled. When no vendor exists for the item, the RT ticket waits in Awaiting vendor details instead of Awaiting partner approval (section 4).
+Statuses. New → Awaiting partner approval → In progress → Pending (waiting for the requester or vendor) → Closed, or Cancelled. When no vendor exists for the item, the RT ticket waits in Awaiting vendor details instead of Awaiting partner approval (section 4). When the item is not in the catalogue (owner decision, 26 Nov), the order is New → Awaiting procurement → Awaiting your confirmation (awaiting_requester_confirmation) → Awaiting partner approval → In progress → Pending → Closed, or Cancelled.
 Assignment. The bot assigns each new RT ticket, when it is raised, to the active finance agent with the P2P skill and the fewest open P2P tickets, like a load balancer; a tie goes to the agent who was assigned least recently. Agents marked away are skipped, the agent's finance_support_agent role is re-checked through Identity at that moment, and the requester is never assigned their own ticket. If nobody is available, the ticket stays unassigned with a work note. An agent can reassign a ticket, with a reason.
 Finance view. The existing agent portal gets a P2P tickets view: all open tickets with status, agent, age and next due reminder. Every ticket, note and status change is saved with who, on whose behalf, and when.
 6. Exceptions and changes

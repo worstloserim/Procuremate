@@ -35,11 +35,12 @@ class PurchaseFacts(BaseModel):
     task_code: str | None = None
     choice: int | None = None            # number of an item choice that was shown (1, 2, ...)
     asks_delivery_time: bool = False     # a side question: when will it arrive / how long does delivery take
+    specification: str | None = None     # P1.7: details of an item that is not in the catalogue (size, model ...)
 
     def has_facts(self) -> bool:
         """Purchase facts in a message always mean the purchase goes on (fix D2)."""
         return any([self.item, self.quantity, self.need_by, self.delivery_location, self.project_code,
-                    self.task_code, self.choice])
+                    self.task_code, self.choice, self.specification])
 
     @field_validator("quantity", mode="before")
     @classmethod
@@ -50,7 +51,8 @@ class PurchaseFacts(BaseModel):
             raise ValueError("quantity must be a number or text")   # -> parse failure -> retry
         return str(value)
 
-    @field_validator("item", "need_by", "delivery_location", "project_code", "task_code", mode="before")
+    @field_validator("item", "need_by", "delivery_location", "project_code", "task_code", "specification",
+                     mode="before")
     @classmethod
     def _blank_is_none(cls, value):
         if value is None:
@@ -71,7 +73,7 @@ Purchase request so far: {slots}
 Reply with JSON only, with these keys (use null when the latest message does not say it):
 {{"intent": "continue|confirm|cancel|insist|change_address|status|other", "item": text, "quantity": text,
  "need_by": "YYYY-MM-DD", "delivery_location": text, "project_code": text, "task_code": text, "choice": number,
- "asks_delivery_time": true|false}}
+ "asks_delivery_time": true|false, "specification": text}}
 Rules:
 - Fill every field ONLY from the latest message. The summary, recent messages and "purchase request so far" are
   for understanding it; never copy a value from them into the reply. If the latest message does not state an
@@ -104,6 +106,9 @@ Rules:
   "iss Friday", "Friday tak", "by Friday" = the coming Friday (today counts); "next Friday", "agle Friday" = the
   Friday of the next calendar week (Monday to Sunday). Use exactly these dates:
   {week}
+- specification: only when the assistant asked for the item's specification (an item that is not in the
+  catalogue): the details as written (size, model, brand, colour ...), without the quantity or the date.
+  If they say there is none ("none", "no spec", "kuch nahi"), use "none".
 - project_code and task_code exactly as written (e.g. PRJ-101, T01). Never invent a value."""
 
 PROMPT = ChatPromptTemplate.from_messages([("system", SYSTEM), ("human", "{message}")])
@@ -114,6 +119,9 @@ ASKED = {
     None: "nothing yet (this is a new purchase request)",
     "need_details": "the item, quantity, need-by date and delivery location",
     "choose_item": "which of the item choices below they mean",
+    "offer_sourcing": "the item was not found in the catalogue: describe it in other words, or ask procurement",
+    "need_spec": ("the specification of an item that is not in the catalogue, the quantity and the date they want "
+                  "it by"),
     "need_codes": "the project code and task code",
     "need_confirm": "whether to send the approval request (yes or cancel)",
 }
