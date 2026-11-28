@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 354, ff_auth 10, Docker files 51
-(`docker\tests`), frontend 73.
+Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 361, ff_auth 10, Docker files 51
+(`docker\tests`), frontend 80.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -476,6 +476,22 @@ Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 354, ff_a
   - docker_up.ps1 (owner decision 28 Nov): build -> stop p2p_worker and p2p -> `compose run --rm -T migrate`
     (exit code checked; on failure p2p stays stopped) -> `up -d --no-build`. An old worker never runs against new
     migrations again (it had cancelled the fresh_rfq timer of RT0002540). Test in docker\tests.
+
+- Done in P2.5a: fixes from the P2.5 manual test (owner decisions 28 Nov; no migration, no new API, no data change).
+  - Mail simulator: a saved PO reply names "PO… / RT…" (`savedReplyRef`; P2P already returned po_number).
+  - PO panel: "Confirmed: <date> (set by the finance agent)" / "LATER than Deliver by: <date> (set by the finance
+    agent)"; "Confirmed by the vendor" only for a date from the vendor's reply. latest_reply.reviewed (P2P
+    `_latest_reply`: an agent stored a date after that reply) -> its flags in grey as "Reviewed: <flag text>"
+    (`replyFlagLines`); a newer reply is red again.
+  - Increase % in words everywhere: `check.change_text()` / `changeText()` ("1.25% below the approved amount",
+    "10.01% above the approved amount", "same as the approved amount") in the Finalise box, Approvals tab and the
+    round-2 email. The stored value and events stay signed numbers.
+  - Vendor found text: "Asks the vendor for a formal quote (RFQ)." and the button "Ask the vendor for a quote".
+  - Back to procurement: `views.returned()` (sourcing open with a vendor) -> no unit_price/total/lead time in any
+    view; staff detail has previous_vendor_code/name and previous_outcome declined | no_quote (latest sourcing RFQ),
+    shown as "open · previous vendor V… Name declined / sent no quote" (`sourcingSummary`). The requester sees
+    "procurement is finding a vendor" (`requesterCostText`; also on new sourcing tickets). The row keeps the vendor
+    and price as history; Vendor found again replaces them.
 
 ## P2P open items for later batches
 - Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).

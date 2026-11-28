@@ -359,8 +359,12 @@ async def _latest_reply(session: AsyncSession, po: PurchaseOrder) -> dict | None
                              .limit(1))
     if r is None:
         return None
+    # P2.5a (owner 28 Nov): the agent stored a date AFTER this reply came -> the agent has read it; the panel shows
+    # its flags in grey as "Reviewed: ...". A newer reply is not reviewed until a date is set again.
+    reviewed = (po.vendor_delivery_date is not None and po.date_set_by not in (None, T.BOT)
+                and po.date_confirmed_at is not None and po.date_confirmed_at >= r.created_at)
     return {"status": r.status, "vendor_date": r.vendor_date.isoformat() if r.vendor_date else None,
-            "reason": r.reason, "flags": sorted(k for k, v in (r.flags or {}).items() if v),
+            "reason": r.reason, "flags": sorted(k for k, v in (r.flags or {}).items() if v), "reviewed": reviewed,
             "read_at": r.read_at.isoformat() if r.read_at else None, "created_at": r.created_at.isoformat()}
 
 

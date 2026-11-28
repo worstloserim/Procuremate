@@ -306,7 +306,7 @@ test("round 2 lines for the partner", () => {
     increase_pct: "10.01", vendor_code: "V1", vendor_name: "Acme", quotes_compared: 2,
     followed_recommendation: false, recommended_vendor_code: "V2", reason: "warranty" });
   assert.equal(lines[0], "Second approval: approved before ₹1,60,000 excl. GST.");
-  assert.match(lines[1], /₹1,76,002 excl\. GST .*10\.01% more/);
+  assert.match(lines[1], /₹1,76,002 excl\. GST .*10\.01% above the approved amount\.$/);   // P2.5a wording
   assert.equal(lines[3], "Not the recommended quote (V2). Reason: warranty");
   assert.deepEqual(round2Lines(null), []);
 });
@@ -401,8 +401,10 @@ test("the vendor's delivery date on the PO panel", () => {
   const po = { state: "raised", delivery_date_status: "confirmed", vendor_delivery_date: "2026-12-05", date_set_by: "bot" };
   assert.equal(deliveryDateLabel(po), "Confirmed by the vendor: 05 Dec 2026");
   assert.equal(deliveryDateTone(po), "ok");
-  assert.equal(deliveryDateLabel({ ...po, delivery_date_status: "later", date_set_by: "u1" }),
-    "Vendor's date is LATER than Deliver by: 05 Dec 2026 (set by the finance agent)");
+  assert.equal(deliveryDateLabel({ ...po, delivery_date_status: "later" }),
+    "Vendor's date is LATER than Deliver by: 05 Dec 2026");
+  assert.equal(deliveryDateLabel({ ...po, delivery_date_status: "later", date_set_by: "u1" }),   // P2.5a answer 2
+    "LATER than Deliver by: 05 Dec 2026 (set by the finance agent)");
   assert.equal(deliveryDateTone({ ...po, delivery_date_status: "later" }), "bad");
   assert.equal(deliveryDateLabel({ state: "raised", delivery_date_status: "waiting" }), "Waiting for the vendor's date");
   assert.equal(deliveryDateLabel({ state: "on_hold" }), null);
@@ -425,4 +427,74 @@ test("Request the vendor's quote: an approved old-flow sourcing ticket, assigned
   assert.equal(canRequestQuote({ ...t, rfq: { round: 1 } }, "a1"), false);
   assert.equal(rfqHeader({ round: 2, purpose: "fresh_quotes", vendors_asked: 3, min_quotes: 3, received: 0 }),
     "RFQ round 2 (fresh quotes) · 3 of 3 vendors asked · 0 quotes received");
+});
+
+// ---------------------------------------------------------------- Batch P2.5a (fixes from the P2.5 manual test)
+import {
+  VENDOR_FOUND_BUTTON, VENDOR_FOUND_DONE, changeText, replyFlagLines, requesterCostText, savedReplyRef,
+  sourcingSummary,
+} from "../src/lib/p2p.js";
+
+test("a) a saved PO reply names the PO reference, an RFQ reply the RFQ one", () => {
+  assert.equal(savedReplyRef({ kind: "po_reply", po_number: "PO/2026-27/00004", ticket_number: "RT0002535",
+    vendor_code: "V0082" }), "PO/2026-27/00004 / RT0002535");
+  assert.equal(savedReplyRef({ kind: "quote", ticket_number: "RT0002535", vendor_code: "V0082" }),
+    "RT0002535 / V0082");
+});
+
+test("b) 'Confirmed by the vendor' only when the vendor's reply gave the date", () => {
+  const po = { state: "raised", delivery_date_status: "confirmed", vendor_delivery_date: "2026-12-05" };
+  assert.equal(deliveryDateLabel({ ...po, date_set_by: "bot" }), "Confirmed by the vendor: 05 Dec 2026");
+  assert.equal(deliveryDateLabel({ ...po, date_set_by: "8c1f-agent" }),
+    "Confirmed: 05 Dec 2026 (set by the finance agent)");
+});
+
+test("c) reply flags: red until reviewed, then grey with 'Reviewed:'", () => {
+  const open = replyFlagLines({ flags: ["instruction_text_found"], reviewed: false });
+  assert.equal(open[0].className, "error-text small");
+  assert.match(open[0].text, /^The reply has text that looks like instructions/);
+  const done = replyFlagLines({ flags: ["instruction_text_found"], reviewed: true });
+  assert.equal(done[0].className, "muted small");
+  assert.match(done[0].text, /^Reviewed: The reply has text that looks like instructions/);
+  assert.deepEqual(replyFlagLines(null), []);
+});
+
+test("d) the change against the approved amount in words, never a minus sign", () => {
+  assert.equal(changeText("-1.25"), "1.25% below the approved amount");
+  assert.equal(changeText("10.01"), "10.01% above the approved amount");
+  assert.equal(changeText("-6.25"), "6.25% below the approved amount");
+  assert.equal(changeText("0.00"), "same as the approved amount");
+  assert.equal(changeText(null), "");
+  const lines = round2Lines({ approved_amount: "1", amount_excl_gst: "1", amount_incl_gst: "1", increase_pct: "12.5",
+    vendor_code: "V1", vendor_name: "A", quotes_compared: 1, followed_recommendation: true });
+  assert.match(lines[1], /12\.50% above the approved amount\.$/);
+  assert.ok(!lines.join(" ").includes("% more"));
+});
+
+test("e) Vendor found asks the vendor for a quote; the requester is not mentioned", () => {
+  const found = SOURCING_ACTIONS.find((a) => a.id === "vendor-found");
+  assert.equal(found.help, "Asks the vendor for a formal quote (RFQ).");
+  assert.equal(VENDOR_FOUND_BUTTON, "Ask the vendor for a quote");
+  for (const text of [found.help, VENDOR_FOUND_BUTTON, VENDOR_FOUND_DONE]) assert.ok(!/requester/i.test(text), text);
+});
+
+test("f) back to procurement: no old price; staff see the previous vendor", () => {
+  const back = { status: "open", unit_price: null, total: null, lead_time_days: null, returned: true,
+    previous_vendor_code: "V0082", previous_vendor_name: "Acme Traders", previous_outcome: "declined" };
+  assert.equal(sourcingSummary(back), "open · previous vendor V0082 Acme Traders declined");
+  assert.equal(sourcingSummary({ ...back, previous_outcome: "no_quote" }),
+    "open · previous vendor V0082 Acme Traders sent no quote");
+  assert.ok(!sourcingSummary(back).includes("₹"));
+  assert.equal(requesterCostText({ source: "non_catalogue", sourcing: back }), "procurement is finding a vendor");
+  // a current vendor and cost still show
+  const found = { status: "vendor_found", vendor_code: "V0082", vendor_name: "Acme Traders", unit_price: "2000.00",
+    total: "2000.00", lead_time_days: 5 };
+  assert.match(sourcingSummary(found), /^vendor_found · V0082 Acme Traders · ₹2,000 /);
+  assert.match(requesterCostText({ sourcing: found }), /^cost ₹2,000 /);
+});
+
+test("f) a new sourcing ticket that never had a vendor: no previous vendor, no price", () => {
+  const fresh = { status: "open", unit_price: null, total: null, lead_time_days: null, returned: false };
+  assert.equal(sourcingSummary(fresh), "open");
+  assert.equal(requesterCostText({ source: "non_catalogue", sourcing: fresh }), "procurement is finding a vendor");
 });

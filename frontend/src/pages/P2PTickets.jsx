@@ -4,7 +4,9 @@ import { when } from "../lib/format.js";
 import {
   MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canFinalise,
   canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, poPdfPath, poStateLabel, poTone,
-  canRequestQuote, canSetDeliveryDate, deliveryDateLabel, deliveryDateProblem, deliveryDateTone, costText, defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel,
+  canRequestQuote, canSetDeliveryDate, changeText, deliveryDateLabel, deliveryDateProblem, deliveryDateTone,
+  defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel, replyFlagLines, sourcingSummary,
+  VENDOR_FOUND_BUTTON, VENDOR_FOUND_DONE,
   selectionLabel, selectionTone, quoteCheckTone, quoteFlagText, quoteSourceLabel,
   quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
   shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
@@ -169,13 +171,7 @@ function Summary({ t, agents }) {
         {t.source === "non_catalogue" ? (
           <>
             <dt>Sourcing</dt>
-            <dd>
-              {t.sourcing?.status ?? "–"}
-              {t.sourcing?.wait_until && ` · wait until ${when(t.sourcing.wait_until)}`}
-              {t.sourcing?.vendor_code && ` · ${t.sourcing.vendor_code} ${t.sourcing.vendor_name}`}
-              {t.sourcing?.total && ` · ${costText(t.sourcing)}`}
-              {t.sourcing?.reason && ` · ${t.sourcing.reason}`}
-            </dd>
+            <dd>{sourcingSummary(t.sourcing, when)}</dd>
           </>
         ) : (
           <><dt>Estimate</dt><dd>{t.no_vendor ? "No vendor on record" : `${rupees(t.estimate_total)} (GST extra)`}</dd></>
@@ -280,7 +276,7 @@ function PoPanel({ t, userId, onSaved, failed }) {
                 <span className="muted small"> · latest reply {when(po.latest_reply.created_at)}
                   {po.latest_reply.reason && ` (${po.latest_reply.reason})`}</span>
               )}
-              {po.latest_reply?.flags?.map((f) => <div key={f} className="error-text small">{quoteFlagText(f)}</div>)}
+              {replyFlagLines(po.latest_reply).map((l) => <div key={l.flag} className={l.className}>{l.text}</div>)}
             </dd>
           </dl>
           <button className="ghost small" onClick={download}>Download PDF</button>
@@ -504,7 +500,7 @@ function SelectionBox({ t, userId, agents, onSaved, failed }) {
         <p className="small">
           Chosen: <b className="mono">{s.chosen_vendor_code}</b> · {rupees(s.amount_excl_gst)} excl. GST
           ({rupees(s.amount_incl_gst)} incl.) · approved {rupees(s.approved_amount)}
-          {s.increase_pct != null && ` · ${s.increase_pct}%`} · quote valid until {when(s.quote_expires_at)}
+          {s.increase_pct != null && ` · ${changeText(s.increase_pct)}`} · quote valid until {when(s.quote_expires_at)}
           {s.reason && <><br />Reason: {s.reason}</>}
         </p>
       )}
@@ -834,8 +830,8 @@ function SourcingPanel({ t, onSaved, failed }) {
           <input value={form.note} maxLength={500} onChange={set("note")} placeholder="Note (optional, internal)" />
           <div className="row">
             <button disabled={busy || Boolean(found)}
-              onClick={() => act("vendor-found", foundBody(), "Cost sent to the requester for confirmation.")}>
-              Send the cost to the requester
+              onClick={() => act("vendor-found", foundBody(), VENDOR_FOUND_DONE)}>
+              {VENDOR_FOUND_BUTTON}
             </button>
             {form.vendor_code && found && <span className="note">{found}</span>}
           </div>

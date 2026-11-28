@@ -57,10 +57,29 @@ def sourcing_view(s: Sourcing | None) -> dict | None:
     finance view only)."""
     if s is None:
         return None
+    if returned(s):   # P2.5a: the old vendor's price is history, never shown as the current cost
+        price = {"unit_price": None, "total": None, "lead_time_days": None}
+    else:
+        price = {"unit_price": str(s.unit_price) if s.unit_price is not None else None,
+                 "total": str(s.total) if s.total is not None else None, "lead_time_days": s.lead_time_days}
     return {"status": s.status, "wait_until": _iso(s.wait_until), "last_update_at": _iso(s.last_update_at),
-            "unit_price": str(s.unit_price) if s.unit_price is not None else None,
-            "total": str(s.total) if s.total is not None else None, "lead_time_days": s.lead_time_days,
-            "confirm_expires_at": _iso(s.confirm_expires_at), "reason": s.reason}
+            **price, "confirm_expires_at": _iso(s.confirm_expires_at), "reason": s.reason, "returned": returned(s)}
+
+
+def returned(s: Sourcing) -> bool:
+    """P2.5a: back to procurement (Q14). Vendor found always moves the sourcing out of 'open', so 'open' with a
+    vendor means the vendor procurement found declined or sent no quote. The row keeps that vendor (history);
+    Vendor found again replaces it."""
+    return s.status == "open" and s.vendor_id is not None
+
+
+async def previous_outcome(session: AsyncSession, s: Sourcing) -> str:
+    """'declined' or 'no_quote': what the previous vendor did on the latest sourcing RFQ."""
+    status = (await session.execute(
+        select(RfqVendor.status).join(Rfq, Rfq.id == RfqVendor.rfq_id)
+        .where(Rfq.ticket_id == s.ticket_id, Rfq.purpose == "sourcing", RfqVendor.vendor_id == s.vendor_id)
+        .order_by(Rfq.round.desc()).limit(1))).scalar()
+    return "declined" if status == "declined" else "no_quote"
 
 
 def _summary(t: Ticket, r: Requisition, line: RequisitionLine, item: Item | None, p: Project | None,
@@ -276,7 +295,13 @@ async def ticket_detail(session: AsyncSession, ticket: Ticket) -> dict:
     sourcing = row[-1]
     if sourcing is not None and sourcing.vendor_id:    # finance and procurement see which vendor was found
         vendor = await session.get(Vendor, sourcing.vendor_id)
-        summary["sourcing"] = {**summary["sourcing"], "vendor_code": vendor.vendor_code, "vendor_name": vendor.name}
+        if returned(sourcing):                         # P2.5a: named as the previous vendor, not the current one
+            summary["sourcing"] = {**summary["sourcing"], "previous_vendor_code": vendor.vendor_code,
+                                   "previous_vendor_name": vendor.name,
+                                   "previous_outcome": await previous_outcome(session, sourcing)}
+        else:
+            summary["sourcing"] = {**summary["sourcing"], "vendor_code": vendor.vendor_code,
+                                   "vendor_name": vendor.name}
     return {**summary, "next_due_reminder": _iso(due.get(ticket.id)), "notes": notes,
             "rfq": await rfq_view(session, ticket.id),
             "status_history": [{"old_status": h.old_status, "new_status": h.new_status, "changed_by": h.changed_by,

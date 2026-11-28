@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { canAddVendorReply, canReadMail, canReplyTo, quoteFlagText, replyReference, vendorReplyProblem }
+import { canAddVendorReply, canReadMail, canReplyTo, quoteFlagText, replyReference, savedReplyRef, vendorReplyProblem }
   from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -145,7 +145,7 @@ function VendorReplyForm({ prefill, onSaved }) {
       {problem && (form.reference || form.text || file) && <p className="muted small">{problem}</p>}
       {done && (
         <p className="note">
-          {done.created ? "Reply saved" : "This reply was already saved"} for {done.ticket_number} / {done.vendor_code};
+          {done.created ? "Reply saved" : "This reply was already saved"} for {savedReplyRef(done)};
           the bot reads it now. See P2P tickets &gt; {done.kind === "po_reply" ? "Purchase order" : "RFQ"}.
           {done.flags.map((f) => <span key={f} className="error-text"><br />{quoteFlagText(f)}</span>)}
         </p>

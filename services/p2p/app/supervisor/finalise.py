@@ -556,7 +556,7 @@ async def reapproval_lines(session: AsyncSession, s: Selection) -> list[str]:
              f"{CHECK.plain(get_settings().reapproval_pct.normalize())}% above the amount approved before.",
              f"Approved before: {CHECK.inr(Decimal(view['approved_amount']))} excl. GST",
              f"Final quote: {CHECK.inr(Decimal(view['amount_excl_gst']))} excl. GST "
-             f"({CHECK.inr(Decimal(view['amount_incl_gst']))} incl. GST), {view['increase_pct']}% more",
+             f"({CHECK.inr(Decimal(view['amount_incl_gst']))} incl. GST), {CHECK.change_text(view['increase_pct'])}",
              f"Vendor: {view['vendor_code']} ({view['vendor_name']}); {view['quotes_compared']} usable quotes compared",
              "The finance agent took the recommended quote." if view["followed_recommendation"] else
              f"The finance agent did not take the recommended quote ({view['recommended_vendor_code']}). "

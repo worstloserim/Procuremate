@@ -111,6 +111,15 @@ def test_ten_percent_rule_compares_excl_gst_and_exactly_ten_is_fine():
     assert CHECK.increase_pct(Decimal("176000"), approved, round_up=True) == Decimal("10.00")   # exact: no change
 
 
+def test_change_text_says_above_or_below_never_a_minus_sign():
+    """P2.5a (owner 28 Nov): the same words in the Finalise box, the Approvals tab and the round-2 email."""
+    assert CHECK.change_text(Decimal("-1.25")) == "1.25% below the approved amount"
+    assert CHECK.change_text(Decimal("10.01")) == "10.01% above the approved amount"
+    assert CHECK.change_text("-6.25") == "6.25% below the approved amount"
+    assert CHECK.change_text(Decimal("12.5")) == "12.50% above the approved amount"
+    assert CHECK.change_text(Decimal("0.00")) == "same as the approved amount"
+
+
 # ---------------------------------------------------------------- when the recommendation comes
 @pytest.mark.asyncio
 async def test_early_recommendation_when_every_vendor_answered(session, identity, fw):
@@ -406,8 +415,9 @@ async def test_more_than_ten_percent_goes_to_the_partner_again_and_approval_read
                              "estimate")
     assert (await mails(session, w.ticket, "approval_request"))[0].subject.startswith("Approval needed:")  # round 1
     for text in ("This is a second approval", "Approved before: ₹1,60,000 excl. GST",
-                 "Final quote: ₹1,76,002 excl. GST", "10.01% more", "took the recommended quote"):
+                 "Final quote: ₹1,76,002 excl. GST", "10.01% above the approved amount", "took the recommended quote"):
         assert text in email.body, text
+    assert "% more" not in email.body                                     # P2.5a: one wording everywhere
     tab = (await A.list_for_partner(session, w.partner, "pending"))
     mine = next(a for a in tab if a["ticket_number"] == w.ticket.ticket_number)
     assert mine["round"] == 2 and mine["round2"]["approved_amount"] == "160000.00"

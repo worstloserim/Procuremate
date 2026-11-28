@@ -95,8 +95,11 @@ export function rupees(value) {
 export const SOURCING_ACTIONS = [
   { id: "wait", label: "Wait until...", help: "Pauses the daily reminders for some days." },
   { id: "not-available", label: "Not available...", help: "Closes the ticket; the requester gets your reason." },
-  { id: "vendor-found", label: "Vendor found...", help: "Sends the cost to the requester to confirm." },
+  // P2.5 option A: Vendor found sends an RFQ to that vendor (P2.5a wording fix)
+  { id: "vendor-found", label: "Vendor found...", help: "Asks the vendor for a formal quote (RFQ)." },
 ];
+export const VENDOR_FOUND_BUTTON = "Ask the vendor for a quote";
+export const VENDOR_FOUND_DONE = "The vendor is asked for a formal quote (RFQ).";
 
 export const NOTE_ONLY_HINT = "A note does not change the ticket. To pause reminders, close it or add the vendor, "
   + "use the actions above.";
@@ -144,6 +147,30 @@ export function costText(sourcing) {
   if (!sourcing?.total) return "–";
   return `${rupees(sourcing.total)} (${rupees(sourcing.unit_price)} each, GST extra), usual delivery `
     + `${sourcing.lead_time_days} days`;
+}
+
+/** P2.5a: the requester's cost words on a sourcing request. No price until a vendor's cost is there (also after
+ *  the vendor declined: P2P then sends no price). */
+export function requesterCostText(ticket) {
+  return ticket?.sourcing?.total ? `cost ${costText(ticket.sourcing)}` : "procurement is finding a vendor";
+}
+
+const PREVIOUS_OUTCOME = { declined: "declined", no_quote: "sent no quote" };
+
+/** P2.5a: the staff Sourcing line. "open · previous vendor V0082 Acme Traders declined"; the current vendor and
+ *  cost only while they are current. */
+export function sourcingSummary(sourcing, when = (v) => v) {
+  if (!sourcing) return "–";
+  const parts = [sourcing.status];
+  if (sourcing.wait_until) parts.push(`wait until ${when(sourcing.wait_until)}`);
+  if (sourcing.previous_vendor_code) {
+    parts.push(`previous vendor ${sourcing.previous_vendor_code} ${sourcing.previous_vendor_name} `
+      + (PREVIOUS_OUTCOME[sourcing.previous_outcome] ?? "sent no quote"));
+  }
+  if (sourcing.vendor_code) parts.push(`${sourcing.vendor_code} ${sourcing.vendor_name}`);
+  if (sourcing.total) parts.push(costText(sourcing));
+  if (sourcing.reason) parts.push(sourcing.reason);
+  return parts.join(" · ");
 }
 
 // ---------------------------------------------------------------- RFQ panel (Batch P2.1)
@@ -283,6 +310,13 @@ export function poReference(text) {
   return `${match[1].trim()} / ${match[2].toUpperCase()}`;
 }
 
+/** P2.5a: the reference shown after a reply is saved: "PO/2026-27/00004 / RT0002535" for a PO reply,
+ *  "RT0002535 / V0082" for an RFQ reply. */
+export function savedReplyRef(done) {
+  if (done?.kind === "po_reply" && done.po_number) return `${done.po_number} / ${done.ticket_number}`;
+  return `${done?.ticket_number} / ${done?.vendor_code}`;
+}
+
 /** The reference a vendor reply carries: an RFQ one or (P2.5) a PO one, or "". */
 export function replyReference(text) {
   return rfqReference(text) || poReference(text);
@@ -353,10 +387,21 @@ export function deliveryDateLabel(po) {
   if (!po || po.state !== "raised") return null;
   const label = DATE_STATUS[po.delivery_date_status] ?? po.delivery_date_status;
   if (po.vendor_delivery_date && (po.delivery_date_status === "confirmed" || po.delivery_date_status === "later")) {
-    const who = po.date_set_by && po.date_set_by !== "bot" ? " (set by the finance agent)" : "";
-    return `${label}: ${poDate(po.vendor_delivery_date)}${who}`;
+    // P2.5a: "Confirmed by the vendor" only when the vendor's reply gave the date
+    const byAgent = Boolean(po.date_set_by) && po.date_set_by !== "bot";
+    if (!byAgent) return `${label}: ${poDate(po.vendor_delivery_date)}`;
+    const agentLabel = po.delivery_date_status === "confirmed" ? "Confirmed" : "LATER than Deliver by";
+    return `${agentLabel}: ${poDate(po.vendor_delivery_date)} (set by the finance agent)`;
   }
   return label;
+}
+
+/** P2.5a: the flags of the latest PO reply. Red until the agent stored a date after it (P2P sends reviewed),
+ *  then grey with "Reviewed:". */
+export function replyFlagLines(reply) {
+  return (reply?.flags || []).map((f) => reply.reviewed
+    ? { flag: f, text: `Reviewed: ${quoteFlagText(f)}`, className: "muted small" }
+    : { flag: f, text: quoteFlagText(f), className: "error-text small" });
 }
 
 export function deliveryDateTone(po) {
@@ -458,12 +503,22 @@ export function finaliseProblem(quoteId, recommendedId, reason) {
   return null;
 }
 
+/** P2.5a: the stored signed % in words (same as P2P's check.change_text): "-1.25" -> "1.25% below the approved
+ *  amount", "10.01" -> "10.01% above the approved amount", 0 -> "same as the approved amount". */
+export function changeText(pct) {
+  if (pct == null || pct === "") return "";
+  const value = Number(pct);
+  if (!Number.isFinite(value)) return "";
+  if (value === 0) return "same as the approved amount";
+  return `${Math.abs(value).toFixed(2)}% ${value < 0 ? "below" : "above"} the approved amount`;
+}
+
 /** What the partner sees in round 2 (owner decision Q4). */
 export function round2Lines(r) {
   if (!r) return [];
   return [
     `Second approval: approved before ${rupees(r.approved_amount)} excl. GST.`,
-    `Final quote ${rupees(r.amount_excl_gst)} excl. GST (${rupees(r.amount_incl_gst)} incl. GST), ${r.increase_pct}% more.`,
+    `Final quote ${rupees(r.amount_excl_gst)} excl. GST (${rupees(r.amount_incl_gst)} incl. GST), ${changeText(r.increase_pct)}.`,
     `Vendor ${r.vendor_code} ${r.vendor_name}; ${r.quotes_compared} usable quote${r.quotes_compared === 1 ? "" : "s"} compared.`,
     r.followed_recommendation ? "The finance agent took the recommended quote."
       : `Not the recommended quote (${r.recommended_vendor_code}). Reason: ${r.reason}`,

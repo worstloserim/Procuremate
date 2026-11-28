@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { canCancelSourcing, canConfirmCost, costText, rupees, statusLabel, ticketTone } from "../lib/p2p.js";
+import { canCancelSourcing, canConfirmCost, requesterCostText, rupees, statusLabel, ticketTone }
+  from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
 /** Requester: my own RT tickets with their customer notes (docs/P2P_DESIGN.md sections 5 and 8).
@@ -49,7 +50,7 @@ export default function MyRequests() {
           <div className="muted small">
             Project {t.project_code} / task {t.task_code} ·{" "}
             {t.source === "non_catalogue"
-              ? (t.sourcing?.total ? `cost ${costText(t.sourcing)}` : "procurement is finding the cost")
+              ? requesterCostText(t)
               : (t.estimate_total ? `estimate ${rupees(t.estimate_total)} (GST extra)` : "cost not estimated yet")} ·
             {t.source === "non_catalogue" ? ` wanted by ${t.need_by}` : ` need by ${t.need_by}`} · deliver to{" "}
             {t.delivery_location}

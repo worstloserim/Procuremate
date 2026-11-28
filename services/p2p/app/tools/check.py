@@ -287,6 +287,15 @@ def increase_pct(amount: Decimal, approved: Decimal, *, round_up: bool = False) 
     return ((amount - approved) * 100 / approved).quantize(CENT, rounding=rounding)
 
 
+def change_text(pct) -> str:
+    """P2.5a (owner 28 Nov): the stored signed % in words, the same everywhere (Finalise box, Approvals tab,
+    round-2 email): -1.25 -> "1.25% below the approved amount", 10.01 -> "10.01% above the approved amount"."""
+    value = Decimal(str(pct)).quantize(CENT)
+    if value == 0:
+        return "same as the approved amount"
+    return f"{abs(value)}% {'below' if value < 0 else 'above'} the approved amount"
+
+
 def needs_reapproval(amount: Decimal, approved: Decimal, pct: Decimal) -> bool:
     """Section 4 stage 7 / 14: more than 10% above the approved amount (both excl. GST). Exactly 10% is fine."""
     return amount > approved * (1 + pct / 100)

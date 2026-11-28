@@ -479,3 +479,54 @@ async def test_old_flow_ticket_approved_before_p2_5_asks_the_vendor_for_a_quote(
     assert rfq is not None and rfq.purpose == "sourcing" and rfq.vendors_asked == 1
     assert (await notes(session, ticket, "customer"))[-1].body.endswith(
         "We have asked the vendor for a formal quote; you will get an update.")
+
+
+# ---------------------------------------------------------------- P2.5a (f): no old price after back to procurement
+async def views_of(session, w, ticket) -> tuple[dict, dict]:
+    from app.tickets import views as V
+    staff = (await V.ticket_detail(session, ticket))["sourcing"]
+    mine = next(t for t in await V.my_tickets(session, w.employee) if t["ticket_number"] == ticket.ticket_number)
+    return staff, mine["sourcing"]
+
+
+@pytest.mark.asyncio
+async def test_after_a_decline_no_old_price_and_staff_see_the_previous_vendor(session, identity, world):
+    w = world
+    ticket, s = await raise_sourcing(session, identity, w)
+    vendor, _ = await found(session, w, ticket, price="2000", identity=identity)
+    staff, _ = await views_of(session, w, ticket)
+    assert staff["vendor_code"] == vendor.vendor_code and staff["returned"] is False   # current while asked
+    await reply(session, w, ticket, vendor, declined_text(f"{ticket.ticket_number} / {vendor.vendor_code}"))
+    await A.run_due(session, now=now_plus(), identity=identity, quote_reader=reader(FakeChat(DECLINED)))
+    await session.refresh(s)
+    assert s.status == "open" and s.vendor_id == vendor.id                   # the row keeps the history
+    staff, requester = await views_of(session, w, ticket)
+    assert staff["returned"] is True and "vendor_code" not in staff
+    assert (staff["previous_vendor_code"], staff["previous_vendor_name"], staff["previous_outcome"]) == \
+        (vendor.vendor_code, vendor.name, "declined")
+    for view in (staff, requester):
+        assert (view["unit_price"], view["total"], view["lead_time_days"]) == (None, None, None)
+    assert "previous_vendor_code" not in requester and "vendor_code" not in requester   # the requester: no vendor
+
+
+@pytest.mark.asyncio
+async def test_after_no_quote_the_previous_vendor_sent_no_quote(session, identity, world):
+    w = world
+    ticket, s = await raise_sourcing(session, identity, w)
+    vendor, _ = await found(session, w, ticket, price="2000", identity=identity)
+    rfq = await session.scalar(select(Rfq).where(Rfq.ticket_id == ticket.id))
+    await A.run_due(session, now=rfq.sent_at + timedelta(hours=48, seconds=1), identity=identity)
+    staff, requester = await views_of(session, w, ticket)
+    assert staff["previous_vendor_code"] == vendor.vendor_code and staff["previous_outcome"] == "no_quote"
+    assert staff["total"] is None and requester["total"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_new_sourcing_ticket_has_no_previous_vendor_and_no_price(session, identity, world):
+    """Owner addition (28 Nov): a ticket that never had a vendor shows neither, for staff and the requester."""
+    w = world
+    ticket, _ = await raise_sourcing(session, identity, w)
+    staff, requester = await views_of(session, w, ticket)
+    for view in (staff, requester):
+        assert view["status"] == "open" and view["returned"] is False and view["total"] is None
+        assert "previous_vendor_code" not in view and "vendor_code" not in view
