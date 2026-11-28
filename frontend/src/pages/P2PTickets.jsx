@@ -12,19 +12,23 @@ import {
   shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
+import ActionButton from "../components/ActionButton.jsx";
+import TicketSearch from "../components/TicketSearch.jsx";
+import { SEARCH_DOWN_TEXT, notFoundText } from "../lib/search.js";
 
 const REFRESH_MS = 15000;
 
 /** Finance agents (all P2P tickets) and procurement (PT tickets only): queue, ticket detail, work and customer
  *  notes, reassign (docs/P2P_DESIGN.md sections 5, 8, 12). P2P checks every role again. */
-export default function P2PTickets({ user }) {
+export default function P2PTickets({ user, ticket = null, go }) {
   const agent = canReassign(user.roles);
   const [filters, setFilters] = useState({ type: "", status: "", mine: false, includeClosed: false, sourcing: false });
   const [tickets, setTickets] = useState(null);
   const [agents, setAgents] = useState([]);
-  const [selected, setSelected] = useState(null);   // ticket number
+  const selected = ticket;                          // U1: the open ticket is in the URL (#/p2p-tickets/RT…)
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(null);
+  const [hidden, setHidden] = useState(false);       // 403/404: "No ticket … that you can open."
 
   const loadList = useCallback(async () => {
     try {
@@ -37,11 +41,34 @@ export default function P2PTickets({ user }) {
   const loadDetail = useCallback(async (number) => {
     if (!number) return;
     try {
-      setDetail(await call("p2p", `/tickets/${number}`));
+      setDetail(await call("p2p", `/tickets/${encodeURIComponent(number)}`));
+      setHidden(false);
     } catch (err) {
-      setError(err);
+      if (err?.status === 404 || err?.status === 403) {   // the same words for "not found" and "not yours"
+        setDetail(null);
+        setHidden(true);
+      } else {
+        setError(err);
+      }
     }
   }, []);
+
+  useEffect(() => {
+    setDetail(null);
+    setError(null);
+    setHidden(false);
+    loadDetail(selected);
+  }, [selected, loadDetail]);
+
+  async function find(number) {
+    try {
+      await call("p2p", `/tickets/${encodeURIComponent(number)}`);
+      go("p2ptickets", number);
+      return null;
+    } catch (err) {
+      return err?.status === 404 || err?.status === 403 ? notFoundText(number) : SEARCH_DOWN_TEXT;
+    }
+  }
 
   useEffect(() => {
     loadList();
@@ -55,10 +82,7 @@ export default function P2PTickets({ user }) {
   }, [agent]);
 
   function open(number) {
-    setSelected(number);
-    setDetail(null);
-    setError(null);
-    loadDetail(number);
+    go("p2ptickets", number);                        // the effect above loads it; Back returns to the last one
   }
 
   async function changed() {
@@ -85,6 +109,7 @@ export default function P2PTickets({ user }) {
     <div className="page desk">
       <aside className="card">
         <h2>P2P tickets</h2>
+        <TicketSearch onFind={find} label="Find a P2P ticket" />
         <div className="row tight">
           {agent && (
             <select value={filters.type} onChange={set("type")} aria-label="Ticket type">
@@ -112,6 +137,7 @@ export default function P2PTickets({ user }) {
         {tickets?.length === 0 && <p className="muted small">No tickets.</p>}
         {tickets?.map((t) => (
           <button key={t.ticket_number} className={`conv ${t.ticket_number === selected ? "on" : ""}`}
+            aria-current={t.ticket_number === selected ? "true" : undefined}
             onClick={() => open(t.ticket_number)}>
             <span><b className="mono">{t.ticket_number}</b> {t.item_name}</span>
             <small>
@@ -125,7 +151,8 @@ export default function P2PTickets({ user }) {
       <section>
         <ErrorNote error={error} />
         {!selected && <div className="empty">Pick a ticket to see its details and notes.</div>}
-        {selected && !detail && !error && <div className="empty">Loading…</div>}
+        {selected && hidden && <div className="empty">{notFoundText(selected)}</div>}
+        {selected && !detail && !error && !hidden && <div className="empty">Loading…</div>}
         {detail && (
           <>
             <Summary t={detail} agents={agents} />
@@ -292,7 +319,7 @@ function PoPanel({ t, userId, onSaved, failed }) {
         </p>
       )}
       {canRetryPo(t, userId) && (
-        <button disabled={busy} onClick={retry}>Raise PO again</button>
+        <ActionButton disabled={busy} onClick={retry}>Raise PO again</ActionButton>
       )}
       {po.state !== "raised" && !isAssignedAgent(t, userId) && (
         <p className="muted small">Only the assigned finance agent can raise it again (reassign the ticket first).</p>
@@ -374,7 +401,7 @@ function RfqPanel({ t, userId, onSaved, failed }) {
         <p className="muted">No RFQ yet: this sourcing ticket was approved on procurement's price. The vendor is asked
           for a formal quote (GST, payment terms, validity) before the purchase order.</p>
         {canRequestQuote(t, userId)
-          ? <button disabled={busy} onClick={requestQuote}>Request the vendor's quote</button>
+          ? <ActionButton disabled={busy} onClick={requestQuote}>Request the vendor's quote</ActionButton>
           : <p className="muted small">Only the assigned finance agent can request it (reassign the ticket first).</p>}
         <ErrorNote error={error} />
       </div>
@@ -490,10 +517,10 @@ function SelectionBox({ t, userId, agents, onSaved, failed }) {
             <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
               placeholder="Reason for not taking the recommended quote" aria-label="Reason" />
           )}
-          <button disabled={busy || Boolean(problem)}
+          <ActionButton disabled={busy || Boolean(problem)}
             onClick={() => run("finalise", { quote_id: choice, reason: reason.trim() || null })}>
             {choice === s.recommended_quote_id ? "Finalise recommended" : "Finalise this quote"}
-          </button>
+          </ActionButton>
         </div>
       )}
       {s?.chosen_quote_id && (
@@ -505,10 +532,10 @@ function SelectionBox({ t, userId, agents, onSaved, failed }) {
         </p>
       )}
       {mine && rfq.can_go_ahead && (
-        <button className="ghost" disabled={busy} onClick={() => run("go-ahead")}>Go ahead with the quotes received</button>
+        <ActionButton className="ghost" disabled={busy} onClick={() => run("go-ahead")}>Go ahead with the quotes received</ActionButton>
       )}
       {mine && s?.status === "on_hold_budget" && (
-        <button className="ghost" disabled={busy} onClick={() => run("budget-recheck")}>Check budget again</button>
+        <ActionButton className="ghost" disabled={busy} onClick={() => run("budget-recheck")}>Check budget again</ActionButton>
       )}
       <ErrorNote error={error} />
     </div>
@@ -622,7 +649,7 @@ function QuoteDetail({ t, v, onSaved, failed }) {
         <div className="row tight">
           <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={MAX_REASON}
             placeholder="Note (optional)" aria-label="Note" />
-          <button disabled={busy} onClick={complete}>Mark complete</button>
+          <ActionButton disabled={busy} onClick={complete}>Mark complete</ActionButton>
         </div>
       )}
       <ErrorNote error={error} />
@@ -796,10 +823,10 @@ function SourcingPanel({ t, onSaved, failed }) {
           <input type="number" min="1" max="90" value={days} onChange={(e) => setDays(e.target.value)}
             aria-label="Wait days" style={{ width: 80 }} />
           <span className="small">days</span>
-          <button disabled={busy || Boolean(waitProblem(days))}
+          <ActionButton disabled={busy || Boolean(waitProblem(days))}
             onClick={() => act("wait", { days: Number(days) }, "Reminders paused; the requester is told the date.")}>
             Pause reminders
-          </button>
+          </ActionButton>
         </div>
       )}
 
@@ -808,10 +835,10 @@ function SourcingPanel({ t, onSaved, failed }) {
           <textarea rows={2} maxLength={MAX_REASON} value={reason} onChange={(e) => setReason(e.target.value)}
             placeholder="Reason (the requester sees it; the ticket closes)" />
           <div className="row">
-            <button disabled={busy || Boolean(rejectReasonProblem(reason))}
+            <ActionButton disabled={busy || Boolean(rejectReasonProblem(reason))}
               onClick={() => act("not-available", { reason: reason.trim() }, "Marked not available.")}>
               Close as not available
-            </button>
+            </ActionButton>
           </div>
         </>
       )}
@@ -829,10 +856,10 @@ function SourcingPanel({ t, onSaved, failed }) {
           </div>
           <input value={form.note} maxLength={500} onChange={set("note")} placeholder="Note (optional, internal)" />
           <div className="row">
-            <button disabled={busy || Boolean(found)}
+            <ActionButton disabled={busy || Boolean(found)}
               onClick={() => act("vendor-found", foundBody(), VENDOR_FOUND_DONE)}>
               {VENDOR_FOUND_BUTTON}
-            </button>
+            </ActionButton>
             {form.vendor_code && found && <span className="note">{found}</span>}
           </div>
         </>

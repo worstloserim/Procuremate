@@ -2,6 +2,8 @@ import { useState } from "react";
 import { login } from "../lib/api.js";
 import { ADMIN_CHOICES } from "../lib/roles.js";
 import ErrorNote from "../components/ErrorNote.jsx";
+import { Logo } from "../components/Icon.jsx";
+import { PRODUCT, TAGLINE } from "../lib/nav.js";
 
 /**
  * One login page with "Login as User" and "Login as Admin" (P2P_DESIGN section 8).
@@ -31,8 +33,8 @@ export default function Login({ onChoice = () => {} }) {
 
   return (
     <form className="login card" onSubmit={submit}>
-      <div className="brand big">Finance<span>Flow</span> AI</div>
-      <p className="muted">Answers come only from finance documents your roles can read.</p>
+      <div className="brand big"><Logo size={36} /> <span className="brand-name">{PRODUCT}</span></div>
+      <p className="muted">{TAGLINE}. Answers come only from finance documents your roles can read.</p>
       <div className="row" role="tablist">
         <button type="button" role="tab" aria-selected={mode === "user"}
           className={`tab ${mode === "user" ? "on" : ""}`} onClick={() => setMode("user")}>Login as User</button>

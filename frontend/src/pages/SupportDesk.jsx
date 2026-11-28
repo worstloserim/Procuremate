@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { REASON_LABELS } from "../lib/format.js";
 import ErrorNote from "../components/ErrorNote.jsx";
+import ActionButton from "../components/ActionButton.jsx";
 
 const REFRESH_MS = 8000;
 
@@ -83,7 +84,7 @@ export default function SupportDesk() {
   return (
     <div className="page desk">
       <aside className="card">
-        <button className="wide" disabled={busy} onClick={claimNext}>Take next request</button>
+        <ActionButton className="wide" disabled={busy} onClick={claimNext}>Take next request</ActionButton>
         <h3>My requests</h3>
         {mine.length === 0 && <p className="muted small">Nothing claimed.</p>}
         {mine.map((h) => (
@@ -134,9 +135,9 @@ export default function SupportDesk() {
               <textarea rows={5} maxLength={4000} value={reply} onChange={(e) => setReply(e.target.value)}
                 placeholder="Write the answer. It appears in the employee's chat." />
               <div className="row">
-                <button disabled={busy} onClick={() => act("reply")}>Send reply</button>
-                <button className="ghost" disabled={busy} onClick={() => act("renew")}>Keep (renew 15 min)</button>
-                <button className="ghost" disabled={busy} onClick={() => act("release")}>Return to queue</button>
+                <ActionButton disabled={busy} onClick={() => act("reply")}>Send reply</ActionButton>
+                <ActionButton className="ghost" disabled={busy} onClick={() => act("renew")}>Keep (renew 15 min)</ActionButton>
+                <ActionButton className="ghost" disabled={busy} onClick={() => act("release")}>Return to queue</ActionButton>
               </div>
             </div>
           </>

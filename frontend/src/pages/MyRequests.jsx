@@ -4,43 +4,66 @@ import { when } from "../lib/format.js";
 import { canCancelSourcing, canConfirmCost, requesterCostText, rupees, statusLabel, ticketTone }
   from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
+import ActionButton from "../components/ActionButton.jsx";
+import TicketSearch from "../components/TicketSearch.jsx";
+import { PRODUCT } from "../lib/nav.js";
+import { hashFor } from "../lib/router.js";
+import { SEARCH_DOWN_TEXT, notFoundText } from "../lib/search.js";
 
 /** Requester: my own RT tickets with their customer notes (docs/P2P_DESIGN.md sections 5 and 8).
  *  Work notes are internal and never come from P2P to this page. New requests start in the chat. */
-export default function MyRequests() {
+export default function MyRequests({ ticket = null, go }) {
   const [tickets, setTickets] = useState(null);
   const [error, setError] = useState(null);
 
+  // U1: #/my-requests/RT… shows that one ticket (P2P searches only the requester's own tickets)
   const load = useCallback(async () => {
     setError(null);
     try {
-      setTickets((await call("p2p", "/my/tickets")).tickets);
+      const path = ticket ? `/my/tickets?number=${encodeURIComponent(ticket)}` : "/my/tickets";
+      setTickets((await call("p2p", path)).tickets);
     } catch (err) {
       setError(err);
     }
-  }, []);
+  }, [ticket]);
 
   useEffect(() => {
+    setTickets(null);
     load();
   }, [load]);
+
+  async function find(number) {
+    try {
+      const found = (await call("p2p", `/my/tickets?number=${encodeURIComponent(number)}`)).tickets;
+      if (!found.length) return notFoundText(number);
+      go("myrequests", found[0].ticket_number);
+      return null;
+    } catch {
+      return SEARCH_DOWN_TEXT;
+    }
+  }
 
   return (
     <div className="page narrow">
       <div className="card">
         <div className="card-head">
-          <h2>My requests</h2>
+          <h2>{ticket ? `Request ${ticket}` : "My requests"}</h2>
           <button className="ghost small" onClick={load}>Refresh</button>
         </div>
         <p className="muted small">
-          Your purchase requests and their updates. To buy something, tell the assistant in “Ask finance”, for example
-          “I need 2 laptops by next Friday”.
+          Your purchase requests and their updates. To buy something, tell{" "}
+          <a href={hashFor("chat")}>{PRODUCT}</a>, for example “I need 2 laptops by next Friday”.
         </p>
+        <TicketSearch onFind={find} label="Find one of my requests" />
+        {ticket && <p className="small"><a href={hashFor("myrequests")}>Show all my requests</a></p>}
         <ErrorNote error={error} />
         {tickets === null && !error && <p className="muted">Loading…</p>}
-        {tickets?.length === 0 && <p className="empty">You have no purchase requests yet.</p>}
+        {tickets?.length === 0 && (
+          <p className="empty">{ticket ? notFoundText(ticket) : "You have no purchase requests yet."}</p>
+        )}
       </div>
       {tickets?.map((t) => (
-        <div key={t.ticket_number} className="ticket">
+        <div key={t.ticket_number} className={`ticket ${t.ticket_number === ticket ? "focus" : ""}`}>
           <div className="ticket-head">
             <b className="mono">{t.ticket_number}</b>
             <span className={`pill ${ticketTone(t.status)}`}>{statusLabel(t.status)}</span>
@@ -93,13 +116,13 @@ function CostActions({ t, onDone }) {
     <div>
       <div className="row">
         {canConfirmCost(t) && (
-          <button disabled={busy} onClick={() => act("confirm-cost")}>Send for approval</button>
+          <ActionButton disabled={busy} onClick={() => act("confirm-cost")}>Send for approval</ActionButton>
         )}
         {canCancelSourcing(t) && (
-          <button className="ghost" disabled={busy}
+          <ActionButton className="ghost" disabled={busy}
             onClick={() => act("cancel", `Cancel ${t.ticket_number}? Procurement will be told.`)}>
             Cancel request
-          </button>
+          </ActionButton>
         )}
       </div>
       <ErrorNote error={error} />

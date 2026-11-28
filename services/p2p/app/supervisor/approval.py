@@ -204,11 +204,17 @@ def approval_view(a: PartnerApproval, summary: dict) -> dict:
             "on_hold": a.exception_reason is not None and a.status == "pending"}
 
 
-async def list_for_partner(session: AsyncSession, partner_id: uuid.UUID, state: str) -> list[dict]:
-    """state: pending | decided. Only the partner's own approvals (section 12)."""
+async def list_for_partner(session: AsyncSession, partner_id: uuid.UUID, state: str, *,
+                           number: str | None = None) -> list[dict]:
+    """state: pending | decided. Only the partner's own approvals (section 12). U1: number= narrows to one ticket."""
     query = (V._base().add_columns(PartnerApproval)
              .join(PartnerApproval, PartnerApproval.ticket_id == Ticket.id)
              .where(PartnerApproval.partner_id == partner_id))
+    if number is not None:
+        wanted = V.normalise_number(number)
+        if wanted is None:
+            return []
+        query = query.where(Ticket.ticket_number == wanted)
     if state == "pending":
         query = query.where(PartnerApproval.status == "pending").order_by(PartnerApproval.sent_at)
     else:

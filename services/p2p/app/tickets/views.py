@@ -5,6 +5,7 @@
   ticket_detail()  work and customer notes, status history, linked tickets, the RFQ panel (P2.1) with each
                    vendor's current quote (P2.2)
 """
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -12,13 +13,24 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models import (EmailAttachment, EmailMessage, Item, Project, Quote, QuoteField, Reminder, Requisition,
+from app.models import (EmailAttachment, EmailMessage, Item, Project, PurchaseOrder, Quote, QuoteField, Reminder, Requisition,
                         RequisitionLine, Rfq, RfqVendor, Selection, Sourcing, Task, Ticket, TicketLink, TicketNote,
                         TicketStatusHistory, Vendor)
 from app.tools.errors import PurchaseError
 from app.tools.ticket import CLOSED
 
 LIST_LIMIT = 200
+
+# U1 (owner 28 Nov): the ticket search. "RT0002534", "rt2534" and "2534" all mean RT0002534; "pt12" -> PT0000012.
+_NUMBER_RE = re.compile(r"^\s*(RT|PT)?\s*0*(\d{1,7})\s*$", re.IGNORECASE)
+
+
+def normalise_number(text: str | None) -> str | None:
+    """A typed ticket number in its stored form, or None when it is not a ticket number (the list is then empty)."""
+    match = _NUMBER_RE.match(text or "")
+    if not match:
+        return None
+    return f"{(match.group(1) or 'RT').upper()}{int(match.group(2)):07d}"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -117,9 +129,14 @@ async def _notes(session: AsyncSession, ticket_ids: list[uuid.UUID], customer_on
     return by_ticket
 
 
-async def my_tickets(session: AsyncSession, requester_id: uuid.UUID) -> list[dict]:
-    rows = (await session.execute(_base().where(Ticket.requester_id == requester_id, Ticket.ticket_type == "rt")
-                                  .order_by(Ticket.created_at.desc()).limit(LIST_LIMIT))).all()
+async def my_tickets(session: AsyncSession, requester_id: uuid.UUID, *, number: str | None = None) -> list[dict]:
+    query = _base().where(Ticket.requester_id == requester_id, Ticket.ticket_type == "rt")
+    if number is not None:             # U1: the search stays inside the requester's own tickets
+        wanted = normalise_number(number)
+        if wanted is None:
+            return []
+        query = query.where(Ticket.ticket_number == wanted)
+    rows = (await session.execute(query.order_by(Ticket.created_at.desc()).limit(LIST_LIMIT))).all()
     notes = await _notes(session, [row[0].id for row in rows], customer_only=True)
     views = []
     for row in rows:
@@ -150,7 +167,7 @@ def procurement_scope():
 
 async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status: str | None,
                        agent_id: uuid.UUID | None, include_closed: bool, procurement_only: bool = False,
-                       sourcing: bool = False) -> list[dict]:
+                       sourcing: bool = False, number: str | None = None) -> list[dict]:
     query = _base()
     if procurement_only:
         query = query.where(procurement_scope())
@@ -158,15 +175,60 @@ async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status
         query = query.where(Ticket.ticket_type == "rt", Requisition.source == "non_catalogue")
     if ticket_type:
         query = query.where(Ticket.ticket_type == ticket_type)
+    if number is not None:             # U1: one ticket by number, open or closed, inside the same scope
+        wanted = normalise_number(number)
+        if wanted is None:
+            return []
+        query = query.where(Ticket.ticket_number == wanted)
     if status:
         query = query.where(Ticket.status == status)
-    elif not include_closed:
+    elif not include_closed and number is None:
         query = query.where(Ticket.status.not_in(CLOSED))
     if agent_id:
         query = query.where(Ticket.assigned_agent_id == agent_id)
     rows = (await session.execute(query.order_by(Ticket.created_at).limit(LIST_LIMIT))).all()
-    due = await next_due(session, [row[0].id for row in rows])
-    return [{**_summary(*row), "next_due_reminder": _iso(due.get(row[0].id))} for row in rows]
+    ids = [row[0].id for row in rows]
+    due = await next_due(session, ids)
+    flags = await attention(session, [row[0] for row in rows])
+    return [{**_summary(*row), "next_due_reminder": _iso(due.get(row[0].id)), "attention": flags.get(row[0].id, [])}
+            for row in rows]
+
+
+ATTENTION = ("recommended", "po_on_hold", "quote_needs_review", "po_date_needs_review")
+
+
+async def attention(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.UUID, list[str]]:
+    """U1 (owner decision Q4): what waits for a finance agent on each OPEN ticket, in 3 batched read-only queries:
+    the latest RFQ's selection is recommended or po_on_hold, a current quote of the latest RFQ needs review, or the
+    vendor's PO reply needs review. Closed tickets have none."""
+    ids = [t.id for t in tickets if t.status not in CLOSED]
+    if not ids:
+        return {}
+    out: dict[uuid.UUID, set[str]] = {}
+    latest: dict[uuid.UUID, tuple[int, uuid.UUID, str | None]] = {}
+    rows = (await session.execute(select(Rfq.ticket_id, Rfq.round, Rfq.id, Selection.status)
+                                  .outerjoin(Selection, Selection.rfq_id == Rfq.id)
+                                  .where(Rfq.ticket_id.in_(ids)))).all()
+    for ticket_id, round_no, rfq_id, sel_status in rows:
+        if ticket_id not in latest or round_no > latest[ticket_id][0]:
+            latest[ticket_id] = (round_no, rfq_id, sel_status)
+    for ticket_id, (_, _, sel_status) in latest.items():
+        if sel_status in ("recommended", "po_on_hold"):
+            out.setdefault(ticket_id, set()).add(sel_status)
+    latest_rfqs = [rfq_id for _, rfq_id, _ in latest.values()]
+    if latest_rfqs:
+        review = (await session.execute(select(Rfq.ticket_id).join(RfqVendor, RfqVendor.rfq_id == Rfq.id)
+                                        .join(Quote, Quote.rfq_vendor_id == RfqVendor.id)
+                                        .where(Rfq.id.in_(latest_rfqs), Quote.is_current.is_(True),
+                                               Quote.status == "needs_review"))).scalars().all()
+        for ticket_id in review:
+            out.setdefault(ticket_id, set()).add("quote_needs_review")
+    po_review = (await session.execute(select(PurchaseOrder.ticket_id)
+                                       .where(PurchaseOrder.ticket_id.in_(ids),
+                                              PurchaseOrder.delivery_date_status == "needs_review"))).scalars().all()
+    for ticket_id in po_review:
+        out.setdefault(ticket_id, set()).add("po_date_needs_review")
+    return {k: [f for f in ATTENTION if f in v] for k, v in out.items()}
 
 
 async def rfq_view(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:

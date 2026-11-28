@@ -32,7 +32,7 @@ export default function UpdateBar() {
   if (!newer) return null;
   return (
     <div className="update-bar" role="status">
-      A new version of FinanceFlow is available.
+      A new version of ProcureMate is available.
       <button className="small" onClick={() => window.location.reload()}>Reload</button>
     </div>
   );

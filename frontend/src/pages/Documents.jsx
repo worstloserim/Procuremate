@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import ErrorNote from "../components/ErrorNote.jsx";
+import ActionButton from "../components/ActionButton.jsx";
 import RolePicker from "../components/RolePicker.jsx";
 
 const POLL_MS = 3000; // while a version is being processed
@@ -79,22 +80,22 @@ export default function Documents() {
                       <button className="ghost small" onClick={() => togglePanel(d.document_id, "version")}>New version</button>
                       <button className="ghost small" onClick={() => togglePanel(d.document_id, "history")}>Versions</button>
                       {d.status === "active" ? (
-                        <button className="ghost small" onClick={() =>
+                        <ActionButton className="ghost small" onClick={() =>
                           window.confirm("Retire this document? It disappears from answers at once.") &&
                           run(() => call("knowledge", `/documents/${d.document_id}/retire`, { method: "POST" }))}>
                           Retire
-                        </button>
+                        </ActionButton>
                       ) : (
-                        <button className="ghost small" onClick={() =>
+                        <ActionButton className="ghost small" onClick={() =>
                           run(() => call("knowledge", `/documents/${d.document_id}/restore`, { method: "POST" }))}>
                           Restore
-                        </button>
+                        </ActionButton>
                       )}
                       {v.status === "failed" && (
-                        <button className="small" onClick={() => run(() =>
+                        <ActionButton className="small" onClick={() => run(() =>
                           call("knowledge", `/documents/${d.document_id}/versions/${v.version_id}/reprocess`, { method: "POST" }))}>
                           Reprocess
-                        </button>
+                        </ActionButton>
                       )}
                     </div>
                     {open === "roles" && (
@@ -192,7 +193,7 @@ function VersionPanel({ onSave, onCancel }) {
       <p className="muted small">The current version keeps answering until the new one is ready.</p>
       <input type="file" ref={fileRef} accept=".pdf,.docx,.md,.txt" />
       <div className="row">
-        <button className="small" disabled={busy} onClick={save}>Upload new version</button>
+        <ActionButton className="small" disabled={busy} onClick={save}>Upload new version</ActionButton>
         <button className="ghost small" onClick={onCancel}>Cancel</button>
       </div>
     </div>

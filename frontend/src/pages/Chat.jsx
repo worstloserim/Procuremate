@@ -4,6 +4,8 @@ import { readStream } from "../lib/sse.js";
 import { actionsFor, isWaitingForSupport, messageToItem } from "../lib/format.js";
 import Answer from "../components/Answer.jsx";
 import ErrorNote from "../components/ErrorNote.jsx";
+import { PURCHASE_PROMPT } from "../lib/home.js";
+import { PRODUCT } from "../lib/nav.js";
 
 const SAMPLES = [
   "What is the hotel limit in Mumbai?",
@@ -20,13 +22,14 @@ const POLL_MS = 10000; // while a question is with finance support, reload the c
 const addToLive = (items, piece) => items.map((i) => (i.kind === "live" ? { ...i, text: i.text + piece } : i));
 const withoutLive = (items) => items.filter((i) => i.kind !== "live");
 
-export default function Chat() {
+export default function Chat({ query = {} }) {
   const [filter, setFilter] = useState("all");
   const [conversations, setConversations] = useState([]);
   const [current, setCurrent] = useState(null); // { id, status }
   const [items, setItems] = useState([]);
   const [summary, setSummary] = useState(null);
-  const [question, setQuestion] = useState("");
+  // U1: Home's "Raise a purchase request" opens the chat with this text in the box (not sent).
+  const [question, setQuestion] = useState(query.start === "purchase" ? PURCHASE_PROMPT : "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const endRef = useRef(null);
@@ -169,7 +172,8 @@ export default function Chat() {
         <div className="log">
           {items.length === 0 && (
             <div className="empty">
-              Ask about company finance policies. Answers come only from documents your roles can read, with their sources.
+              <b>Hi, I am {PRODUCT}.</b> Ask about company finance policies, or tell me what you need to buy.
+              Policy answers come only from documents your roles can read, with their sources.
             </div>
           )}
           {items.map((item, i) => (
@@ -186,7 +190,7 @@ export default function Chat() {
           ))}
         </div>
         <form className="ask" onSubmit={submit}>
-          <textarea value={question} maxLength={4000} placeholder="Ask a finance question…"
+          <textarea value={question} maxLength={4000} placeholder={`Ask ${PRODUCT}…`} aria-label={`Message to ${PRODUCT}`} autoFocus={Boolean(query.start)}
             onChange={(e) => setQuestion(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) submit(e); }} />
           <button disabled={busy || !question.trim()}>{busy ? "Working…" : "Ask"}</button>

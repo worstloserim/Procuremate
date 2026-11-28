@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } fr
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import ErrorNote from "../components/ErrorNote.jsx";
+import ActionButton from "../components/ActionButton.jsx";
 import {
   agentLabel, csvRowErrors, duplicateOf, fieldErrors, formBody, importSummary, inr, partnerLabel, PO_FORMAT_DEFAULT,
   poFormatProblem, poNumberPreview, statusAction, tabsFor,
@@ -427,9 +428,9 @@ function EntityForm({ fields, options, original = null, submitLabel, onSubmit, o
           Vendor {duplicate.vendor_code} ({duplicate.name}{duplicate.status !== "active" ? `, ${duplicate.status}` : ""})
           {" "}already exists. Use that vendor, or create a new one anyway.
           <div className="row tight">
-            <button type="button" className="small" disabled={busy} onClick={() => send({ confirm_new: true })}>
+            <ActionButton type="button" className="small" disabled={busy} onClick={() => send({ confirm_new: true })}>
               {busy ? "Creating…" : "Create anyway"}
-            </button>
+            </ActionButton>
             <button type="button" className="ghost small" disabled={busy} onClick={() => setError(null)}>Cancel</button>
           </div>
         </div>
@@ -529,7 +530,7 @@ function CsvUpload({ entity, label, onDone }) {
       <span className="muted small"> · all rows or none; the same file twice changes nothing</span>
       <div className="row tight">
         <input type="file" accept=".csv,text/csv" ref={fileRef} />
-        <button className="small" disabled={busy} onClick={upload}>{busy ? "Uploading…" : "Upload"}</button>
+        <ActionButton className="small" disabled={busy} onClick={upload}>{busy ? "Uploading…" : "Upload"}</ActionButton>
         <button className="ghost small" onClick={template}>Download template</button>
       </div>
       {result && <div className="note">{result}</div>}
@@ -588,7 +589,7 @@ function BudgetPanel({ project, onSaved }) {
       </p>
       <div className="row tight">
         <input aria-label="Budget amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
-        <button className="small" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save budget"}</button>
+        <ActionButton className="small" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save budget"}</ActionButton>
       </div>
       <ErrorNote error={error} />
     </div>

@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 361, ff_auth 10, Docker files 51
-(`docker\tests`), frontend 80.
+Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 369, ff_auth 10, Docker files 51
+(`docker\tests`), frontend 95.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -524,3 +524,27 @@ Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 361, ff_a
   terms and company details.)
 - (Done in P1.4: assignment re-checks the finance_support_agent role through Identity and skips
   agents that fail.)
+## U1: ProcureMate portal (frontend redesign, owner decisions 28 Nov)
+- The app and bot are "ProcureMate" ("Your finance and purchase assistant") in the frontend only. Backend texts that
+  still say FinanceFlow (not changed yet): PO PDF footer and metadata (`p2p/app/documents/po_pdf.py`), emails in
+  `approval.py`, `finalise.py`, `rfq.py` (2), `sourcing.py`, Identity's internal 403 text. Internal names stay.
+- Theme: saffron #F59E0B with dark text #1F2937, links/focus #B45309, white + #F9FAFB panels. `src/lib/theme.js`
+  holds the colours; `tests/u1.test.js` checks every text pair is WCAG AA and that styles.css uses the same values.
+- Layout: fixed TopBar (logo = Home, page title, global ticket search, AccountMenu with My profile / Sign out),
+  Sidebar (sections Main / Work / Admin from `lib/nav.js navFor()`, which only groups `roles.js screensFor()`;
+  collapse kept in localStorage through `lib/storage.js`; slide-in below 900px; status dots in the footer),
+  Breadcrumbs. Hash URLs (`lib/router.js`, Q1: no nginx change): #/home, #/chat, #/my-requests/RT…,
+  #/p2p-tickets/RT…, #/approvals/RT…, … A page the roles may not open goes to Home with a note.
+- Home (`pages/Home.jsx`, default after every login, Q5): greeting, Ask ProcureMate, Raise a purchase request
+  (#/chat?start=purchase fills the box, never sends), cards per role from existing lists (`lib/home.js`).
+- `components/ActionButton.jsx` + `lib/busy.js singleFlight`: "Working...", aria-busy and a double-click guard on
+  buttons that send a request; it calls the same handler with the same event (nothing sent changes).
+- Ticket search (`lib/search.js`, `components/TicketSearch.jsx`) on P2P tickets, My requests, Approvals and the top
+  bar; no search on Support desk (Q3, handoffs have no number). "Not found" and "not allowed" give the same text
+  "No ticket RT… that you can open.". Global search: staff GET /tickets/{n}, partner /approvals?number= (pending,
+  then decided), everyone /my/tickets?number=.
+- P2P (Q2, Q4; no migration, read only, no outbox event): `views.normalise_number()` ("rt2534", "2534" ->
+  RT0002534, "pt12" -> PT0000012); number= on GET /tickets (same scope; also finds closed tickets),
+  GET /my/tickets (own only) and GET /approvals (own, within the state); not a number -> empty list, never an error.
+  GET /tickets items carry `attention` (recommended, po_on_hold, quote_needs_review, po_date_needs_review) from
+  `views.attention()` (3 batched queries; closed tickets none). Tests: `services/p2p/tests/test_ticket_search.py`.

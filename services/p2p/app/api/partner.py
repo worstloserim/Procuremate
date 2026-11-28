@@ -6,7 +6,7 @@ GET /my/tickets (P1.4): any signed-in user sees their own RT tickets with custom
 work notes are never shown to the requester). The Chat service calls it with the employee's own token.
 POST /my/tickets/{number}/confirm-cost | cancel (P1.7): the requester's answer after procurement found a vendor.
 """
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from ff_auth import UserPrincipal
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,9 +29,11 @@ async def my_projects(user: UserPrincipal = Depends(auth.require_role("partner")
 
 
 @router.get("/tickets")
-async def my_tickets(user: UserPrincipal = Depends(auth.current_user),
+async def my_tickets(number: str | None = Query(default=None),
+                     user: UserPrincipal = Depends(auth.current_user),
                      session: AsyncSession = Depends(get_session)) -> dict:
-    return {"tickets": await V.my_tickets(session, user.user_id)}
+    # U1: number= searches only the caller's own tickets; not a number -> empty list (never an error)
+    return {"tickets": await V.my_tickets(session, user.user_id, number=number)}
 
 
 # P1.7: after procurement's "Vendor found" the requester confirms the cost (then partner approval) or cancels.

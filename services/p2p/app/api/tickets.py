@@ -99,13 +99,16 @@ def _with_agent_name(ticket: dict, names: dict[str, str]) -> dict:
 async def list_tickets(ticket_type: Literal["rt", "procurement"] | None = Query(default=None, alias="type"),
                        status: Literal[T.STATUSES] | None = None,   # type: ignore[valid-type]
                        mine: bool = False, include_closed: bool = False, sourcing: bool = False,
+                       number: str | None = Query(default=None),
                        user: UserPrincipal = Depends(reader),
                        session: AsyncSession = Depends(get_session),
                        identity: IdentityClient = Depends(get_identity)) -> dict:
     # Procurement sees its PT tickets and the sourcing RTs (P1.7); finance agents see everything.
+    # U1: number= finds one ticket in that same scope ("rt2534" -> RT0002534); not a number -> empty list.
+    # Each item carries "attention" flags (what waits for an agent). Read only: no outbox event.
     tickets = await V.list_tickets(session, ticket_type=ticket_type, status=status,
                                    agent_id=user.user_id if mine else None, include_closed=include_closed,
-                                   procurement_only=not _is_agent(user), sourcing=sourcing)
+                                   procurement_only=not _is_agent(user), sourcing=sourcing, number=number)
     names = await agent_names(identity) if any(t["assigned_agent_id"] for t in tickets) else {}
     return {"tickets": [_with_agent_name(t, names) for t in tickets]}
 

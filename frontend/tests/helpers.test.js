@@ -37,17 +37,17 @@ test("the P2P roles get their pages: Data admin for data_admin and procurement, 
   assert.ok(!ids(["employee"]).includes("dataadmin") && !ids(["employee"]).includes("myprojects"));
 });
 
-test("the Admin choice picks the first screen only when the token has that role", () => {
-  assert.deepEqual(startScreen("finance_agent", ["finance_support_agent"]), { screen: "desk", notice: null });
-  assert.deepEqual(startScreen("auditor", ["auditor"]), { screen: "retention", notice: null });
-  assert.deepEqual(startScreen("data_admin", ["data_admin"]), { screen: "dataadmin", notice: null });
-  assert.deepEqual(startScreen("procurement", ["procurement"]), { screen: "dataadmin", notice: null });
-  assert.deepEqual(startScreen("user", ["employee"]), { screen: "chat", notice: null });
+test("U1 (owner Q5): every login choice starts on Home; the choice only adds a note", () => {
+  assert.deepEqual(startScreen("finance_agent", ["finance_support_agent"]), { screen: "home", notice: null });
+  assert.deepEqual(startScreen("auditor", ["auditor"]), { screen: "home", notice: null });
+  assert.deepEqual(startScreen("data_admin", ["data_admin"]), { screen: "home", notice: null });
+  assert.deepEqual(startScreen("procurement", ["procurement"]), { screen: "home", notice: null });
+  assert.deepEqual(startScreen("user", ["employee"]), { screen: "home", notice: null });
 });
 
-test("an Admin choice without the role falls back to chat with a note", () => {
+test("an Admin choice without the role falls back to Home with a note", () => {
   const start = startScreen("procurement", ["employee"]);
-  assert.equal(start.screen, "chat");
+  assert.equal(start.screen, "home");
   assert.match(start.notice, /don't have the Procurement role/);
 });
 

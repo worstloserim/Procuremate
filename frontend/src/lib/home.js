@@ -1,0 +1,52 @@
+// U1: what the Home page shows per role, from existing lists only (owner decision: no new endpoint;
+// the "attention" flags come from GET /tickets, decision Q4).
+
+const CLOSED = ["closed", "cancelled"];
+const AGENT = "finance_support_agent";
+
+/** Which Home cards a user gets. Everyone has "requests" (My requests is open to every signed-in user). */
+export function homeCards(roles) {
+  const cards = ["requests"];
+  if (roles.includes(AGENT)) cards.push("agent");
+  if (roles.includes("partner")) cards.push("approvals");
+  if (roles.includes("procurement")) cards.push("sourcing");
+  return cards;
+}
+
+/** The requester's open requests, newest first, each with its latest update (the last customer note). */
+export function openRequests(tickets) {
+  return (tickets || []).filter((t) => !CLOSED.includes(t.status)).map((t) => ({
+    ...t, latest: (t.customer_notes || []).at(-1) ?? null,
+  }));
+}
+
+export const ATTENTION_LABELS = {
+  recommended: "Quote recommended: finalise it",
+  po_on_hold: "PO on hold",
+  quote_needs_review: "Vendor quote needs review",
+  po_date_needs_review: "Vendor's PO reply needs review",
+};
+
+export function attentionText(flags) {
+  return (flags || []).map((f) => ATTENTION_LABELS[f] ?? f).join(" · ");
+}
+
+/** Tickets assigned to me that wait for me (P2P sends the flags; an empty list means nothing waits). */
+export function waitingForMe(tickets) {
+  return (tickets || []).filter((t) => (t.attention || []).length > 0 && !CLOSED.includes(t.status));
+}
+
+/** Procurement: sourcing tickets that are open (no vendor yet, or back after a decline). */
+export function sourcingWaiting(tickets) {
+  return (tickets || []).filter((t) => t.source === "non_catalogue" && t.sourcing?.status === "open"
+    && !CLOSED.includes(t.status));
+}
+
+/** "Good morning" / "Good afternoon" / "Good evening" by the local hour. */
+export function greeting(hour) {
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+export const PURCHASE_PROMPT = "I want to raise a purchase request";

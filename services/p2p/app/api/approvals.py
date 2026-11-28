@@ -10,7 +10,7 @@ Through the gateway the path is /api/p2p/approvals/...
 """
 from typing import Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from ff_auth import UserPrincipal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,9 +36,11 @@ class RejectBody(Body):
 
 @router.get("")
 async def my_approvals(state: Literal["pending", "decided"] = "pending",
+                       number: str | None = Query(default=None),
                        user: UserPrincipal = Depends(partner_only),
                        session: AsyncSession = Depends(get_session)) -> dict:
-    return {"approvals": await A.list_for_partner(session, user.user_id, state)}
+    # U1: number= searches only the partner's own approvals in that state; not a number -> empty list
+    return {"approvals": await A.list_for_partner(session, user.user_id, state, number=number)}
 
 
 @router.post("/{ticket_number}/approve")
