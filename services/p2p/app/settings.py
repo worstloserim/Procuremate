@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     # more than REAPPROVAL_PCT above the approved amount needs the partner again (section 14: 10%).
     rfq_finalise_hours: int = Field(default=48, ge=1)
     reapproval_pct: Decimal = Field(default=Decimal("10"), ge=0)
+    # PO delivery date (stage 8, P2.5, owner decision Q2, 28 Nov: calendar hours / TIME_SCALE). No reply 24 hours
+    # after the PO -> one reminder to the vendor (agent in CC); 48 hours -> the agent is alerted.
+    po_date_reminder_hours: int = Field(default=24, ge=1)
+    po_date_agent_hours: int = Field(default=48, ge=1)
 
     # Vendor quotes (P2.2, owner decisions 27 Nov). The model is called through Chat's POST /internal/llm/json
     # (B1), so there is one provider, one fallback chain and one token log.

@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 342, Human Support 6, P2P 337, ff_auth 10, Docker files 50
-(`docker\tests`), frontend 65.
+Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 354, ff_auth 10, Docker files 51
+(`docker\tests`), frontend 73.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -442,13 +442,44 @@ Tests today: Identity 89, Knowledge 34, Chat 342, Human Support 6, P2P 337, ff_a
     word; unclear or negated words still ask; valid codes -> ticket raised in the same reply; invalid codes or
     budget hold -> "Nothing was sent for approval."; catalogue requests only).
 
+- Done in P2.5: PO part 2 + open items (owner decisions 28 Nov; P2P_DESIGN.md stage 8 and "not in the catalogue").
+  - Migration p0011 (upgrade only): po_replies; purchase_orders vendor_delivery_date / delivery_date_status
+    (waiting|confirmed|later|needs_review) / date_confirmed_at / date_set_by; reminders.po_id + kinds
+    po_vendor_reminder, po_agent_alert, po_reply_read, fresh_rfq; selections superseded / awaiting_approval +
+    superseded_by; rfqs.purpose (quotes|fresh_quotes|sourcing); sourcing status quote_requested; inbound emails may be
+    po_reply; inserts fresh_rfq timers for open quote_expired holds and PO timers (from now) for open POs.
+  - Vendor's PO reply (`app/supervisor/po_replies.py`, `app/agents/po_date_reader.py`): Mail simulator reference
+    "PO… / RT…" (`inbound.find_po_reference`), same sender / bank / PDF rules as quotes; Chat step p2p_po_date_read
+    (light model, Q12); evidence `check.dates_in()` / `check_po_date()` (Q6: written calendar dates only, dd/mm,
+    no year = next one after the PO date). On/before Deliver by -> confirmed; later -> stored, Deliver by unchanged,
+    agent note + email; no/unclear date -> one vendor email (agent CC); injection -> needs_review. Agent
+    POST /tickets/{n}/po/delivery-date {date, reason} (Q5, assigned agent). Requester note "Your order for RT… is
+    expected by <date>; it may take up to <grace> more days. Thank you for your patience." (Q3; 0 grace days ->
+    left out, Q4). PO timers 24 h vendor reminder / 48 h agent alert (Q2, hours / TIME_SCALE; settings
+    PO_DATE_REMINDER_HOURS, PO_DATE_AGENT_HOURS), stopped by a date or a closed ticket.
+  - Fresh RFQ (`app/supervisor/fresh_rfq.py`, Q7/Q9/Q13): raise_po() with an expired quote -> old selection
+    superseded, RFQ round n+1 (mapped vendors; sourcing: the same vendor), agent note + email, requester note "We are
+    getting fresh prices for RT…; you will get an update."; then finalise / budget / 10% against the approved amount.
+    Old holds (e.g. RT0002540) via the p0011 timer.
+  - Sourcing option A (Q1): Vendor found (needs a quote email) -> RFQ to that one vendor (purpose sourcing, min 1) ->
+    quote read -> assigned agent finalises (no budget / 10% yet) -> `sourcing.quote_ready()` (selection
+    awaiting_approval, requester confirms the QUOTED cost, 3 days) -> partner approves -> PO at once. Decline or no
+    quote by 48 h -> `sourcing.back_to_procurement()` (Q14; note and email name the vendor). Old-flow approved
+    tickets: RFQ on approval, or POST /tickets/{n}/sourcing/request-quote (assigned agent). `rfq.OrderedItem` /
+    `ordered_item()` / `label()` let RFQ, quote and finalise code handle items that are not in the catalogue.
+  - Fixes: 6a/6b were a tab running an old bundle -> reload bar (`components/UpdateBar.jsx`, `lib/version.js`,
+    Vite writes dist/version.json) and `h4 .pill` keeps its case; 6c penalty "e.g." hints and empty boxes; 6d one
+    ask after a wrong code (P2P's "Please check the ... code.").
+  - Frontend: PO panel vendor's date + Set delivery date; RFQ panel "Request the vendor's quote"; Mail simulator
+    accepts PO references and shows outgoing attachments; RFQ header shows the purpose.
+  - Test fix: test_terms_agents counts only its own outbox events (the dev DB may hold committed ones).
+  - docker_up.ps1 (owner decision 28 Nov): build -> stop p2p_worker and p2p -> `compose run --rm -T migrate`
+    (exit code checked; on failure p2p stays stopped) -> `up -d --no-build`. An old worker never runs against new
+    migrations again (it had cancelled the fresh_rfq timer of RT0002540). Test in docker\tests.
+
 ## P2P open items for later batches
 - Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).
-- P2.5 (stage 8 part 2): read the vendor's delivery-date reply (reference "PO… / RT…" in the subject), the
-  expected-date customer note to the requester, the PO reminders (2 working days, vendor then agent), and the
-  automatic fresh RFQ when the chosen quote expires before the PO (section 6; P2.4 holds with quote_expired).
-- P2.5: POs for sourcing RTs (non_catalogue, approved, "waits for the purchase order"): after procurement's
-  "Vendor found", send a normal RFQ to that vendor so GST %, payment terms and validity come through the quote flow.
+- Fresh RFQ "the agent can stop it" (section 6; owner decision Q8, 28 Nov): what happens after a stop is open.
 - PO amendments (po_versions) come later; one PO per ticket today.
 - P2.3 follow-ups: round-2 rejection: allow the agent to pick another quote instead of closing the ticket (owner
   to decide later).

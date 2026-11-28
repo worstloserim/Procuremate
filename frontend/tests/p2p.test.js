@@ -365,3 +365,64 @@ test("PO dates, penalty line, PDF path and file name", () => {
   assert.equal(poPdfPath("RT0000012"), "/tickets/RT0000012/po/pdf");
   assert.equal(poFileName("PO/2026-27/00001"), "PO-2026-27-00001.pdf");
 });
+
+// ---------------------------------------------------------------- Batch P2.5
+import {
+  SELECTION_STATUSES, canReplyTo, canRequestQuote, canSetDeliveryDate, deliveryDateLabel, deliveryDateProblem,
+  deliveryDateTone, poReference, replyReference,
+} from "../src/lib/p2p.js";
+
+test("every selection status has a readable label (a raw status never shows, fix 6a)", () => {
+  for (const status of SELECTION_STATUSES) {
+    const label = selectionLabel(status, "Asha");
+    assert.notEqual(label, status);
+    assert.notEqual(label.toUpperCase(), label, status);
+  }
+  for (const status of ["po_on_hold", "po_raised", "superseded", "awaiting_approval", "ready_for_po"]) {
+    assert.ok(SELECTION_STATUSES.includes(status), status);
+  }
+  assert.equal(selectionLabel("po_on_hold", "Asha"), "Finalised, PO on hold");   // the same for every agent
+});
+
+test("PO references are read like P2P does, and RFQ references are not PO references", () => {
+  assert.equal(poReference("Purchase order PO/2026-27/00001 / RT0000012"), "PO/2026-27/00001 / RT0000012");
+  assert.equal(poReference("PO-7 / rt0000012"), "PO-7 / RT0000012");
+  assert.equal(poReference("RT0000012 / V0003"), "");
+  assert.equal(replyReference("RFQ RT0000012 / V0003: laptop"), "RT0000012 / V0003");
+  assert.equal(replyReference("Purchase order PO/2026-27/00001 / RT0000012"), "PO/2026-27/00001 / RT0000012");
+  const ok = { reference: "PO/2026-27/00001 / RT0000012", from_address: "sales@vendor.example", text: "5 Dec" };
+  assert.equal(vendorReplyProblem(ok, null), null);
+  assert.equal(canReplyTo({ direction: "out", kind: "po_sent" }), true);
+  assert.equal(canReplyTo({ direction: "out", kind: "rfq" }), true);
+  assert.equal(canReplyTo({ direction: "in", kind: "po_reply" }), false);
+});
+
+test("the vendor's delivery date on the PO panel", () => {
+  const po = { state: "raised", delivery_date_status: "confirmed", vendor_delivery_date: "2026-12-05", date_set_by: "bot" };
+  assert.equal(deliveryDateLabel(po), "Confirmed by the vendor: 05 Dec 2026");
+  assert.equal(deliveryDateTone(po), "ok");
+  assert.equal(deliveryDateLabel({ ...po, delivery_date_status: "later", date_set_by: "u1" }),
+    "Vendor's date is LATER than Deliver by: 05 Dec 2026 (set by the finance agent)");
+  assert.equal(deliveryDateTone({ ...po, delivery_date_status: "later" }), "bad");
+  assert.equal(deliveryDateLabel({ state: "raised", delivery_date_status: "waiting" }), "Waiting for the vendor's date");
+  assert.equal(deliveryDateLabel({ state: "on_hold" }), null);
+});
+
+test("Set delivery date: assigned agent only, a date on or after the PO date and a reason", () => {
+  const t = { assigned_agent_id: "a1", po: { state: "raised", can_set_date: true } };
+  assert.equal(canSetDeliveryDate(t, "a1"), true);
+  assert.equal(canSetDeliveryDate(t, "a2"), false);                 // others see the panel, without the form
+  assert.match(deliveryDateProblem("", "phone", "2026-11-28"), /Pick the date/);
+  assert.match(deliveryDateProblem("2026-11-27", "phone", "2026-11-28"), /on or after the PO date/);
+  assert.match(deliveryDateProblem("2026-12-05", " ", "2026-11-28"), /reason/);
+  assert.equal(deliveryDateProblem("2026-12-05", "confirmed by phone", "2026-11-28"), null);
+});
+
+test("Request the vendor's quote: an approved old-flow sourcing ticket, assigned agent only", () => {
+  const t = { assigned_agent_id: "a1", source: "non_catalogue", status: "in_progress", rfq: null };
+  assert.equal(canRequestQuote(t, "a1"), true);
+  assert.equal(canRequestQuote(t, "a2"), false);
+  assert.equal(canRequestQuote({ ...t, rfq: { round: 1 } }, "a1"), false);
+  assert.equal(rfqHeader({ round: 2, purpose: "fresh_quotes", vendors_asked: 3, min_quotes: 3, received: 0 }),
+    "RFQ round 2 (fresh quotes) · 3 of 3 vendors asked · 0 quotes received");
+});

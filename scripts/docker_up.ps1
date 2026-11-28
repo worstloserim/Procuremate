@@ -83,7 +83,26 @@ Ok "ports are free"
 
 # ---------- 2. Build and start ----------
 Write-Host "`n2. Start ($Profile)" -ForegroundColor Cyan
-$upArgs = @("up", "-d"); if (-not $NoBuild) { $upArgs += "--build" }
+# Build first, so the services below are down only for the migration itself
+if (-not $NoBuild) {
+    Compose @profileArgs build
+    if ($LASTEXITCODE -ne 0) { Bad "docker compose build failed (see the messages above)."; exit 1 }
+}
+
+# Migrations never run while an OLD p2p or p2p_worker is running (P2.5, owner decision 28 Nov): old code does not
+# know new timer kinds and cancels them (seen: the fresh_rfq timer of RT0002540). So: stop both (no data change),
+# run migrate on its own and wait for it, and start them again only after migrate finished OK.
+Compose stop p2p_worker p2p
+if ($LASTEXITCODE -ne 0) { Bad "could not stop p2p and p2p_worker. Logs: docker compose logs p2p"; exit 1 }
+Ok "p2p and p2p_worker stopped for the migration"
+Compose @profileArgs run --rm -T migrate
+if ($LASTEXITCODE -ne 0) {
+    Bad "migrate failed; p2p and p2p_worker stay stopped. Logs: docker compose logs migrate"
+    exit 1
+}
+Ok "migrate finished OK"
+
+$upArgs = @("up", "-d", "--no-build")       # the images were built above (or -NoBuild)
 Compose @profileArgs @upArgs
 if ($LASTEXITCODE -ne 0) {
     Bad "docker compose up failed. Logs: docker compose logs migrate   (or identity, knowledge ...)"

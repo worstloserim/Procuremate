@@ -15,14 +15,16 @@ Batch P2.1, owner decisions 27 Nov). Plain rules, no AI: the emails are fixed te
                  (n of m), can we go ahead?" and a work note. P2.2: n counts the real replies (rfq_vendors
                  replied); vendors that declined are named separately.
 
-Items that are not in the catalogue (P1.7 sourcing RTs) never get an RFQ: procurement already gave the vendor and
-the cost, so they wait for the purchase order (owner decision 27 Nov; approval.decide()).
+P2.5 (owner decisions 28 Nov): items that are not in the catalogue (P1.7 sourcing RTs) get an RFQ to the ONE vendor
+procurement found (purpose sourcing, min 1), so GST %, payment terms and validity come through the quote flow; a
+chosen quote that expired before the PO gets a fresh RFQ round (purpose fresh_quotes, app/supervisor/fresh_rfq.py).
 
 Lock order: rfq row -> reminder row -> ticket row (as approval.py and sourcing.py). Nothing here commits.
 Audit events and logs hold vendor codes and counts, never an email or an address.
 """
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -93,14 +95,36 @@ async def _agent(identity: IdentityClient, ticket: Ticket) -> dict | None:
     return ref if ref and ref.get("email") else None
 
 
-async def _line(session: AsyncSession, req: Requisition) -> tuple[RequisitionLine, Item]:
+@dataclass(frozen=True)
+class OrderedItem:
+    """What is bought when it is not a catalogue item (P1.7 sourcing): the requester's own item name. It has the
+    same fields the RFQ, quote and finalise code read from a catalogue Item (P2.5)."""
+    name: str
+    unit: str = "each"
+    item_code: str | None = None
+    description: str | None = None
+    id: uuid.UUID | None = None
+
+
+async def ordered_item(session: AsyncSession, line: RequisitionLine) -> Item | OrderedItem:
+    if line.item_id is not None:
+        return await session.get(Item, line.item_id)
+    return OrderedItem(name=line.item_name or "item")
+
+
+def label(item: Item | OrderedItem) -> str:
+    """'Laptop Dell 5440 (IT001)' or 'Ergonomic chair' (not in the catalogue)."""
+    return f"{item.name} ({item.item_code})" if item.item_code else item.name
+
+
+async def _line(session: AsyncSession, req: Requisition) -> tuple[RequisitionLine, Item | OrderedItem]:
     line = await session.scalar(select(RequisitionLine).where(RequisitionLine.requisition_id == req.id,
                                                               RequisitionLine.line_no == 1))
-    return line, await session.get(Item, line.item_id)
+    return line, await ordered_item(session, line)
 
 
-def _what(line: RequisitionLine, item: Item) -> str:
-    return f"{APPROVAL._qty(line.quantity)} {item.unit} {item.name} ({item.item_code})"
+def _what(line: RequisitionLine, item: Item | OrderedItem) -> str:
+    return f"{APPROVAL._qty(line.quantity)} {item.unit} {label(item)}"
 
 
 # ---------------------------------------------------------------- emails (fixed templates)
@@ -115,7 +139,7 @@ def rfq_email(*, ticket: Ticket, vendor: Vendor, line: RequisitionLine, item: It
         f"Please send us your latest quotation for the item below within {quote_hours} hours, by {shown(due_at)}.",
         "",
         f"RFQ reference: {ref} (please keep it in the subject of your reply)",
-        f"Item: {item.name} ({item.item_code})",
+        f"Item: {label(item)}",
         *([f"Description: {item.description}"] if item.description else []),
         *([f"Specification: {line.specification}"] if line.specification else []),
         f"Quantity: {APPROVAL._qty(line.quantity)} {item.unit}",
@@ -160,16 +184,23 @@ async def _schedule(session: AsyncSession, rfq: Rfq, ticket: Ticket, kind: str, 
 
 
 async def send_rfqs(session: AsyncSession, identity: IdentityClient, ticket: Ticket, req: Requisition, *,
-                    round_no: int = 1, now: datetime | None = None, settings: Settings | None = None) -> Rfq:
-    """The RFQ of this ticket and round; the same round again returns the saved one (rule 12)."""
+                    round_no: int = 1, now: datetime | None = None, settings: Settings | None = None,
+                    vendors: list[Vendor] | None = None, purpose: str = "quotes",
+                    min_quotes: int | None = None) -> Rfq:
+    """The RFQ of this ticket and round; the same round again returns the saved one (rule 12).
+    P2.5: vendors= the vendors to ask (default: the active vendors mapped to the catalogue item); purpose
+    quotes | fresh_quotes (round 2+, the chosen quote expired) | sourcing (the one vendor procurement found,
+    min_quotes 1, so no "fewer than 3" alert)."""
     existing = await session.scalar(select(Rfq).where(Rfq.ticket_id == ticket.id, Rfq.round == round_no))
     if existing is not None:
         return existing
     settings, now = settings or get_settings(), now or _now()
     line, item = await _line(session, req)
-    if item is None:
-        raise ValueError("an RFQ needs a catalogue item")
-    vendors = await mapped_vendors(session, item.id)
+    if vendors is None:
+        if item.id is None:
+            raise ValueError("an RFQ without a catalogue item needs its vendors")
+        vendors = await mapped_vendors(session, item.id)
+    minimum = min_quotes or settings.min_quotes
     agent = await _agent(identity, ticket)
     city = await delivery_city(session, req)
     hour, quote_hours = hour_length(settings), settings.rfq_quote_hours
@@ -178,7 +209,8 @@ async def send_rfqs(session: AsyncSession, identity: IdentityClient, ticket: Tic
     skipped = [v for v in vendors if not v.quote_email]
 
     rfq = Rfq(ticket_id=ticket.id, requisition_id=req.id, round=round_no, status="open", sent_at=now,
-              due_at=due_at, vendors_mapped=len(vendors), vendors_asked=len(asked), min_quotes=settings.min_quotes)
+              due_at=due_at, vendors_mapped=len(vendors), vendors_asked=len(asked), min_quotes=minimum,
+              purpose=purpose)
     session.add(rfq)
     await session.flush()
     for vendor in asked:          # one separate email per vendor (section 12)
@@ -196,15 +228,15 @@ async def send_rfqs(session: AsyncSession, identity: IdentityClient, ticket: Tic
         await _schedule(session, rfq, ticket, "rfq_agent_check", due_at)
         await _schedule(session, rfq, ticket, "rfq_finalise_due", now + settings.rfq_finalise_hours * hour)   # P2.3
 
-    below = len(asked) < settings.min_quotes
-    await T.add_note(session, ticket, "work", _work_note(asked, skipped, agent, below, due_at, settings, ticket),
+    below = len(asked) < minimum
+    await T.add_note(session, ticket, "work", _work_note(asked, skipped, agent, below, due_at, minimum, ticket),
                      author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
     if (below or skipped) and agent:
-        await _alert_agent(session, ticket, line, item, asked, skipped, agent, settings)
+        await _alert_agent(session, ticket, line, item, asked, skipped, agent, minimum)
     publish(session, "p2p.rfq_sent", ticket_number=ticket.ticket_number, rfq_id=str(rfq.id), round=round_no,
-            item_code=item.item_code, vendor_codes=[v.vendor_code for v in asked],
+            purpose=purpose, item_code=item.item_code, vendor_codes=[v.vendor_code for v in asked],
             not_sent_vendor_codes=[v.vendor_code for v in skipped], vendors_mapped=len(vendors),
-            vendors_asked=len(asked), min_quotes=settings.min_quotes, below_minimum=below,
+            vendors_asked=len(asked), min_quotes=minimum, below_minimum=below,
             agent_in_cc=agent is not None, due_at=due_at.isoformat())
     log.info("rfq_sent", extra={"ticket": ticket.ticket_number, "vendors_asked": len(asked),
                                 "vendors_mapped": len(vendors), "below_minimum": below})
@@ -213,7 +245,7 @@ async def send_rfqs(session: AsyncSession, identity: IdentityClient, ticket: Tic
 
 
 def _work_note(asked: list[Vendor], skipped: list[Vendor], agent: dict | None, below: bool, due_at: datetime,
-               settings: Settings, ticket: Ticket) -> str:
+               minimum: int, ticket: Ticket) -> str:
     if asked:
         parts = [f"RFQ sent to {len(asked)} vendor{'s' if len(asked) != 1 else ''} "
                  f"({', '.join(_vendor_text(v) for v in asked)}), each in a separate email"
@@ -221,7 +253,7 @@ def _work_note(asked: list[Vendor], skipped: list[Vendor], agent: dict | None, b
     else:
         parts = ["No RFQ could be sent: no active vendor with a quote email is mapped to this item."]
     if below:
-        parts.append(f"Only {len(asked)} of the minimum {settings.min_quotes} vendors were asked: add vendors in "
+        parts.append(f"Only {len(asked)} of the minimum {minimum} vendors were asked: add vendors in "
                      "Data admin > Vendors and Vendor-items, or go ahead with fewer quotes.")
     if skipped:
         parts.append("Not sent (no quote email in master data): "
@@ -231,18 +263,18 @@ def _work_note(asked: list[Vendor], skipped: list[Vendor], agent: dict | None, b
     return " ".join(parts)
 
 
-async def _alert_agent(session: AsyncSession, ticket: Ticket, line: RequisitionLine, item: Item,
-                       asked: list[Vendor], skipped: list[Vendor], agent: dict, settings: Settings) -> None:
+async def _alert_agent(session: AsyncSession, ticket: Ticket, line: RequisitionLine, item: Item | OrderedItem,
+                       asked: list[Vendor], skipped: list[Vendor], agent: dict, minimum: int) -> None:
     """Section 6: fewer than 3 vendors mapped -> alert the agent; the agent goes ahead with fewer or adds vendors."""
     lines = [f"The RFQ for {ticket.ticket_number} ({_what(line, item)}) went to {len(asked)} vendor"
-             f"{'s' if len(asked) != 1 else ''}; the minimum is {settings.min_quotes}.", ""]
+             f"{'s' if len(asked) != 1 else ''}; the minimum is {minimum}.", ""]
     lines.append("Asked: " + (", ".join(_vendor_text(v) for v in asked) if asked else "nobody"))
     if skipped:
         lines.append("Not sent, no quote email in master data: " + ", ".join(_vendor_text(v) for v in skipped))
     lines += ["", "Please add vendors and their item mapping in FinanceFlow > Data admin, or go ahead with fewer "
                   "quotes. Your decision is noted on the ticket as a work note."]
     await MAIL.send(session, kind="rfq_agent_alert", to=[agent],
-                    subject=f"RFQ {ticket.ticket_number}: only {len(asked)} of {settings.min_quotes} vendors asked",
+                    subject=f"RFQ {ticket.ticket_number}: only {len(asked)} of {minimum} vendors asked",
                     body="\n".join(lines), ticket=ticket)
 
 

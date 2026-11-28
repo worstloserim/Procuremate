@@ -174,9 +174,10 @@ const VENDOR_ITEMS = {
 
 // ---------------------------------------------------------------- P1.3c: penalty terms, finance agents
 const PENALTY_FIELDS = [
-  { name: "penalty_pct_per_day", label: "Penalty per day late (% of PO value)", required: true, inputMode: "decimal", placeholder: "0.5" },
-  { name: "max_penalty_pct", label: "Maximum penalty (% of PO value)", required: true, inputMode: "decimal", placeholder: "10" },
-  { name: "grace_days", label: "Grace days", type: "number", placeholder: "0" },
+  // P2.5 fix 6c: "e.g." hints, so an empty box never looks like a saved value
+  { name: "penalty_pct_per_day", label: "Penalty per day late (% of PO value)", required: true, inputMode: "decimal", placeholder: "e.g. 0.5" },
+  { name: "max_penalty_pct", label: "Maximum penalty (% of PO value)", required: true, inputMode: "decimal", placeholder: "e.g. 10" },
+  { name: "grace_days", label: "Grace days", type: "number", placeholder: "e.g. 2" },
 ];
 const pct = (v) => `${v}%`;
 
@@ -658,7 +659,7 @@ function TextField({ label, value, onChange, required, wide, ...rest }) {
 const loadDefaultTerms = async () => {
   const d = (await call("p2p", "/master/penalty-terms")).default;
   return { values: { penalty_pct_per_day: d?.penalty_pct_per_day ?? "", max_penalty_pct: d?.max_penalty_pct ?? "",
-    grace_days: d?.grace_days ?? 0 }, extra: { exists: Boolean(d) } };
+    grace_days: d?.grace_days ?? "" }, extra: { exists: Boolean(d) } };   // 6c: empty until saved (blank = 0)
 };
 const saveDefaultTerms = async (v) => {
   const r = await call("p2p", "/master/penalty-terms/default", { method: "PUT", json: v });

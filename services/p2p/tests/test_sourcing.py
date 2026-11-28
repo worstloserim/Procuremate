@@ -8,13 +8,16 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select, update
 
-from app.models import (DecisionTrace, EmailMessage, PartnerApproval, Reminder, Requisition, Sourcing, Ticket,
-                        TicketNote)
+from app.models import (DecisionTrace, EmailMessage, PartnerApproval, Reminder, Requisition, Rfq, Selection,
+                        Sourcing, Ticket, TicketNote)
 from app.supervisor import approval as A
+from app.supervisor import finalise as FIN
 from app.supervisor import purchase as P
 from app.supervisor import sourcing as SRC
+from app.tools import check as CHECK
 from app.tools.errors import PurchaseError
 from tests.purchase_data import TOMORROW, events, make_agent, make_vendor, make_world, only_these_agents
+from tests.quote_data import DECLINED, FakeChat, declined_text, now_plus, reader, reply
 
 SPEC = "Mesh back, adjustable arms, call 9876543210 for colour"
 
@@ -76,11 +79,35 @@ async def refused(call) -> PurchaseError:
     return error.value
 
 
-async def found(session, w, ticket, *, price="4500", lead=10, **extra):
+async def found(session, w, ticket, *, price="4500", lead=10, identity=None, **extra):
+    """Procurement's Vendor found. P2.5 (option A): the vendor needs a quote email; it is asked for a quote."""
     vendor = await make_vendor(session, w.item, 1000)
+    vendor.quote_email = f"quotes.{vendor.vendor_code.lower()}@vendor.example"
+    await session.flush()
     return vendor, await SRC.vendor_found(session, w.buyer, ticket.ticket_number,
                                           {"vendor_code": vendor.vendor_code, "unit_price": price,
-                                           "lead_time_days": lead, **extra})
+                                           "lead_time_days": lead, **extra}, identity=identity)
+
+
+def vendor_quote(unit: int, *, gst: int = 18, delivery: int = 10, qty: int = 3) -> tuple[str, dict]:
+    total = CHECK._money(Decimal(unit) * qty * (1 + Decimal(gst) / 100))
+    text = (f"Unit price Rs. {unit}, GST {gst}%, total Rs. {CHECK.plain(total)}, delivery {delivery} days, "
+            "valid 30 days, payment 30 days after invoice")
+    return text, {"declined": False, "unit_price": unit, "gst_percent": gst, "total": str(total),
+                  "delivery_days": delivery, "validity_days": 30, "payment_terms": "30 days after invoice",
+                  "currency": "INR"}
+
+
+async def quoted(session, identity, w, ticket, *, unit=4500, gst=18, delivery=10, price="4500"):
+    """Option A steps 1-4: Vendor found -> the vendor quotes -> the assigned agent finalises -> the requester is
+    asked to confirm the quoted cost."""
+    vendor, _ = await found(session, w, ticket, price=price, identity=identity)
+    text, facts = vendor_quote(unit, gst=gst, delivery=delivery)
+    result = await reply(session, w, ticket, vendor, text)
+    await A.run_due(session, now=now_plus(), identity=identity, quote_reader=reader(FakeChat(facts)))
+    done = await FIN.finalise(session, identity, w.agent, ticket.ticket_number, uuid.UUID(result["quote_id"]), None)
+    assert done["action"] == "awaiting_approval", done
+    return vendor
 
 
 # ---------------------------------------------------------------- raise
@@ -219,16 +246,41 @@ async def test_vendor_found_shows_the_cost_and_waits_for_the_requester(session, 
                                            {"vendor_code": inactive.vendor_code, "unit_price": "10",
                                             "lead_time_days": 3}))
     assert error.code == "vendor_not_active"
-    vendor, answer = await found(session, w, ticket, price="4500.50", lead=10, item_code=w.item.item_code)
-    assert answer["status"] == "awaiting_requester_confirmation"
-    assert s.total == Decimal("13501.50") and s.item_id == w.item.id and s.vendor_id == vendor.id
-    assert answer["sourcing"]["vendor_code"] == vendor.vendor_code
+    no_email = await make_vendor(session, w.item, 1000)                   # P2.5: it must be asked for a quote
+    error = await refused(SRC.vendor_found(session, w.buyer, ticket.ticket_number,
+                                           {"vendor_code": no_email.vendor_code, "unit_price": "10",
+                                            "lead_time_days": 3}, identity=identity))
+    assert error.code == "vendor_no_quote_email"
+
+    # step 1-2: Vendor found -> an RFQ to that ONE vendor; the requester is told, nothing to confirm yet
+    vendor, answer = await found(session, w, ticket, price="4500.50", lead=10, item_code=w.item.item_code,
+                                 identity=identity)
+    assert answer["status"] == "awaiting_procurement" and s.status == "quote_requested"
+    assert s.item_id == w.item.id and s.vendor_id == vendor.id
+    rfq_mail = await mails(session, ticket, "rfq")
+    assert len(rfq_mail) == 1 and rfq_mail[0].to_addresses == [vendor.quote_email]
+    assert "Ergonomic chair" in rfq_mail[0].body and f"{ticket.ticket_number} / {vendor.vendor_code}" in \
+        rfq_mail[0].subject
+    assert answer["rfq"]["vendors_asked"] == 1 and answer["rfq"]["min_quotes"] == 1
+    assert not await mails(session, ticket, "rfq_agent_alert")             # no "fewer than 3" alert
     note = (await notes(session, ticket, "customer"))[-1].body
-    assert "₹13,501.50" in note and "GST extra" in note and "10 days" in note and "closes on day 3" in note
-    assert await due(session, s) == [("confirm_reminder", 1), ("confirm_reminder", 2), ("confirm_expiry", 1)]
-    assert s.confirm_expires_at - s.found_at == timedelta(days=3)
+    assert "asked them for a formal quote" in note and "₹" not in note
+    assert await due(session, s) == []                                    # no confirm timers yet
     trace = await session.get(DecisionTrace, s.trace_id)
     assert trace.kind == "sourcing_result" and trace.resolution["vendor_code"] == vendor.vendor_code
+
+    # step 3-4: the vendor quotes (GST, payment terms, validity), the agent finalises -> the requester confirms
+    text, facts = vendor_quote(4600, gst=18, delivery=12)
+    result = await reply(session, w, ticket, vendor, text)
+    await A.run_due(session, now=now_plus(), identity=identity, quote_reader=reader(FakeChat(facts)))
+    done = await FIN.finalise(session, identity, w.agent, ticket.ticket_number, uuid.UUID(result["quote_id"]), None)
+    assert done["action"] == "awaiting_approval" and done["ticket_status"] == "awaiting_requester_confirmation"
+    await session.refresh(s)
+    assert s.status == "vendor_found" and s.total == Decimal("13800.00") and s.lead_time_days == 12
+    note = (await notes(session, ticket, "customer"))[-1].body
+    assert "₹13,800 excluding GST" in note and "₹16,284 including ₹2,484 GST" in note and "12 days" in note
+    assert "closes on day 3" in note and vendor.name not in note
+    assert await due(session, s) == [("confirm_reminder", 1), ("confirm_reminder", 2), ("confirm_expiry", 1)]
     assert await A.latest_approval(session, ticket) is None
 
 
@@ -236,15 +288,15 @@ async def test_vendor_found_shows_the_cost_and_waits_for_the_requester(session, 
 async def test_requester_confirms_then_the_partner_approves_the_final_quote(session, identity, world):
     w = world
     ticket, s = await raise_sourcing(session, identity, w)
-    await found(session, w, ticket)
+    await quoted(session, identity, w, ticket, unit=4500)
     answer = await SRC.confirm_cost(session, identity, w.employee, ticket.ticket_number)
     assert answer["action"] == "confirmed" and answer["status"] == "awaiting_partner_approval"
     approval = await A.latest_approval(session, ticket)
-    assert approval.amount == Decimal("13500.00") and approval.amount_basis == "final_quote"
+    assert approval.amount == Decimal("13500.00") and approval.amount_basis == "final_quote"   # the QUOTED cost
     mail = (await mails(session, ticket, "approval_request"))[0]
     assert "Final quoted cost: ₹13,500" in mail.body and "Ergonomic chair (not in the catalogue)" in mail.body
-    assert all(kind.startswith("approval") for kind, _ in [(r.kind, 0) for r in (await session.scalars(
-        select(Reminder).where(Reminder.ticket_id == ticket.id, Reminder.status == "due"))).all()])
+    assert all(r.kind.startswith("approval") or r.kind == "quote_validity" for r in (await session.scalars(
+        select(Reminder).where(Reminder.ticket_id == ticket.id, Reminder.status == "due"))).all())
     again = await SRC.confirm_cost(session, identity, w.employee, ticket.ticket_number)
     assert again["action"] == "unchanged"
     decided = await A.decide(session, identity, w.partner, ticket.ticket_number, A.APPROVE)
@@ -255,7 +307,7 @@ async def test_requester_confirms_then_the_partner_approves_the_final_quote(sess
 async def test_budget_short_at_confirmation_keeps_the_ticket_waiting(session, identity, world):
     w = world
     ticket, s = await raise_sourcing(session, identity, w)
-    await found(session, w, ticket, price="900000")            # 3 x 9 lakh > the 10 lakh budget
+    await quoted(session, identity, w, ticket, unit=900000)    # 3 x 9 lakh > the 10 lakh budget
     error = await refused(SRC.confirm_cost(session, identity, w.employee, ticket.ticket_number))
     assert error.status == 409 and error.code == "budget_short" and error.keep
     assert ticket.status == "awaiting_requester_confirmation" and s.status == "vendor_found"
@@ -268,8 +320,11 @@ async def test_budget_short_at_confirmation_keeps_the_ticket_waiting(session, id
 async def test_cost_not_confirmed_in_3_days_closes(session, identity, world):
     w = world
     ticket, s = await raise_sourcing(session, identity, w)
-    await found(session, w, ticket)
-    t = s.found_at
+    await quoted(session, identity, w, ticket)
+    await session.refresh(s)
+    t = s.confirm_expires_at - timedelta(days=3)                 # the 3 days start when the quote is finalised
+    await session.execute(update(Reminder).where(Reminder.ticket_id == ticket.id, Reminder.kind.like("rfq%"),
+                                                 Reminder.status == "due").values(status="cancelled"))
     assert await A.run_due(session, now=t + timedelta(days=1, seconds=1), identity=identity) == 1
     assert "please confirm it" in (await notes(session, ticket, "customer"))[-1].body.lower()
     assert await A.run_due(session, now=t + timedelta(days=3, seconds=1), identity=identity) == 2   # day 2 + expiry
@@ -299,12 +354,15 @@ async def test_cancel_while_awaiting_procurement_tells_procurement(session, iden
 async def test_cancel_after_vendor_found_but_not_after_confirmation(session, identity, world):
     w = world
     ticket, s = await raise_sourcing(session, identity, w)
-    await found(session, w, ticket)
+    await quoted(session, identity, w, ticket)
     assert (await SRC.cancel(session, identity, w.employee, ticket.ticket_number))["action"] == "cancelled"
     assert await due(session, s) == []
+    sel = await session.scalar(select(Selection).where(Selection.ticket_id == ticket.id)
+                               .execution_options(populate_existing=True))
+    assert sel.status == "closed"                                         # P2.5: the waiting selection closes
 
     other, s2 = await raise_sourcing(session, identity, w)
-    await found(session, w, other)
+    await quoted(session, identity, w, other)
     await SRC.confirm_cost(session, identity, w.employee, other.ticket_number)
     error = await refused(SRC.cancel(session, identity, w.employee, other.ticket_number))
     assert error.code == "cannot_cancel"
@@ -331,3 +389,93 @@ async def test_procurement_recipients_come_from_identity(session, identity, worl
 def test_reasons_end_with_a_full_stop():
     assert A.sentence("Budget is for Q4") == "Budget is for Q4."
     assert A.sentence("Why now?") == "Why now?" and A.sentence("Done. ") == "Done."
+
+
+# ---------------------------------------------------------------- P2.5: option A, back to procurement, old flow
+@pytest.mark.asyncio
+async def test_vendor_declines_so_the_ticket_goes_back_to_procurement(session, identity, world):
+    """Owner decision Q14 + addition: procurement is told WHICH vendor declined, and works the ticket again."""
+    w = world
+    ticket, s = await raise_sourcing(session, identity, w)
+    vendor, _ = await found(session, w, ticket, identity=identity)
+    await reply(session, w, ticket, vendor, declined_text(f"{ticket.ticket_number} / {vendor.vendor_code}"))
+    await A.run_due(session, now=now_plus(), identity=identity, quote_reader=reader(FakeChat(DECLINED)))
+    await session.refresh(s)
+    await session.refresh(ticket)
+    assert s.status == "open" and ticket.status == "awaiting_procurement"
+    rfq = await session.scalar(select(Rfq).where(Rfq.ticket_id == ticket.id).execution_options(populate_existing=True))
+    assert rfq.status == "closed" and rfq.purpose == "sourcing"
+    work = (await notes(session, ticket, "work"))[-1].body
+    assert f"{vendor.vendor_code} ({vendor.name}) declined to quote" in work and "Vendor found again" in work
+    told = await mails(session, ticket, "sourcing_back_to_procurement")
+    assert len(told) == 1 and told[0].to_user_ids == [w.buyer] and vendor.vendor_code in told[0].body
+    customer = (await notes(session, ticket, "customer"))[-1].body
+    assert "looking for another vendor" in customer and vendor.name not in customer
+    assert await due(session, s) == [("sourcing_check", 2)]                  # daily reminders start again
+    event = (await events(session, "p2p.sourcing_back_to_procurement", ticket_number=ticket.ticket_number))[0]
+    assert event["declined_vendor_codes"] == [vendor.vendor_code]
+    # procurement finds another vendor: a new RFQ round to that one
+    other, answer = await found(session, w, ticket, identity=identity)
+    assert answer["rfq"]["round"] == 2 and s.status == "quote_requested"
+
+
+@pytest.mark.asyncio
+async def test_vendor_never_quotes_so_after_48_hours_back_to_procurement(session, identity, world):
+    w = world
+    ticket, s = await raise_sourcing(session, identity, w)
+    vendor, _ = await found(session, w, ticket, identity=identity)
+    rfq = await session.scalar(select(Rfq).where(Rfq.ticket_id == ticket.id))
+    await A.run_due(session, now=rfq.sent_at + timedelta(hours=48, seconds=1), identity=identity)
+    await session.refresh(s)
+    assert s.status == "open"
+    assert f"{vendor.vendor_code} ({vendor.name}) did not send a quote" in (await notes(session, ticket, "work"))[-1].body
+
+
+@pytest.mark.asyncio
+async def test_full_option_a_flow_ends_with_the_purchase_order(session, identity, world, tmp_path, monkeypatch):
+    from app.filestore.object_store import LocalFolderStore
+    from app.models import PurchaseOrder
+    from app.supervisor import purchase_order as PO
+    from tests.po_data import set_default_terms, set_po_company
+    monkeypatch.setattr(PO, "get_store", lambda: LocalFolderStore(tmp_path))
+    await set_po_company(session, po_number_format=f"S{uuid.uuid4().hex[:5].upper()}/{{FY}}/{{SEQ:5}}")
+    await set_default_terms(session)
+    w = world
+    ticket, s = await raise_sourcing(session, identity, w)
+    await quoted(session, identity, w, ticket, unit=4500)
+    await SRC.confirm_cost(session, identity, w.employee, ticket.ticket_number)
+    await A.decide(session, identity, w.partner, ticket.ticket_number, A.APPROVE)
+    po = await session.scalar(select(PurchaseOrder).where(PurchaseOrder.ticket_id == ticket.id))
+    assert po is not None and po.amount_excl_gst == Decimal("13500.00") and po.total_incl_gst == Decimal("15930.00")
+    assert po.payment_terms == "30 days after invoice" and po.delivery_days == 10
+    sel = await session.scalar(select(Selection).where(Selection.ticket_id == ticket.id)
+                               .execution_options(populate_existing=True))
+    assert sel.status == "po_raised"
+    approvals = (await session.scalars(select(PartnerApproval).where(PartnerApproval.ticket_id == ticket.id))).all()
+    assert len(approvals) == 1                                               # no round 2: the real price was approved
+    customer = (await notes(session, ticket, "customer"))[-1].body
+    assert " is approved by " in customer and customer.endswith("The purchase order has been raised; please wait "
+                                                                "for delivery.")
+
+
+@pytest.mark.asyncio
+async def test_old_flow_ticket_approved_before_p2_5_asks_the_vendor_for_a_quote(session, identity, world):
+    """A sourcing ticket approved on procurement's price before P2.5 (sourcing confirmed, no RFQ): on approval now,
+    or with the agent's Request the vendor's quote, the vendor is asked for a formal quote."""
+    w = world
+    ticket, s = await raise_sourcing(session, identity, w)
+    vendor = await make_vendor(session, w.item, 1000)
+    vendor.quote_email = f"q.{vendor.vendor_code.lower()}@vendor.example"
+    # the old flow, written directly: vendor found, cost confirmed, approval sent
+    s.status, s.vendor_id, s.unit_price, s.total, s.lead_time_days = "confirmed", vendor.id, Decimal("4500"), \
+        Decimal("13500"), 10
+    req = await session.get(Requisition, s.requisition_id)
+    req.partner_id = w.project.partner_user_id
+    await session.flush()
+    await A.send_approval(session, identity, ticket, req, amount=Decimal("13500"), amount_basis="final_quote")
+    decided = await A.decide(session, identity, w.partner, ticket.ticket_number, A.APPROVE)
+    assert decided["ticket_status"] == "in_progress"
+    rfq = await session.scalar(select(Rfq).where(Rfq.ticket_id == ticket.id))
+    assert rfq is not None and rfq.purpose == "sourcing" and rfq.vendors_asked == 1
+    assert (await notes(session, ticket, "customer"))[-1].body.endswith(
+        "We have asked the vendor for a formal quote; you will get an update.")

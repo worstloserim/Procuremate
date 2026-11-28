@@ -38,6 +38,21 @@ def find_reference(text: str | None) -> tuple[str, str] | None:
     return (match.group(1).upper(), match.group(2).upper()) if match else None
 
 
+# P2.5: a reply to a PO email carries "PO/2026-27/00001 / RT0000012" (the PO number may itself hold slashes, so the
+# RT number after the LAST " / " is the ticket and everything before it is the PO number).
+PO_REFERENCE_RE = re.compile(r"^\s*(?:re:\s*)?(?:purchase\s+order\s+)?(\S.*?)\s*/\s*(RT\d{7})\s*$", re.IGNORECASE)
+
+
+def find_po_reference(text: str | None) -> tuple[str, str] | None:
+    """('PO/2026-27/00001', 'RT0000012') or None. An RFQ reference ('RT0000012 / V0003') is never a PO reference."""
+    if find_reference(text):
+        return None
+    match = PO_REFERENCE_RE.match(text or "")
+    if not match or not match.group(1).strip("/ "):
+        return None
+    return match.group(1).strip(), match.group(2).upper()
+
+
 def clean_text(text: str | None) -> str:
     """No NUL characters (PostgreSQL text cannot hold them), Windows line ends made plain."""
     return (text or "").replace("\x00", "").replace("\r\n", "\n").strip()

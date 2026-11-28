@@ -277,20 +277,20 @@ async def test_company_address_without_city_is_shared_with_the_po(session, ident
 
 
 @pytest.mark.asyncio
-async def test_sourcing_rt_gets_no_rfq_and_waits_for_the_po(session, identity, world):
+async def test_sourcing_rt_gets_an_rfq_to_the_one_vendor_found(session, identity, world):
+    """P2.5 (owner decision Q1, option A; replaces the P2.1 rule "sourcing RTs get no RFQ"): Vendor found sends an
+    RFQ to that ONE vendor, minimum 1, before any approval."""
     w = world
     w.buyer = identity.add_procurement(f"buyer{uuid.uuid4().hex[:6]}@company.com")
     ticket, s = await raise_sourcing(session, identity, w)
-    await found(session, w, ticket)
-    await SRC.confirm_cost(session, identity, w.employee, ticket.ticket_number)
-    await A.decide(session, identity, w.partner, ticket.ticket_number, A.APPROVE)
-    assert ticket.status == "in_progress" and await RFQ.latest_rfq(session, ticket) is None
-    assert "no RFQ. Waits for the purchase order" in (await notes(session, ticket, "work"))[-1].body
-    assert (await notes(session, ticket, "customer"))[-1].body.endswith(
-        ". The purchase order is raised next; you will get an update.")
-    assert await events(session, "p2p.rfq_not_needed", ticket_number=ticket.ticket_number)
-    assert await mails(session, ticket, "rfq") == []
-    assert (await V.ticket_detail(session, ticket))["rfq"] is None
+    vendor, _ = await found(session, w, ticket, identity=identity)
+    rfq = await RFQ.latest_rfq(session, ticket)
+    assert (rfq.purpose, rfq.round, rfq.vendors_asked, rfq.min_quotes) == ("sourcing", 1, 1, 1)
+    sent = await mails(session, ticket, "rfq")
+    assert len(sent) == 1 and sent[0].vendor_id == vendor.id and "Ergonomic chair" in sent[0].subject
+    assert "below_minimum" not in str((await V.ticket_detail(session, ticket))["rfq"]) or \
+        (await V.ticket_detail(session, ticket))["rfq"]["below_minimum"] is False
+    assert await A.latest_approval(session, ticket) is None
 
 
 @pytest.mark.asyncio

@@ -5,7 +5,7 @@
 
 Limits (owner decision B1):
   - X-Service-Key only (the shared INTERNAL_SERVICE_KEY). No user token: the P2P worker has none.
-  - step must be in ALLOWED_STEPS (only p2p_quote_read now); the step also picks the model tier.
+  - step must be in ALLOWED_STEPS (p2p_quote_read, P2.5: p2p_po_date_read); the step also picks the model tier.
   - at most LLM_JSON_MAX_CHARS characters of message text.
   - the answer must be one JSON object, otherwise 502.
   - the gateway blocks /internal (docker/nginx/default.conf), so only containers on the same network reach it.
@@ -32,7 +32,8 @@ log = logging.getLogger("chat.internal")
 router = APIRouter(prefix="/internal/llm", tags=["internal"])
 
 # step -> model tier. P2P_DESIGN section 10: the heavy model (120b) reads quotes and invoices.
-ALLOWED_STEPS = {"p2p_quote_read": "heavy"}
+# P2.5 (owner decision Q12, 28 Nov): the vendor's delivery date in a PO reply is one simple field -> light model.
+ALLOWED_STEPS = {"p2p_quote_read": "heavy", "p2p_po_date_read": "light"}
 SERVICE_ROLE = "service:p2p"   # llm_usage.role for these rows (no employee behind a worker call)
 
 

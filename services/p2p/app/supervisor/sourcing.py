@@ -30,7 +30,7 @@ from app.context.traces import record_trace
 from app.events.publisher import publish
 from app.masterdata import fields as F
 from app.masterdata import service as S
-from app.models import Project, Reminder, Requisition, RequisitionLine, Sourcing, Task, Ticket
+from app.models import Project, QuoteField, Reminder, Requisition, RequisitionLine, Sourcing, Task, Ticket, Vendor
 from app.settings import Settings, get_settings
 from app.supervisor import approval as APPROVAL
 from app.supervisor import purchase as P
@@ -44,6 +44,7 @@ log = logging.getLogger("p2p.sourcing")
 
 KINDS = ("sourcing_check", "confirm_reminder", "confirm_expiry")
 OPEN, FOUND = "open", "vendor_found"
+QUOTE_REQUESTED = "quote_requested"     # P2.5: the vendor procurement found is asked for a formal quote
 MAX_WAIT_DAYS = 90
 MAX_LEAD_DAYS = 365
 CENT = Decimal("0.01")
@@ -327,10 +328,15 @@ VENDOR_FOUND = {
 
 
 async def vendor_found(session: AsyncSession, actor: uuid.UUID, number: str, raw: dict, *,
-                       now: datetime | None = None, settings: Settings | None = None) -> dict:
+                       identity: IdentityClient | None = None, now: datetime | None = None,
+                       settings: Settings | None = None) -> dict:
     """Owner decision Q1, 26 Nov: an ACTIVE vendor from master data; the catalogue item link is optional; nothing
-    is written to vendor_items. The requester gets the cost and confirms it (no partner approval before that)."""
+    is written to vendor_items.
+    P2.5 (owner decision Q1, 28 Nov, option A): the vendor is first asked for a formal quote (RFQ to this ONE
+    vendor), so GST %, payment terms and validity come through the quote flow. The requester confirms the QUOTED
+    cost after the agent finalises it (quote_ready), then the partner approves it, then the PO."""
     settings, now = settings or get_settings(), now or _now()
+    identity = identity or IdentityClient()
     values = _clean(VENDOR_FOUND, raw)
     if values["unit_price"] <= 0:
         raise PurchaseError(422, "invalid_fields", "Some fields are not valid.", details={"errors": [
@@ -339,6 +345,10 @@ async def vendor_found(session: AsyncSession, actor: uuid.UUID, number: str, raw
     if vendor is None or vendor.status != "active":
         raise PurchaseError(422, "vendor_not_active", f"Vendor {values['vendor_code']} is not an active vendor. "
                                                       "Add it in Data admin > Vendors first.")
+    if not vendor.quote_email:
+        raise PurchaseError(422, "vendor_no_quote_email", f"Vendor {vendor.vendor_code} has no quote email, so it "
+                                                          "cannot be asked for a quote. Add the quote email in "
+                                                          "Data admin > Vendors first.")
     item = None
     if values["item_code"]:
         item = await S.find_item(session, values["item_code"])
@@ -348,16 +358,10 @@ async def vendor_found(session: AsyncSession, actor: uuid.UUID, number: str, raw
     s, ticket, req, line = await _load(session, number)
     _must_be_open(s, ticket)
     total = (values["unit_price"] * line.quantity).quantize(CENT, rounding=ROUND_HALF_UP)
-    wait_days = settings.cost_confirm_wait_days
-    day = APPROVAL.day_length(settings)
-    s.status, s.vendor_id, s.item_id = FOUND, vendor.id, item.id if item else None
+    s.status, s.vendor_id, s.item_id = QUOTE_REQUESTED, vendor.id, item.id if item else None
     s.unit_price, s.total, s.lead_time_days = values["unit_price"], total, values["lead_time_days"]
     s.found_by, s.found_at, s.last_update_at = actor, now, now
-    s.confirm_expires_at = now + wait_days * day
     await _cancel_sourcing_reminders(session, s, now, "sourcing_check")
-    for d in range(1, wait_days):
-        await _schedule(session, s, "confirm_reminder", now + d * day)
-    await _schedule(session, s, "confirm_expiry", s.confirm_expires_at)
     trace = await record_trace(
         session, kind="sourcing_result", trigger="procurement",
         context={"ticket": ticket.ticket_number, "quantity": _qty(line.quantity)},
@@ -369,25 +373,127 @@ async def vendor_found(session: AsyncSession, actor: uuid.UUID, number: str, raw
         links=[("ticket", ticket.ticket_number), ("vendor", vendor.vendor_code)]
         + ([("item", item.item_code)] if item else []))
     s.trace_id = trace.id
-    await T.set_status(session, ticket, "awaiting_requester_confirmation", by=str(actor), by_type="person",
-                       reason="procurement found a vendor")
     await T.add_note(session, ticket, "work",
-                     f"Procurement: vendor found {vendor.vendor_code} ({vendor.name}), unit price "
+                     f"Procurement: vendor found {vendor.vendor_code} ({vendor.name}), indicated unit price "
                      f"{CHECK.inr(s.unit_price)} excl. GST, total {CHECK.inr(total)}, lead time {s.lead_time_days} "
                      "days." + (f" Catalogue item {item.item_code}." if item else "") +
-                     (f" {values['note']}" if values["note"] else ""), author_id=str(actor), author_type="person")
+                     (f" {values['note']}" if values["note"] else "") +
+                     " The vendor is asked for a formal quote (RFQ).", author_id=str(actor), author_type="person")
     await T.add_note(session, ticket, "customer",
-                     f"Procurement found a vendor for {ticket.ticket_number} ({_what(line)}): the cost is "
-                     f"{CHECK.inr(total)} ({CHECK.inr(s.unit_price)} each, GST extra) and usual delivery is "
-                     f"{s.lead_time_days} days after the order. Please confirm in the chat or on My requests to send "
-                     f"it for partner approval, or cancel. Without your confirmation the ticket closes on day "
-                     f"{wait_days}.", author_id=str(actor), author_type="person")
+                     f"Procurement found a vendor for {ticket.ticket_number} ({_what(line)}); we have asked them for "
+                     "a formal quote. You will be asked to confirm the cost.",
+                     author_id=str(actor), author_type="person")
     publish(session, "p2p.sourcing_vendor_found", ticket_number=ticket.ticket_number, by=str(actor),
             vendor_code=vendor.vendor_code, unit_price=str(s.unit_price), total=str(total),
-            lead_time_days=s.lead_time_days, item_code=item.item_code if item else None, trace_id=str(trace.id),
-            confirm_expires_at=s.confirm_expires_at.isoformat())
+            lead_time_days=s.lead_time_days, item_code=item.item_code if item else None, trace_id=str(trace.id))
     log.info("sourcing_vendor_found", extra={"ticket": ticket.ticket_number})
+    await _ask_for_quote(session, identity, s, ticket, req, vendor, now, settings)
     return await _answer(session, ticket, "vendor_found")
+
+
+async def _ask_for_quote(session: AsyncSession, identity: IdentityClient, s: Sourcing, ticket: Ticket,
+                         req: Requisition, vendor, now: datetime, settings: Settings):
+    """An RFQ to the ONE vendor procurement found (purpose sourcing, minimum 1, next round number)."""
+    from app.supervisor import rfq as RFQ
+    latest = await RFQ.latest_rfq(session, ticket)
+    rfq = await RFQ.send_rfqs(session, identity, ticket, req, round_no=(latest.round + 1) if latest else 1,
+                              now=now, settings=settings, vendors=[vendor], purpose="sourcing", min_quotes=1)
+    publish(session, "p2p.sourcing_quote_requested", ticket_number=ticket.ticket_number,
+            vendor_code=vendor.vendor_code, rfq_id=str(rfq.id), round=rfq.round)
+    log.info("sourcing_quote_requested", extra={"ticket": ticket.ticket_number})
+    return rfq
+
+
+async def quote_ready(session: AsyncSession, selection, ticket: Ticket, req: Requisition, now: datetime,
+                      settings: Settings) -> str:
+    """Option A step 4 (owner decision Q1, 28 Nov): the agent finalised the vendor's quote BEFORE any approval.
+    The requester gets the quoted cost (excl. GST, the GST, the delivery days) and 3 days to confirm it; the
+    selection waits (awaiting_approval) for the requester and then the partner. Budget and owner are checked at
+    confirm_cost, the budget again (locked) at the PO."""
+    s = await session.scalar(select(Sourcing).where(Sourcing.ticket_id == ticket.id)
+                             .with_for_update().execution_options(populate_existing=True))
+    line, _ = await P._line_item(session, req)
+    values = {f.field: f.value for f in (await session.scalars(
+        select(QuoteField).where(QuoteField.quote_id == selection.chosen_quote_id))).all()}
+    wait_days, day = settings.cost_confirm_wait_days, APPROVAL.day_length(settings)
+    gst = selection.amount_incl_gst - selection.amount_excl_gst
+    s.status, s.vendor_id = FOUND, selection.vendor_id
+    s.unit_price, s.total = Decimal(values["unit_price"]), selection.amount_excl_gst
+    s.lead_time_days, s.last_update_at = int(values["delivery_days"]), now
+    s.confirm_expires_at = now + wait_days * day
+    for d in range(1, wait_days):
+        await _schedule(session, s, "confirm_reminder", now + d * day)
+    await _schedule(session, s, "confirm_expiry", s.confirm_expires_at)
+    selection.status, selection.updated_at = "awaiting_approval", now
+    await T.set_status(session, ticket, "awaiting_requester_confirmation", by=T.BOT, by_type="bot",
+                       reason="the vendor's quote is finalised", on_behalf_of=req.requester_id)
+    await T.add_note(session, ticket, "customer",
+                     f"The vendor's quote for {ticket.ticket_number} ({_what(line)}) is in: the cost is "
+                     f"{CHECK.inr(s.total)} excluding GST ({CHECK.inr(selection.amount_incl_gst)} including "
+                     f"{CHECK.inr(gst)} GST), and delivery is {s.lead_time_days} days after the order. Please confirm "
+                     "in the chat or on My requests to send it for partner approval, or cancel. Without your "
+                     f"confirmation the ticket closes on day {wait_days}.",
+                     author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
+    publish(session, "p2p.sourcing_quote_ready", ticket_number=ticket.ticket_number,
+            amount_excl_gst=str(selection.amount_excl_gst), amount_incl_gst=str(selection.amount_incl_gst),
+            lead_time_days=s.lead_time_days, confirm_expires_at=s.confirm_expires_at.isoformat())
+    log.info("sourcing_quote_ready", extra={"ticket": ticket.ticket_number})
+    return "awaiting_approval"
+
+
+async def back_to_procurement(session: AsyncSession, identity: IdentityClient, rfq, ticket: Ticket, selection,
+                              *, declined: list, no_reply: list, now: datetime, settings: Settings) -> None:
+    """Owner decision Q14 (28 Nov): the vendor procurement found declined or did not quote -> the sourcing opens
+    again for procurement (daily reminders start again). Owner addition: the procurement note and email name the
+    vendor and what happened, so procurement does not pick the same vendor again without knowing."""
+    s = await session.scalar(select(Sourcing).where(Sourcing.ticket_id == ticket.id)
+                             .with_for_update().execution_options(populate_existing=True))
+    req = await session.get(Requisition, s.requisition_id)
+    line, _ = await P._line_item(session, req)
+    parts = ([f"{v.vendor_code} ({v.name}) declined to quote" for v in declined]
+             + [f"{v.vendor_code} ({v.name}) did not send a quote" for v in no_reply])
+    happened = "; ".join(parts) or "the vendor gave no usable quote"
+    rfq.status, rfq.closed_at = "closed", now
+    if selection is not None:
+        selection.status, selection.updated_at = "closed", now
+    cancelled = await APPROVAL.cancel_ticket_reminders(session, ticket, now)
+    s.status, s.last_update_at, s.last_check_at, s.agent_alerted_at = OPEN, now, now, None
+    await _schedule(session, s, "sourcing_check", now + settings.sourcing_reminder_every_days *
+                    APPROVAL.day_length(settings))
+    text = (f"Back to procurement: {happened}. Please find another vendor for {ticket.ticket_number} "
+            f"({_what(line)}) and use Vendor found again, or Not available.")
+    await T.add_note(session, ticket, "work", text, author_id=T.BOT, author_type="bot",
+                     on_behalf_of=ticket.requester_id)
+    await T.add_note(session, ticket, "customer",
+                     f"The vendor could not give a quote for {ticket.ticket_number}; procurement is looking for "
+                     "another vendor. You will be told.", author_id=T.BOT, author_type="bot",
+                     on_behalf_of=ticket.requester_id)
+    await _email_procurement(session, identity, ticket, kind="sourcing_back_to_procurement",
+                             subject=f"Sourcing again: {ticket.ticket_number} - {_what(line)}", body=text)
+    publish(session, "p2p.sourcing_back_to_procurement", ticket_number=ticket.ticket_number, rfq_id=str(rfq.id),
+            declined_vendor_codes=[v.vendor_code for v in declined],
+            no_reply_vendor_codes=[v.vendor_code for v in no_reply], cancelled_timers=cancelled)
+    log.info("sourcing_back_to_procurement", extra={"ticket": ticket.ticket_number})
+
+
+async def request_quote(session: AsyncSession, identity: IdentityClient, ticket: Ticket, req: Requisition, *,
+                        now: datetime, settings: Settings | None = None, by: str = T.BOT):
+    """Tickets from the old flow (approved on procurement's price before P2.5): an RFQ to the sourcing vendor.
+    Then finalise -> budget -> 10% rule against the APPROVED amount -> PO, as for catalogue items."""
+    settings = settings or get_settings()
+    s = await session.scalar(select(Sourcing).where(Sourcing.ticket_id == ticket.id))
+    if s is None or s.vendor_id is None:
+        raise PurchaseError(409, "no_sourcing_vendor", f"{ticket.ticket_number} has no vendor from procurement.")
+    vendor = await session.get(Vendor, s.vendor_id)
+    if vendor.status != "active" or not vendor.quote_email:
+        raise PurchaseError(409, "vendor_no_quote_email", f"Vendor {vendor.vendor_code} is inactive or has no quote "
+                                                          "email; fix it in Data admin > Vendors first.")
+    rfq = await _ask_for_quote(session, identity, s, ticket, req, vendor, now, settings)
+    await T.add_note(session, ticket, "work", f"The vendor {vendor.vendor_code} ({vendor.name}) is asked for a "
+                                              "formal quote; the PO follows the usual finalise, budget and 10% "
+                                              "rules.", author_id=by, author_type="bot" if by == T.BOT else "person",
+                     on_behalf_of=ticket.requester_id)
+    return rfq
 
 
 async def _answer(session: AsyncSession, ticket: Ticket, action: str) -> dict:
@@ -470,6 +576,25 @@ async def confirm_cost(session: AsyncSession, identity: IdentityClient, requeste
 
 
 CANCELLABLE = ("awaiting_procurement", "awaiting_requester_confirmation")
+OPEN_SELECTION = ("no_usable_quote", "recommended", "awaiting_approval")
+
+
+async def close_quote_flow(session: AsyncSession, ticket: Ticket, now: datetime, reason: str) -> None:
+    """P2.5: the sourcing ticket stops (cancel, cost not confirmed): its RFQ closes (later replies are refused) and
+    an open selection closes (p2p.selection_closed)."""
+    from app.models import Rfq, Selection
+    rfq = await session.scalar(select(Rfq).where(Rfq.ticket_id == ticket.id).order_by(Rfq.round.desc()).limit(1)
+                               .with_for_update().execution_options(populate_existing=True))
+    if rfq is None:
+        return
+    if rfq.status == "open":
+        rfq.status, rfq.closed_at = "closed", now
+    sel = await session.scalar(select(Selection).where(Selection.rfq_id == rfq.id)
+                               .with_for_update().execution_options(populate_existing=True))
+    if sel is not None and sel.status in OPEN_SELECTION:
+        sel.status, sel.updated_at = "closed", now
+        publish(session, "p2p.selection_closed", ticket_number=ticket.ticket_number, approval_id=None,
+                reason=reason, cancelled_timers=0)
 
 
 async def cancel(session: AsyncSession, identity: IdentityClient, requester_id: uuid.UUID, number: str, *,
@@ -486,6 +611,7 @@ async def cancel(session: AsyncSession, identity: IdentityClient, requester_id: 
     before = ticket.status
     s.status, s.closed_at = "cancelled", now
     await APPROVAL.cancel_ticket_reminders(session, ticket, now)
+    await close_quote_flow(session, ticket, now, "cancelled")
     await T.set_status(session, ticket, "cancelled", by=str(requester_id), by_type="person",
                        reason="cancelled by the requester")
     await T.add_note(session, ticket, "work", "The requester cancelled this request. Procurement: no further "
@@ -537,6 +663,7 @@ async def run_one(session: AsyncSession, reminder_id: int, sourcing_id: uuid.UUI
         days = settings.cost_confirm_wait_days
         s.status, s.closed_at = "expired", now
         await _cancel_sourcing_reminders(session, s, now)
+        await close_quote_flow(session, ticket, now, "cost_not_confirmed")
         await T.set_status(session, ticket, "closed", by=T.BOT, by_type="bot",
                            reason=f"cost not confirmed in {days} days", on_behalf_of=ticket.requester_id)
         await T.add_note(session, ticket, "work", f"The requester did not confirm the cost in {days} days; the "

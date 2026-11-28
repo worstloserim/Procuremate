@@ -161,7 +161,8 @@ async def rfq_view(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
     quotes = await _quotes(session, [r.id for r, _ in rows])
     selection = await session.scalar(select(Selection).where(Selection.rfq_id == rfq.id))
     now = datetime.now(timezone.utc)
-    return {"round": rfq.round, "status": rfq.status, "sent_at": _iso(rfq.sent_at), "due_at": _iso(rfq.due_at),
+    return {"round": rfq.round, "purpose": rfq.purpose, "status": rfq.status, "sent_at": _iso(rfq.sent_at),
+            "due_at": _iso(rfq.due_at),
             "closed_at": _iso(rfq.closed_at), "selection": await selection_view(session, selection),
             "can_go_ahead": (rfq.status == "open" and now >= rfq.due_at
                              and (selection is None or selection.status == "no_usable_quote")),

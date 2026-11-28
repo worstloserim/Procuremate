@@ -918,9 +918,9 @@ class RequestAgent:
                 which = error.details.get("which")
                 draft.update(wrong_code=which or True, **{f"{which}_code": None} if which in ("project", "task")
                              else {})
-                return _reply(error.message + not_sent + " Please give the correct code. If you are sure it is "
-                                              "right, say so and I can connect you with finance support.",
-                              draft, [CANCEL])
+                # P2.5 fix 6d: P2P's message already says what to do ("Please check the task code."); one ask only
+                return _reply(error.message + not_sent + " If you are sure it is right, say so and I can connect "
+                                                         "you with finance support.", draft, [CANCEL])
             return self._refused(error)
         draft["wrong_code"] = None
         if answer.get("status") == "on_hold_budget":  # stage 3: no figures for the requester; codes again later

@@ -292,6 +292,58 @@ def needs_reapproval(amount: Decimal, approved: Decimal, pct: Decimal) -> bool:
     return amount > approved * (1 + pct / 100)
 
 
+# ---------------------------------------------------------------- stage 8: dates in a vendor's PO reply (P2.5)
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                       "dec"), start=1)}
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_ISO_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_NUMERIC_RE = re.compile(r"(?<![\d/.-])(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?(?![\d/-]|\.\d|\s*%)")
+_DAY_MON_RE = re.compile(rf"\b(\d{{1,2}})(?!\d)(?:st|nd|rd|th)?\s+(?:of\s+)?{_MON}(?:,?\s+(\d{{4}})(?!\d))?",
+                         re.IGNORECASE)
+_MON_DAY_RE = re.compile(rf"\b{_MON}\s+(\d{{1,2}})(?!\d)(?:st|nd|rd|th)?(?:,?\s+(\d{{4}})(?!\d))?", re.IGNORECASE)
+
+
+def _make_date(day: int, month: int, year: int | None, on_or_after):
+    """A real date; without a year, the next such date on or after the PO date (owner decision Q6)."""
+    from datetime import date as _date
+    try:
+        if year is not None:
+            return _date(year + 2000 if year < 100 else year, month, day)
+        candidate = _date(on_or_after.year, month, day)
+        return candidate if candidate >= on_or_after else _date(on_or_after.year + 1, month, day)
+    except ValueError:
+        return None
+
+
+def dates_in(text: str, on_or_after) -> set:
+    """Every calendar date WRITTEN in the vendor's text (owner decision Q6, 28 Nov): 2026-12-05, 05/12/2026,
+    05-12-26, 5.12.2026, 05/12 (read the Indian way: day first), 5 Dec 2026, 5th of December, Dec 5, 2026.
+    "within 7 days" is not a date. A date without a year is the next such date on or after the PO date."""
+    found, text = set(), text or ""
+    for y, m, d in _ISO_RE.findall(text):
+        found.add(_make_date(int(d), int(m), int(y), on_or_after))
+    for d, m, y in _NUMERIC_RE.findall(_ISO_RE.sub(" ", text)):
+        found.add(_make_date(int(d), int(m), int(y) if y else None, on_or_after))
+    for d, mon, y in _DAY_MON_RE.findall(text):
+        found.add(_make_date(int(d), _MONTHS[mon[:3].lower()], int(y) if y else None, on_or_after))
+    for mon, d, y in _MON_DAY_RE.findall(text):
+        found.add(_make_date(int(d), _MONTHS[mon[:3].lower()], int(y) if y else None, on_or_after))
+    found.discard(None)
+    return found
+
+
+def check_po_date(value, *, source_text: str, po_date, deliver_by) -> tuple[str, str | None]:
+    """(outcome, reason) for the date the model read from a PO reply. outcome: confirmed (on or before Deliver
+    by) | later | no_date. The date must be written in the vendor's text (evidence) and not before the PO date."""
+    if value is None:
+        return "no_date", "the reply gives no delivery date"
+    if value not in dates_in(source_text, po_date):
+        return "no_date", "this date is not written in the vendor's reply"
+    if value < po_date:
+        return "no_date", "the date is before the purchase order date"
+    return ("confirmed", None) if value <= deliver_by else ("later", None)
+
+
 # ---------------------------------------------------------------- money text
 def inr(amount: Decimal) -> str:
     """Indian grouping: 120000 -> ₹1,20,000; 80000.5 -> ₹80,000.50."""

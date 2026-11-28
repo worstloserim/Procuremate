@@ -12,8 +12,24 @@ const to = (port) => ({
   rewrite: (path) => path.replace(/^\/api\/[a-z0-9_]+/, ""),
 });
 
+// P2.5 (owner decision Q11): every build gets an id. It is compiled into the app (__BUILD_ID__) and written to
+// dist/version.json. An open tab checks version.json now and then; a different id means a newer app is deployed,
+// so the tab shows "A new version of FinanceFlow is available - Reload" (components/UpdateBar.jsx).
+const BUILD_ID = `${Date.now().toString(36)}`;
+
+function versionFile() {
+  return {
+    name: "financeflow-version-file",
+    apply: "build",
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: "version.json", source: JSON.stringify({ build: BUILD_ID }) });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), versionFile()],
+  define: { __BUILD_ID__: JSON.stringify(BUILD_ID) },
   server: {
     host: "127.0.0.1",
     port: 5173,

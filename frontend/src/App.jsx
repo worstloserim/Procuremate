@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { currentUser, getSession, logout, onSessionChange } from "./lib/api.js";
 import { screensFor, startScreen } from "./lib/roles.js";
 import ServiceStatus from "./components/ServiceStatus.jsx";
+import UpdateBar from "./components/UpdateBar.jsx";
 import Login from "./pages/Login.jsx";
 import Chat from "./pages/Chat.jsx";
 import SupportDesk from "./pages/SupportDesk.jsx";
@@ -54,6 +55,7 @@ export default function App() {
 
   return (
     <div className="shell">
+      <UpdateBar />
       <header className="topbar">
         <div className="brand">Finance<span>Flow</span> AI</div>
         <nav>

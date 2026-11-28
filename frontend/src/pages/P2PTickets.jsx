@@ -3,7 +3,8 @@ import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
   MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canFinalise,
-  canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, poPdfPath, poStateLabel, poTone, costText, defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel,
+  canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, poPdfPath, poStateLabel, poTone,
+  canRequestQuote, canSetDeliveryDate, deliveryDateLabel, deliveryDateProblem, deliveryDateTone, costText, defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel,
   selectionLabel, selectionTone, quoteCheckTone, quoteFlagText, quoteSourceLabel,
   quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
   shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
@@ -132,7 +133,9 @@ export default function P2PTickets({ user }) {
                 agents={agents} onSaved={changed} failed={failed} />
             )}
             {agent && detail.po && <PoPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />}
-            {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} onSaved={changed} failed={failed} />}
+            {agent && (detail.rfq || waitsForPo(detail)) && (
+              <RfqPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />
+            )}
             <Notes t={detail} />
             <NoteForm key={detail.ticket_number} number={detail.ticket_number}
               customer={canCustomerNote(user.roles, detail)} initialType={defaultNoteType(user.roles, detail)}
@@ -270,8 +273,20 @@ function PoPanel({ t, userId, onSaved, failed }) {
             <dd>{poDate(po.deliver_by)} ({po.delivery_days} days after the PO) · requested by {poDate(po.requested_by)}</dd>
             <dt>Payment terms</dt><dd>{po.payment_terms}</dd>
             <dt>Late penalty</dt><dd>{penaltyText(po.penalty)}</dd>
+            <dt>Vendor's date</dt>
+            <dd>
+              <span className={`pill ${deliveryDateTone(po)}`}>{deliveryDateLabel(po)}</span>
+              {po.latest_reply && (
+                <span className="muted small"> · latest reply {when(po.latest_reply.created_at)}
+                  {po.latest_reply.reason && ` (${po.latest_reply.reason})`}</span>
+              )}
+              {po.latest_reply?.flags?.map((f) => <div key={f} className="error-text small">{quoteFlagText(f)}</div>)}
+            </dd>
           </dl>
           <button className="ghost small" onClick={download}>Download PDF</button>
+          {canSetDeliveryDate(t, userId) && (
+            <SetDeliveryDate t={t} onSaved={onSaved} failed={failed} />
+          )}
         </>
       ) : (
         <p className="small">
@@ -291,16 +306,81 @@ function PoPanel({ t, userId, onSaved, failed }) {
   );
 }
 
+/** Batch P2.5 (owner decision Q5): the assigned agent sets the vendor's delivery date with a reason, e.g. when
+ *  the reply needs review or the vendor confirmed by phone. "Deliver by" on the PO never changes. */
+function SetDeliveryDate({ t, onSaved, failed }) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState(t.po?.vendor_delivery_date ?? "");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const problem = deliveryDateProblem(value, reason, t.po?.po_date);
+
+  async function save(event) {
+    event.preventDefault();
+    if (problem) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await call("p2p", `/tickets/${t.ticket_number}/po/delivery-date`, { method: "POST",
+        json: { date: value, reason: reason.trim() } });
+      setOpen(false);
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>Set delivery date…</button>;
+  return (
+    <form className="panel" onSubmit={save}>
+      <div className="row tight">
+        <input type="date" value={value} min={t.po?.po_date} onChange={(e) => setValue(e.target.value)}
+          aria-label="Delivery date" />
+        <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
+          placeholder="Reason, e.g. confirmed by phone" aria-label="Reason" />
+        <button disabled={busy || Boolean(problem)}>Save</button>
+        <button type="button" className="ghost" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+      {problem && (value || reason) && <p className="muted small">{problem}</p>}
+      <ErrorNote error={error} />
+    </form>
+  );
+}
+
 /** Batch P2.1: each vendor asked for a quote, with status, sent and due time (finance agents only).
  *  P2.2: and its quote (open a row to see the fields). */
-function RfqPanel({ t, onSaved, failed }) {
+function RfqPanel({ t, userId, onSaved, failed }) {
   const [open, setOpen] = useState(null);   // vendor code of the open quote
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  async function requestQuote() {
+    setBusy(true);
+    setError(null);
+    try {
+      await call("p2p", `/tickets/${t.ticket_number}/sourcing/request-quote`, { method: "POST" });
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (!t.rfq) {
+    // P2.5: a sourcing ticket approved on procurement's price before P2.5 needs the vendor's formal quote first
     return (
       <div className="card">
         <h4>RFQ</h4>
-        <p className="muted">No RFQ: vendor and cost were confirmed by procurement; this ticket waits for the
-          purchase order.</p>
+        <p className="muted">No RFQ yet: this sourcing ticket was approved on procurement's price. The vendor is asked
+          for a formal quote (GST, payment terms, validity) before the purchase order.</p>
+        {canRequestQuote(t, userId)
+          ? <button disabled={busy} onClick={requestQuote}>Request the vendor's quote</button>
+          : <p className="muted small">Only the assigned finance agent can request it (reassign the ticket first).</p>}
+        <ErrorNote error={error} />
       </div>
     );
   }

@@ -3,7 +3,7 @@ Real PostgreSQL inside a rolled-back transaction; Identity is the FakeIdentity f
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.master_data import get_identity
 from app.main import app
@@ -13,8 +13,10 @@ from tests.conftest import FakeIdentity
 from tests.test_master_api import api, tag  # noqa: F401  (api is a fixture)
 
 
-async def events(session, entity: str, code: str) -> list[dict]:
-    rows = (await session.scalars(select(OutboxEvent).where(OutboxEvent.event_type == "p2p.master_data_changed")
+async def events(session, entity: str, code: str, after_id: int = 0) -> list[dict]:
+    """after_id: only events of this test (the dev database may hold committed ones from manual use)."""
+    rows = (await session.scalars(select(OutboxEvent).where(OutboxEvent.event_type == "p2p.master_data_changed",
+                                                            OutboxEvent.id > after_id)
                                   .order_by(OutboxEvent.id))).all()
     return [e.payload for e in rows if e.payload["entity"] == entity and e.payload["code"] == code]
 
@@ -49,6 +51,7 @@ async def test_only_data_admin(api, role):
 @pytest.mark.asyncio
 async def test_default_terms_create_update_and_audit(api, session):
     await clear_default(session)
+    start = await session.scalar(select(func.max(OutboxEvent.id))) or 0
     admin = api("data_admin")
     r = await admin.put("/master/penalty-terms/default", json={"penalty_pct_per_day": "0.5",
                                                                "max_penalty_pct": 10, "grace_days": 2})
@@ -62,7 +65,7 @@ async def test_default_terms_create_update_and_audit(api, session):
     r = await admin.put("/master/penalty-terms/default", json={"grace_days": 3})
     assert r.json()["action"] == "updated"
 
-    found = await events(session, "penalty_terms", "DEFAULT")
+    found = await events(session, "penalty_terms", "DEFAULT", after_id=start)
     assert [e["action"] for e in found] == ["created", "updated"]
     assert found[1]["old"] == {"grace_days": 2} and found[1]["new"] == {"grace_days": 3}
 

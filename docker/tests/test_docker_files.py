@@ -194,6 +194,26 @@ def test_docker_up_restarts_nginx_after_up_and_waits_for_healthy():
     assert 'Ok "nginx restarted' in script and '-eq "healthy"' in script[wait:health]
 
 
+def test_docker_up_stops_p2p_before_migrate_and_starts_it_after():
+    # P2.5 (owner decision 28 Nov): an old p2p_worker must never run against new migrations (it cancelled the
+    # fresh_rfq timer it did not know). Order: build -> stop p2p_worker and p2p -> migrate alone (exit code checked)
+    # -> up -d (starts p2p and p2p_worker again). A failed migrate stops the script with p2p still stopped.
+    script = (ROOT / "scripts" / "docker_up.ps1").read_text(encoding="utf-8")
+    build = script.index("Compose @profileArgs build")
+    stop = script.index("Compose stop p2p_worker p2p")
+    migrate = script.index("Compose @profileArgs run --rm -T migrate")
+    up = script.index("Compose @profileArgs @upArgs")
+    assert build < stop < migrate < up
+    after_migrate = script[migrate:up]
+    assert "$LASTEXITCODE -ne 0" in after_migrate and "exit 1" in after_migrate
+    assert "stay stopped" in after_migrate
+    assert '$upArgs = @("up", "-d", "--no-build")' in script and '"--build"' not in script
+    # nothing between stop and up removes data: no "down", no "-v", no "rm" except migrate's one-off container
+    between = script[stop:up]
+    assert "down" not in between and " -v" not in between and "volume" not in between
+    assert between.count("--rm") == 1
+
+
 def test_docker_up_exit_codes():
     # success -> 0 (last line); every FAIL path -> 1, directly or through $allOk = $false
     script = (ROOT / "scripts" / "docker_up.ps1").read_text(encoding="utf-8")

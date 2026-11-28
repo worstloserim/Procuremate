@@ -32,7 +32,7 @@ from app.clients.identity import IdentityClient
 from app.context.traces import record_trace
 from app.events.publisher import publish
 from app.masterdata import fields as F
-from app.models import (EmailMessage, Item, PartnerApproval, Project, Quote, QuoteField, Reminder, Requisition,
+from app.models import (EmailMessage, PartnerApproval, Project, Quote, QuoteField, Reminder, Requisition,
                         RequisitionLine, Rfq, RfqVendor, Selection, Ticket, Vendor)
 from app.settings import Settings, get_settings
 from app.supervisor import approval as APPROVAL
@@ -64,8 +64,14 @@ async def _context(session: AsyncSession, rfq: Rfq):
     req = await session.get(Requisition, rfq.requisition_id)
     line = await session.scalar(select(RequisitionLine).where(RequisitionLine.requisition_id == req.id,
                                                               RequisitionLine.line_no == 1))
-    item = await session.get(Item, line.item_id)
+    item = await RFQ.ordered_item(session, line)       # P2.5: also an item that is not in the catalogue
     return req, line, item
+
+
+def _links(ticket: Ticket, vendor_code: str, item, project: Project) -> list[tuple[str, str]]:
+    """Trace links; an item that is not in the catalogue has no item code to link."""
+    return ([("ticket", ticket.ticket_number), ("vendor", vendor_code)]
+            + ([("item", item.item_code)] if item.item_code else []) + [("project", project.project_code)])
 
 
 def expires_at(received_at: datetime, validity_days: int, settings: Settings) -> datetime:
@@ -177,6 +183,8 @@ async def recommend(session: AsyncSession, identity: IdentityClient, rfq: Rfq, t
     if selection is None:
         selection = Selection(rfq_id=rfq.id, ticket_id=ticket.id, status="no_usable_quote", trigger=trigger)
         session.add(selection)
+        await session.flush()
+        await _link_superseded(session, ticket, selection)       # P2.5: a fresh RFQ round replaces the old choice
     selection.trigger, selection.inputs, selection.updated_at = trigger, usable, now
     agent = await RFQ._agent(identity, ticket)
     what = RFQ._what(line, item)
@@ -187,6 +195,10 @@ async def recommend(session: AsyncSession, identity: IdentityClient, rfq: Rfq, t
     if result.pick is None:
         selection.status = "no_usable_quote"
         reason = "all_declined" if counts["asked"] and counts["declined"] == counts["asked"] else "none_usable"
+        if (rfq.purpose == "sourcing" and counts["asked"] and not counts["not_complete"] and not counts["expired"]):
+            # P2.5 (owner decision Q14): the vendor procurement found declined or did not quote -> back to them
+            await _sourcing_back(session, identity, rfq, ticket, selection, now)
+            return selection
         if reason == "all_declined":
             await _close_all_declined(session, rfq, ticket, selection, agent, counts, trigger, now)
             return selection
@@ -212,8 +224,7 @@ async def recommend(session: AsyncSession, identity: IdentityClient, rfq: Rfq, t
                   "amount_excl_gst": pick["amount_excl_gst"], "meets_need_by": result.meets_need_by},
         resolution={"status": "recommended", "waiting_for": "assigned finance agent"},
         decided_by=T.BOT, decided_by_type="bot",
-        links=[("ticket", ticket.ticket_number), ("vendor", pick["vendor_code"]), ("item", item.item_code),
-               ("project", project.project_code)])
+        links=_links(ticket, pick["vendor_code"], item, project))
     selection.status, selection.recommended_quote_id = "recommended", uuid.UUID(pick["quote_id"])
     selection.rule, selection.meets_need_by, selection.recommended_at = result.rule, result.meets_need_by, now
     selection.recommend_trace_id = trace.id
@@ -275,6 +286,32 @@ async def _close_all_declined(session: AsyncSession, rfq: Rfq, ticket: Ticket, s
             reason="all_declined", cancelled_timers=cancelled)
     log.info("quote_all_declined", extra={"ticket": ticket.ticket_number, "vendors": n})
     await session.flush()
+
+
+async def _sourcing_back(session: AsyncSession, identity: IdentityClient, rfq: Rfq, ticket: Ticket,
+                         selection: Selection, now: datetime) -> None:
+    from app.supervisor import sourcing as SOURCING    # sourcing imports approval, which imports this module
+    rows = (await session.execute(select(RfqVendor, Vendor).join(Vendor, Vendor.id == RfqVendor.vendor_id)
+                                  .where(RfqVendor.rfq_id == rfq.id, RfqVendor.status != "not_sent"))).all()
+    declined = [v for r, v in rows if r.status == "declined"]
+    no_reply = [v for r, v in rows if r.status in ("no_reply", "sent")]
+    await SOURCING.back_to_procurement(session, identity, rfq, ticket, selection, declined=declined,
+                                       no_reply=no_reply, now=now, settings=get_settings())
+    publish(session, "p2p.selection_closed", ticket_number=ticket.ticket_number, approval_id=None,
+            reason="back_to_procurement", cancelled_timers=0)
+    await session.flush()
+
+
+async def _link_superseded(session: AsyncSession, ticket: Ticket, new: Selection) -> None:
+    """The choice a fresh RFQ replaced (status superseded, kept) points to the new selection."""
+    old = (await session.scalars(select(Selection).where(Selection.ticket_id == ticket.id,
+                                                         Selection.status == "superseded",
+                                                         Selection.superseded_by.is_(None),
+                                                         Selection.id != new.id))).all()
+    for s in old:
+        s.superseded_by = new.id
+        publish(session, "p2p.selection_superseded", ticket_number=ticket.ticket_number, selection_id=str(s.id),
+                superseded_by=str(new.id))
 
 
 async def maybe_recommend_early(session: AsyncSession, identity: IdentityClient | None, rfq: Rfq, ticket: Ticket,
@@ -390,8 +427,7 @@ async def finalise(session: AsyncSession, identity: IdentityClient, agent_id: uu
                     "amount_excl_gst": CHECK.plain(amount), "total_incl_gst": values["total"],
                     "followed_recommendation": recommended, "reason": F.mask_text(reason)},
         decided_by=str(agent_id), decided_by_type="person",
-        links=[("ticket", ticket.ticket_number), ("vendor", vendor.vendor_code), ("item", item.item_code),
-               ("project", project.project_code)])
+        links=_links(ticket, vendor.vendor_code, item, project))
     selection.chosen_quote_id, selection.vendor_id = quote.id, vendor.id
     selection.amount_excl_gst, selection.amount_incl_gst = amount, Decimal(values["total"])
     selection.chosen_by, selection.chosen_at, selection.reason = str(agent_id), now, reason
@@ -439,6 +475,11 @@ async def _advance(session: AsyncSession, identity: IdentityClient, s: Selection
     """Stage 3 again (budget, excl. GST: A3), then the 10% rule, then ready for the PO.
     P2.3a: the approved amount and the increase are set first, so a selection on hold shows them too."""
     approved = await _approved(session, ticket)
+    if approved is None and req.source == "non_catalogue":
+        # P2.5 option A (owner decision Q1): a sourcing quote is finalised BEFORE any approval: the requester
+        # confirms the quoted cost (budget and owner checked there), then the partner approves it, then the PO.
+        from app.supervisor import sourcing as SOURCING
+        return await SOURCING.quote_ready(session, s, ticket, req, now, settings)
     needs = CHECK.needs_reapproval(s.amount_excl_gst, approved.amount, settings.reapproval_pct)   # exact values
     s.approved_amount = approved.amount
     s.increase_pct = CHECK.increase_pct(s.amount_excl_gst, approved.amount, round_up=needs)
@@ -571,8 +612,13 @@ async def reapproved(session: AsyncSession, identity: IdentityClient, approval: 
 
 
 async def approval_closed(session: AsyncSession, approval: PartnerApproval, ticket: Ticket, now: datetime) -> None:
-    """A4: round 2 rejected or expired -> the ticket closes (approval.py) and so does the selection."""
+    """A4: round 2 rejected or expired -> the ticket closes (approval.py) and so does the selection.
+    P2.5: a sourcing selection waiting for this (first) approval closes too."""
     s = await _for_approval(session, approval)
+    if s is None:
+        s = await session.scalar(select(Selection).where(Selection.ticket_id == ticket.id,
+                                                         Selection.status == "awaiting_approval")
+                                 .with_for_update().execution_options(populate_existing=True))
     if s is None:
         return
     s.status, s.updated_at = "closed", now

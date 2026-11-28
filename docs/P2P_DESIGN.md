@@ -135,18 +135,27 @@ Stage 7. Finalise. At 48 hours the bot shares all quotes and its recommended bes
 - **After the choice.** Budget again (stage 3): short -> the selection is on hold (no new ticket status), the partner notice is recorded, the requester gets a note without figures, and the agent presses "Check budget again" once funds are arranged. Then the 10% rule: more than 10% above the approved amount (exactly 10% is fine) -> partner approval round 2 with the stage 5 rules; the email and the Approvals tab show the amount approved before, the final quote with and without GST, the increase, the vendor, the number of quotes compared and the agent's reason if it is not the recommendation. Round 2 approved -> "vendor selected, the order is placed next" (no new RFQ); rejected or expired -> the ticket closes and every pending timer of the ticket (quote validity included) is cancelled. Otherwise ready for the purchase order (stage 8). A selection on hold already shows the approved amount.
 - **Round 2 wording (owner decision 28 Nov, Batch P2.3a).** The increase is shown with 2 decimals; when round 2 is needed it is rounded UP, so it never reads as equal to the limit (10.00125% -> 10.01%). The 10% rule itself compares the exact amounts. Email subject "Second approval needed: RT… - final price above the approved estimate"; work note "Second approval (round 2) given / rejected by <partner>"; the requester's reminders and the expiry note say it is about the final price, with no amounts.
 - **Requester.** One customer note that a vendor is selected and the order is being placed; no vendor name or price.
-- **Quote expires before the PO.** The agent gets an email and a work note at the chosen quote's expiry. The automatic fresh RFQ of section 6 comes with the purchase order batch.
+- **Quote expires before the PO.** The agent gets an email and a work note at the chosen quote's expiry. The automatic fresh RFQ of section 6 comes with the purchase order batch (built in P2.5, see stage 8).
 - **Traces.** quote_recommended (inputs, rule, the pick; by the bot) and quote_finalised (the agent, the chosen and the recommended quote, the reason).
 Stage 8. Purchase order and delivery date. The bot emails the PO to the vendor, agent in CC, with the late-delivery penalty clause, and asks for the delivery date. The PO value moves to the project's committed budget. When the vendor gives the date, the requester gets a customer note with the expected date and a possible delay window, asking them to be patient. Owner decisions, 28 Nov (Batch P2.4, part 1):
 - **When.** The PO is raised automatically in the same transaction in which the selection becomes ready for the PO (finalise, round-2 approval, Check budget again). The project's budget row is locked, available = budget − spent − committed is checked again (excl. GST; committed holds every open PO), and the PO amount excl. GST is added to committed. Short -> on hold for budget as in stage 7. The data admin can never set a budget below spent + committed.
 - **Number.** From the company PO number format; a gapless counter per printed prefix (the number without its sequence) is locked in the same transaction, so with {FY} the count restarts on 1 April. The PO date is the date in India (IST).
 - **Delivery date (Q2).** "Deliver by" = PO date + the quoted delivery days; the need-by date is printed as "Requested by".
 - **Penalty (Q3).** Counted from the day after Deliver by + grace days; per day % of the PO value excl. GST, up to the maximum %. The vendor's active override, else the company default. The amount is worked out at payment (Phase 4).
-- **Holds.** The PO waits (agent work note and email, "Raise PO again" for the assigned agent, which runs every check again including the budget lock) when the chosen quote has expired (Q5: reason quote_expired; the fresh RFQ comes in P2.5), the vendor is inactive or has no quote email, the company details are incomplete, or no penalty terms exist.
+- **Holds.** The PO waits (agent work note and email, "Raise PO again" for the assigned agent, which runs every check again including the budget lock) when the chosen quote has expired (Q5: reason quote_expired; since P2.5 fresh quotes are requested instead, see below), the vendor is inactive or has no quote email, the company details are incomplete, or no penalty terms exist.
 - **Document.** The PO keeps a copy of the company details, the vendor, the delivery address and the penalty terms. The PDF (no bank details) is stored by its hash; finance agents download it, always as an attachment. Amounts on the PO: unit price × quantity, plus GST; if that total differs from the vendor's quoted total by more than ₹1, the agent gets a work note with both values (the PO is not held).
 - **Email.** One email to the vendor's quote email, agent in CC, PDF attached, asking the vendor to confirm the delivery date by replying with the reference "PO… / RT…" in the subject.
 - **Requester.** One customer note: "The purchase order for your request RT… has been raised; please wait for delivery." No vendor name, no amounts. The ticket stays In progress (Q6).
-- **Not yet (P2.5).** Reading the vendor's delivery-date reply, the expected-date note, the PO reminders, the automatic fresh RFQ when the quote expires, and POs for sourcing RTs (after procurement's Vendor found, a normal RFQ goes to that vendor so GST %, payment terms and validity come through the quote flow).
+
+Owner decisions, 28 Nov (Batch P2.5, part 2):
+- **Vendor's reply.** The vendor answers the PO email with the reference "PO… / RT…" (Mail simulator until Outlook). The RT number finds the ticket and that ticket's PO number must be in the reference; the sender rule, bank-details masking and PDF checks are the same as for quotes. The date is read with the same safety as quotes: Chat's /internal/llm/json with the allow-listed step p2p_po_date_read on the light model, the vendor text inside data tags, injection -> needs review (no vendor email).
+- **Which dates count (Q6).** Only a calendar date written in the vendor's text counts (evidence check in plain code); "within 7 days" or "soon" is no date. 05/12/2026 is read the Indian way (5 Dec). A date without a year is the next such date on or after the PO date. A date before the PO date does not count.
+- **On or before Deliver by:** stored as the confirmed date. **Later:** stored, and the PO's Deliver by stays unchanged (the penalty still counts from it); the agent gets a work note and an email. **No date or unclear:** one email to the vendor asking for a calendar date, agent in CC (at most one per reply). **Needs review:** the agent reads it.
+- **Agent sets the date (Q5).** The assigned agent can set the vendor's date on the ticket with a reason (source agent, audited), for example after a phone call or when a reply needs review.
+- **Requester (Q3).** Once a date is stored, on time or later, one customer note: "Your order for RT… is expected by <date>; it may take up to <grace days> more days. Thank you for your patience." No vendor name, no amounts. With 0 grace days the middle part is left out.
+- **Reminders (Q2).** 24 hours after the PO with no date: one reminder to the vendor, agent in CC. 48 hours: an email and a work note to the agent. Calendar hours divided by TIME_SCALE (this replaces "2 working days"). The timers stop when a date is stored or the ticket closes.
+- **Fresh quotes (Q7, Q9, Q13).** When the PO is due and the chosen quote has expired, the bot requests fresh quotes at once: the old selection is kept as superseded, RFQ round n+1 goes to the active mapped vendors (a sourcing ticket: the same single vendor), the agent gets a work note and an email, and the requester "We are getting fresh prices for RT…; you will get an update." The new quotes go through the same finalise, budget and 10% rules against the approved amount. Tickets that were on hold with quote_expired before this batch get it from the P2P worker. If every vendor declines, the usual all-declined close applies. "The agent can stop it" (section 6) is open.
+
 Stage 9. Delivery confirmation. The vendor emails that the item is delivered, with the invoice. The bot sets the ticket to Pending and sends a customer note: "The vendor has confirmed delivery; please confirm you received the item." A reminder goes every day for 3 days; after the 3rd day the bot emails the agent to get the confirmation. The requester reports received and fine, damaged, wrong item, or short quantity.
 Stage 10. Three-way match. The bot matches PO, invoice and what the requester received: item, quantity, condition, price and GST, within tolerance, and checks for duplicate invoices. If anything differs, it raises a child exception ticket for the agent listing every difference and emails the vendor, agent in CC, asking for a corrected invoice; a damaged item is returned at once and the RT ticket stays Pending. If everything matches, the RT ticket closes with a customer note.
 Stage 11. Payment. The finance tracking ticket stays open. The bot emails the agent: the item is delivered, the ticket is closing, please pay on the due date. If delivery was late, it calculates the penalty to deduct from the payment as per the PO. The agent pays in the bank or ERP and records the payment reference (UTR).
@@ -173,10 +182,19 @@ When the item is not in the catalogue (owner decisions, 25 and 26 Nov)
     - Every day, while no procurement update has come since the last check, an email reminder goes to procurement (every active procurement user, from Identity; a team mailbox setting is an open item).
     - A wait-until date pauses the reminders until that date. After it, a reminder says that the promised date has passed.
     - After 3 days without an update (counted from the wait-until date when one was set), the RT's finance agent gets an email and a work note. This happens once.
+Owner decisions, 28 Nov (Batch P2.5, Q1 option A and Q14): steps 6 and 7 below now run in this order:
+    1. Procurement presses Vendor found (an active vendor with a quote email, the indicated price and lead time).
+    2. The bot sends a normal RFQ to that ONE vendor (minimum 1, so no "fewer than 3" alert), so GST %, payment terms and validity come through the quote flow (stages 6 and 7). The ticket stays Awaiting procurement; the requester is told that the vendor is asked for a formal quote.
+    3. The vendor's quote is read as usual; the recommendation comes when the vendor answers, or at 48 hours.
+    4. The assigned agent finalises the quote. There is no budget check and no 10% rule yet, because nothing is approved yet. The requester then gets the QUOTED cost (excluding GST, the GST, the delivery days) and confirms it (step 6, 3 days as before).
+    5. On Send for approval, codes, owner and budget are checked against the quoted amount excluding GST, and the partner approves that amount.
+    6. On approval the PO is raised at once (budget locked again). No second approval is needed, because the partner approved the real price.
+    - If the vendor declines or sends no quote by the 48-hour point, the ticket goes back to procurement (Q14): the sourcing opens again with the daily reminders, the RFQ closes, and procurement's work note and email name the vendor and what happened (declined or no quote), so procurement does not pick the same vendor again without knowing. The requester is told that procurement is looking for another vendor. Vendor found again starts a new RFQ round.
+    - Tickets approved on procurement's price before this batch (no quote yet): on approval, or with the agent's "Request the vendor's quote", the vendor is asked for a formal quote; then finalise, budget and the 10% rule against the approved amount, then the PO.
 6.  Cost to the requester. On Vendor found, the requester gets a customer note with the cost (unit price × quantity, GST extra) and the lead time. The ticket moves to Awaiting your confirmation (awaiting_requester_confirmation); there is no partner approval before the cost is known. The requester answers in the chat (the status answer shows the cost and the buttons Send for approval and Cancel request) or on My requests.
     - On Send for approval, the codes, the project owner and the budget are checked again against the final cost. If the budget is short, the stage 3 rules apply, the ticket keeps waiting, and the requester confirms again once funds are arranged.
     - Then the partner approval of stage 5 runs with the final quoted cost, and the normal flow continues.
-    - After approval there is no RFQ (owner decision, 27 Nov): procurement already gave the vendor and the cost, so the ticket waits for the purchase order (stage 8). The customer note says the purchase order is raised next.
+    - After approval there is no RFQ (owner decision, 27 Nov): procurement already gave the vendor and the cost, so the ticket waits for the purchase order (stage 8). The customer note says the purchase order is raised next. (Replaced on 28 Nov, Batch P2.5: the RFQ to the vendor found comes before the requester's confirmation; see the order above.)
     - Without a confirmation in 3 days (COST_CONFIRM_WAIT_DAYS), the requester gets a daily customer note and the ticket closes on day 3: "cost not confirmed in 3 days".
 7.  Cancel. The requester can cancel while the ticket is Awaiting procurement or Awaiting your confirmation. Procurement then gets a work note and an email, and all open reminders are cancelled.
 8.  Status. Status questions show the latest procurement update (the latest customer note).
@@ -241,8 +259,8 @@ Partner
 Quote expires before PO
 Requests fresh quotes from the same vendors
 Automatic, agent can stop it
-Vendor does not give a delivery date in 2 working days
-Reminder to vendor, then alert to the agent
+Vendor does not give a delivery date (owner decision 28 Nov, P2.5: 24 hours, then 48 hours)
+Reminder to vendor at 24 hours, then alert to the agent at 48 hours
 Agent
 Requester does not confirm delivery
 Daily reminder for 3 days, then email to the agent
@@ -285,7 +303,7 @@ Missing quotes; go ahead with those received?
 RFQ sent + 48 hours
 Assigned agent
 All quotes and the best option; can I finalise?
-PO sent + 2 working days, no delivery date
+PO sent + 24 hours (vendor), + 48 hours (agent), no delivery date (owner decision 28 Nov, P2.5; hours / TIME_SCALE)
 Vendor, then agent
 Please confirm the delivery date
 Vendor gives delivery date
@@ -619,7 +637,7 @@ One email to the partner; requester updated daily; ticket closes on day 3
 Delivery confirmation
 Daily reminder for 3 days, then the agent
 Delivery date wait
-2 working days
+24 hours to the vendor reminder, 48 hours to the agent alert (owner decision 28 Nov, P2.5)
 Quote validity if not stated
 15 days
 Match tolerance

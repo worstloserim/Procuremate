@@ -44,7 +44,8 @@ from app.masterdata import settings_data as C
 from app.models import (Item, PoCounter, PoLine, Project, PurchaseOrder, QuoteField, Reminder, Requisition,
                         RequisitionLine, Rfq, Selection, Ticket, Vendor)
 from app.settings import Settings, get_settings
-from app.supervisor.rfq import IST, _agent, latest_rfq, shown
+from app.supervisor import fresh_rfq as FRESH
+from app.supervisor.rfq import IST, _agent, hour_length, latest_rfq, shown
 from app.tickets import views as V
 from app.tools import check as CHECK
 from app.tools import mail as MAIL
@@ -165,8 +166,9 @@ async def raise_po(session: AsyncSession, identity: IdentityClient, s: Selection
     # 1. holds that need a person (nothing is numbered or committed)
     vendor_text = f"{vendor.vendor_code} ({vendor.name})"
     if s.quote_expires_at is not None and s.quote_expires_at <= now:
-        return await _hold(session, identity, s, ticket, "quote_expired",
-                           HOLD_TEXT["quote_expired"].format(expired=shown(s.quote_expires_at)), now)
+        # P2.5 (owner decision Q7): no hold any more; fresh quotes are requested at once (RFQ round n+1)
+        return await FRESH.start(session, identity, s, ticket, req, now, settings, trigger="po_due",
+                                 customer_note=customer_note)
     if vendor.status != "active":
         return await _hold(session, identity, s, ticket, "vendor_inactive",
                            HOLD_TEXT["vendor_inactive"].format(vendor=vendor_text), now)
@@ -254,6 +256,11 @@ async def raise_po(session: AsyncSession, identity: IdentityClient, s: Selection
 
     # 6. selection, timers, notes, event
     s.status, s.po_hold_reason, s.updated_at = "po_raised", None, now
+    hour = hour_length(settings)                         # P2.5 (Q2): 24 h vendor reminder, 48 h agent alert
+    session.add_all([Reminder(kind="po_vendor_reminder", ticket_id=ticket.id, po_id=po.id, seq=1,
+                              due_at=now + settings.po_date_reminder_hours * hour),
+                     Reminder(kind="po_agent_alert", ticket_id=ticket.id, po_id=po.id, seq=1,
+                              due_at=now + settings.po_date_agent_hours * hour)])
     stopped = await session.execute(update(Reminder).where(Reminder.ticket_id == ticket.id, Reminder.status == "due",
                                                            Reminder.kind == "quote_validity")
                                     .values(status="cancelled", done_at=now))
@@ -346,6 +353,17 @@ HOLD_LABELS = {"quote_expired": "The chosen quote has expired", "vendor_inactive
                "budget_short": "The project budget is short"}
 
 
+async def _latest_reply(session: AsyncSession, po: PurchaseOrder) -> dict | None:
+    from app.models import PoReply
+    r = await session.scalar(select(PoReply).where(PoReply.po_id == po.id).order_by(PoReply.created_at.desc())
+                             .limit(1))
+    if r is None:
+        return None
+    return {"status": r.status, "vendor_date": r.vendor_date.isoformat() if r.vendor_date else None,
+            "reason": r.reason, "flags": sorted(k for k, v in (r.flags or {}).items() if v),
+            "read_at": r.read_at.isoformat() if r.read_at else None, "created_at": r.created_at.isoformat()}
+
+
 async def po_view(session: AsyncSession, ticket: Ticket) -> dict | None:
     """The PO panel: the PO when raised, or why it waits (and whether Raise PO again is possible)."""
     po = await get_po(session, ticket)
@@ -360,7 +378,13 @@ async def po_view(session: AsyncSession, ticket: Ticket) -> dict | None:
                 "penalty": {"pct_per_day": str(po.penalty_pct_per_day), "max_pct": str(po.max_penalty_pct),
                             "grace_days": po.grace_days, "source": po.penalty_source},
                 "pdf_sha256": po.pdf_sha256, "pdf_size_bytes": po.pdf_size_bytes, "created_at": po.created_at.isoformat(),
-                "can_retry": False, "hold_reason": None, "hold_label": None}
+                "can_retry": False, "hold_reason": None, "hold_label": None,
+                # P2.5: the vendor's delivery date and the latest reply
+                "delivery_date_status": po.delivery_date_status,
+                "vendor_delivery_date": po.vendor_delivery_date.isoformat() if po.vendor_delivery_date else None,
+                "date_set_by": po.date_set_by,
+                "latest_reply": await _latest_reply(session, po),
+                "can_set_date": ticket.status not in T.CLOSED}
     rfq = await latest_rfq(session, ticket)
     s = await session.scalar(select(Selection).where(Selection.rfq_id == rfq.id)) if rfq else None
     if s is None or s.status not in CAN_RAISE:

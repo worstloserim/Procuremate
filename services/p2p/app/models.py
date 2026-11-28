@@ -1,6 +1,6 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
 p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ,
-p0008 vendor quotes, p0009 finalise, p0010 purchase orders)."""
+p0008 vendor quotes, p0009 finalise, p0010 purchase orders, p0011 PO replies and fresh RFQs)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -318,6 +318,7 @@ class Reminder(Base):
     sourcing_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sourcing.id"))
     rfq_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("rfqs.id"))   # P2.1
     email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))  # P2.2
+    po_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))   # P2.5
     seq: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     due_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     status: Mapped[str] = mapped_column(Text, server_default=text("'due'"))   # due | done | cancelled
@@ -416,6 +417,7 @@ class Rfq(Base):
     min_quotes: Mapped[int] = mapped_column(Integer)
     first_quote_noted_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))   # P2.2
     closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))              # P2.3
+    purpose: Mapped[str] = mapped_column(Text, server_default=text("'quotes'"))   # P2.5: quotes|fresh_quotes|sourcing
     created_at: Mapped[datetime] = _now()
 
 
@@ -488,6 +490,7 @@ class Selection(Base):
     reapproval_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("partner_approvals.id"))
     quote_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     po_hold_reason: Mapped[str | None] = mapped_column(Text)     # P2.4: why the PO waits (status po_on_hold)
+    superseded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("selections.id"))  # P2.5
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
 
@@ -536,6 +539,30 @@ class PurchaseOrder(Base):
     pdf_size_bytes: Mapped[int] = mapped_column(Integer)
     email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))
     raised_by: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    # P2.5 (p0011): the vendor's delivery date. deliver_by never changes (the penalty counts from it).
+    vendor_delivery_date: Mapped[date | None] = mapped_column(Date)
+    delivery_date_status: Mapped[str] = mapped_column(Text, server_default=text("'waiting'"))
+    date_confirmed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    date_set_by: Mapped[str | None] = mapped_column(Text)
+
+
+class PoReply(Base):
+    """One vendor reply to a PO email (P2.5). status: reading | confirmed | later | no_date | needs_review."""
+    __tablename__ = "po_replies"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    email_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"), unique=True)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'reading'"))
+    vendor_date: Mapped[date | None] = mapped_column(Date)
+    date_source: Mapped[str | None] = mapped_column(Text)        # model | agent
+    reason: Mapped[str | None] = mapped_column(Text)
+    flags: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    model: Mapped[str | None] = mapped_column(Text)
+    read_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    read_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    vendor_asked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     created_at: Mapped[datetime] = _now()
 
 

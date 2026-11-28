@@ -362,22 +362,45 @@ async def _next_step(session: AsyncSession, identity: IdentityClient, ticket: Ti
 
     outcome = (await FIN.reapproved(session, identity, approval, ticket, req, now)
                if approval is not None and approval.round > 1 else None)
-    if outcome == "po_raised":           # P2.4: one note for the approval and the PO
-        return ". The purchase order has been raised; please wait for delivery."
+    if outcome in PO_SUFFIX:             # P2.4: one note for the approval and the PO
+        return PO_SUFFIX[outcome]
     if outcome is not None:
         return ". A vendor is selected and the order is being placed; you will get an update."
 
     if req.source == "non_catalogue":
-        await T.add_note(session, ticket, "work", "Sourcing request: vendor and cost already confirmed by procurement; "
-                                                  "no RFQ. Waits for the purchase order.",
-                         author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
-        publish(session, "p2p.rfq_not_needed", ticket_number=ticket.ticket_number, reason="non_catalogue")
-        log.info("rfq_not_needed", extra={"ticket": ticket.ticket_number})
-        return ". The purchase order is raised next; you will get an update."
+        return await _sourcing_next_step(session, identity, ticket, req, now)
     rfq = await RFQ.send_rfqs(session, identity, ticket, req, now=now)
     if rfq.vendors_asked == 0:
         return ". Finance support is arranging vendor quotes; you will get an update."
     return "; we have asked vendors for quotes."
+
+
+PO_SUFFIX = {"po_raised": ". The purchase order has been raised; please wait for delivery.",
+             "fresh_rfq": "."}       # the fresh-RFQ customer note says the rest (P2.5)
+
+
+async def _sourcing_next_step(session: AsyncSession, identity: IdentityClient, ticket: Ticket, req: Requisition,
+                              now: datetime) -> str:
+    """P2.5 option A (owner decision Q1, 28 Nov): the partner approved the vendor's QUOTED cost -> the PO now.
+    A ticket of the old flow (approved on procurement's price, no quote yet) -> an RFQ to that vendor first."""
+    from app.supervisor import finalise as FIN
+    from app.supervisor import rfq as RFQ
+    from app.supervisor import sourcing as SOURCING
+    rfq = await RFQ.latest_rfq(session, ticket, lock=True)
+    s = await FIN.get_selection(session, rfq, lock=True) if rfq else None
+    if s is not None and s.status == "awaiting_approval":
+        outcome = await FIN._ready(session, identity, s, ticket, req, now, get_settings(), by_reapproval=True)
+        return PO_SUFFIX.get(outcome, ". A vendor is selected and the order is being placed; you will get an update.")
+    try:
+        async with session.begin_nested():
+            await SOURCING.request_quote(session, identity, ticket, req, now=now)
+    except PurchaseError as problem:     # the approval stands; the agent fixes the vendor and asks again
+        await T.add_note(session, ticket, "work", f"{problem.message} Then press Request the vendor's quote on the "
+                                                  "ticket.", author_id=T.BOT, author_type="bot",
+                         on_behalf_of=req.requester_id)
+        return ". The vendor's formal quote is requested next; you will get an update."
+    log.info("sourcing_quote_after_approval", extra={"ticket": ticket.ticket_number})
+    return ". We have asked the vendor for a formal quote; you will get an update."
 
 
 async def _view(session: AsyncSession, approval: PartnerApproval) -> dict:
@@ -399,7 +422,8 @@ async def _cancel_reminders(session: AsyncSession, approval: PartnerApproval, no
 
 # ---------------------------------------------------------------- timers (P2P worker)
 async def run_due(session: AsyncSession, now: datetime | None = None, settings: Settings | None = None,
-                  limit: int = DUE_BATCH, identity: IdentityClient | None = None, quote_reader=None) -> int:
+                  limit: int = DUE_BATCH, identity: IdentityClient | None = None, quote_reader=None,
+                  po_reader=None) -> int:
     """Run every due reminder; one commit per reminder, so one failure does not undo the others.
     Returns how many reminders did something (cancelled ones are not counted)."""
     from app.supervisor import finalise as FIN        # P2.3: finalise imports this module
@@ -409,16 +433,24 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
 
     now = now or _now()
     settings = settings or get_settings()
+    from app.supervisor import fresh_rfq as FRESH         # P2.5: fresh quotes when the chosen quote expired
+    from app.supervisor import po_replies as PO_REPLIES   # P2.5: the vendor's delivery date and the PO timers
+
     due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id,
-                                        Reminder.rfq_id, Reminder.email_id)
+                                        Reminder.rfq_id, Reminder.email_id, Reminder.po_id)
                                  .where(Reminder.status == "due", Reminder.due_at <= now)
                                  .order_by(Reminder.due_at, Reminder.id).limit(limit))).all()
     await session.commit()                         # end the read (nothing pending); one transaction per reminder
     ran = 0
-    for reminder_id, kind, approval_id, sourcing_id, rfq_id, email_id in due:
+    for reminder_id, kind, approval_id, sourcing_id, rfq_id, email_id, po_id in due:
         set_request_id(new_request_id())           # rule 9: every worker action has a request id
         try:
-            if kind in SOURCING.KINDS:              # P1.7: items that are not in the catalogue
+            if kind in PO_REPLIES.KINDS:
+                ran += await PO_REPLIES.run_one(session, reminder_id, po_id, kind, now, settings, identity,
+                                                reader=po_reader)
+            elif kind in FRESH.KINDS:
+                ran += await FRESH.run_one(session, reminder_id, rfq_id, now, settings, identity)
+            elif kind in SOURCING.KINDS:              # P1.7: items that are not in the catalogue
                 ran += await SOURCING.run_one(session, reminder_id, sourcing_id, now, settings, identity)
             elif kind in RFQ.KINDS:                 # P2.1: RFQ 18 h vendor reminder and 24 h agent check
                 ran += await RFQ.run_one(session, reminder_id, rfq_id, now, settings, identity)

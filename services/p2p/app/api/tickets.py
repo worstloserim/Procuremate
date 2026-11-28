@@ -10,6 +10,8 @@ POST /tickets/{number}/quotes/{quote_id}/complete, GET /tickets/{number}/attachm
 P2.3 (the ASSIGNED finance agent): POST /tickets/{number}/rfq/go-ahead | finalise | budget-recheck.
 P2.4 (finance agents): the "po" panel in GET /tickets/{number}, GET /tickets/{number}/po/pdf (download only) and
 POST /tickets/{number}/po/retry ("Raise PO again", the assigned agent only).
+P2.5: POST /tickets/{number}/po/delivery-date (assigned agent, date + reason) and
+POST /tickets/{number}/sourcing/request-quote (assigned agent, old-flow sourcing tickets).
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
@@ -29,8 +31,10 @@ from app.core.wiring import get_store
 from app.db import get_session
 from app.models import EmailAttachment, EmailMessage, FinanceAgent, Requisition, Ticket
 from app.supervisor import finalise as FIN
+from app.supervisor import po_replies as PO_REPLIES
 from app.supervisor import purchase_order as PO
 from app.supervisor import quotes as QUOTES
+from app.supervisor import rfq as RFQ
 from app.supervisor import sourcing as SOURCING
 from app.tickets import views as V
 from app.tools import ticket as T
@@ -202,9 +206,31 @@ async def sourcing_not_available(number: str, body: NotAvailableBody, user: User
 
 @router.post("/{number}/sourcing/vendor-found")
 async def sourcing_vendor_found(number: str, body: VendorFoundBody, user: UserPrincipal = Depends(procurement_only),
-                                session: AsyncSession = Depends(get_session)) -> dict:
+                                session: AsyncSession = Depends(get_session),
+                                identity: IdentityClient = Depends(get_identity)) -> dict:
+    """P2.5 (owner decision Q1, option A): the vendor is asked for a formal quote (RFQ to this one vendor)."""
     return await commit_or_keep(session, SOURCING.vendor_found(session, user.user_id, number,
-                                                               body.model_dump(exclude_none=True)))
+                                                               body.model_dump(exclude_none=True), identity=identity))
+
+
+@router.post("/{number}/sourcing/request-quote")
+async def sourcing_request_quote(number: str, user: UserPrincipal = Depends(agent_only),
+                                 session: AsyncSession = Depends(get_session),
+                                 identity: IdentityClient = Depends(get_identity)) -> dict:
+    """P2.5: a sourcing ticket approved on procurement's price before P2.5 ("waits for the PO", no RFQ): the
+    assigned agent asks the vendor for a formal quote; then finalise, budget, 10% rule and the PO as usual."""
+    async def run():
+        from datetime import datetime, timezone
+        ticket = await V.get_ticket(session, number, lock=True)
+        FIN._assigned_only(ticket, user.user_id)
+        req = await session.get(Requisition, ticket.requisition_id)
+        if req.source != "non_catalogue" or ticket.status != "in_progress" or await RFQ.latest_rfq(session, ticket):
+            raise PurchaseError(409, "quote_not_due", f"{ticket.ticket_number} is not an approved sourcing ticket "
+                                                      "waiting for the vendor's quote.")
+        rfq = await SOURCING.request_quote(session, identity, ticket, req, now=datetime.now(timezone.utc),
+                                           by=str(user.user_id))
+        return {"action": "quote_requested", "ticket_number": ticket.ticket_number, "rfq_round": rfq.round}
+    return await commit_or_keep(session, run())
 
 
 # ---------------------------------------------------------------- P2.2: vendor quotes (finance agents)
@@ -279,6 +305,27 @@ async def po_retry(number: str, user: UserPrincipal = Depends(agent_only),
     """"Raise PO again" (owner decision Q7): the ASSIGNED agent, after fixing what held the PO. Every check runs
     again, the budget lock included."""
     return await commit_or_keep(session, PO.retry(session, identity, user.user_id, number))
+
+
+class DeliveryDateBody(Body):
+    date: str = Field(min_length=10, max_length=10)        # YYYY-MM-DD
+    reason: str = Field(min_length=1, max_length=PO_REPLIES.MAX_REASON)
+
+
+@router.post("/{number}/po/delivery-date")
+async def po_delivery_date(number: str, body: DeliveryDateBody, user: UserPrincipal = Depends(agent_only),
+                           session: AsyncSession = Depends(get_session),
+                           identity: IdentityClient = Depends(get_identity)) -> dict:
+    """P2.5 (owner decision Q5): the assigned agent sets the vendor's delivery date with a reason (source agent),
+    e.g. when the reply needs review or the vendor confirmed by phone."""
+    from datetime import date
+    try:
+        value = date.fromisoformat(body.date)
+    except ValueError:
+        raise PurchaseError(422, "invalid_fields", "Some fields are not valid.", details={"errors": [
+            {"field": "date", "message": "must be a date like 2026-12-05"}]}) from None
+    return await commit_or_keep(session, PO_REPLIES.set_date(session, identity, user.user_id, number, value,
+                                                             body.reason))
 
 
 @router.get("/{number}/po/pdf")

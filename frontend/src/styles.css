@@ -21,6 +21,11 @@ body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-seri
 h2 { font-size: 16px; margin: 0 0 6px; }
 h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 6px; }
 h4 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 6px; }
+/* P2.5 fix 6a: a status pill inside a heading reads as written ("Finalised, PO on hold"), never in capitals */
+h3 .pill, h4 .pill { text-transform: none; letter-spacing: normal; }
+/* P2.5 (Q11): a newer build is deployed than the one this tab runs */
+.update-bar { display: flex; gap: 12px; align-items: center; justify-content: center; padding: 8px 16px;
+  background: #fff4d6; border-bottom: 1px solid #e8c766; font-size: 14px; }
 label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
 input, textarea, select { width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; background: #fff; }
 input[type="checkbox"] { width: auto; }

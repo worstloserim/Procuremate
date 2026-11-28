@@ -67,6 +67,14 @@ def test_answer_is_json_from_the_heavy_model_with_pii_masked_and_usage_logged(cl
     assert rows == [("p2p_quote_read", "service:p2p", get_settings().groq_heavy_model, True)]
 
 
+def test_po_date_step_uses_the_light_model(client):
+    """P2.5 (owner decision Q12): reading the delivery date of a PO reply is allow-listed, on the light model."""
+    r = call(client, body(step="p2p_po_date_read"))
+    assert r.status_code == 200, r.text
+    assert client.seen[0]["model"] == get_settings().groq_light_model
+    assert client.seen[-1]["usage_rows"][0][:2] == ("p2p_po_date_read", "service:p2p")
+
+
 def test_step_must_be_allowed(client):
     r = call(client, body(step="generate"))
     assert r.status_code == 422 and r.json()["code"] == "step_not_allowed"

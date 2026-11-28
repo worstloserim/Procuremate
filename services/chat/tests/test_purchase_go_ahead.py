@@ -89,6 +89,19 @@ async def test_go_ahead_with_a_wrong_code_sends_nothing_and_says_why():
 
 
 @pytest.mark.asyncio
+async def test_a_wrong_code_reply_asks_only_once():
+    """P2.5 fix 6d: P2P's "Please check the task code." is the one ask; no second "Please give the correct code"."""
+    message = BASE + ", send for approval"
+    p2p = FakeP2P()
+    p2p.code_answers = [P2PRefused(422, "wrong_code", "Task code T01 does not exist under project PRJ-101. Please "
+                                                      "check the task code.", {"which": "task"})]
+    chat, _ = chat_for(message, p2p)
+    answer = (await chat.say(message))["answer"]
+    assert answer.count("Please check the task code.") == 1 and "correct code" not in answer
+    assert "connect you with finance support" in answer
+
+
+@pytest.mark.asyncio
 async def test_go_ahead_with_a_budget_hold_sends_nothing():
     message = BASE + " bhej do"
     p2p = FakeP2P()

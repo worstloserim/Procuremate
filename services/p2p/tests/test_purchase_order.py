@@ -101,8 +101,9 @@ async def test_finalise_raises_the_po_commits_the_budget_and_emails_the_vendor(s
     s = await sel(session, w)
     assert s.status == "po_raised" and s.po_hold_reason is None
     due = (await session.scalars(select(Reminder).where(Reminder.ticket_id == w.ticket.id,
-                                                        Reminder.status == "due"))).all()
-    assert due == []                                                        # quote_validity stopped
+                                                        Reminder.status == "due").order_by(Reminder.due_at))).all()
+    # quote_validity stopped; P2.5: the PO's 24 h vendor reminder and 48 h agent alert are due
+    assert [(r.kind, r.po_id) for r in due] == [("po_vendor_reminder", po.id), ("po_agent_alert", po.id)]
     event = (await events(session, "p2p.po_raised", ticket_number=w.ticket.ticket_number))[0]
     assert event["po_number"] == po.po_number and event["committed_after"] == str(budget.committed)
     assert "@" not in str(event)
@@ -210,8 +211,8 @@ async def test_holds_then_raise_po_again(session, identity, tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_an_expired_quote_holds_the_po(session, identity, tmp_path, monkeypatch, fmt):
-    """Q5: hold with reason quote_expired; the fresh RFQ comes in P2.5."""
+async def test_an_expired_quote_starts_fresh_quotes(session, identity, tmp_path, monkeypatch, fmt):
+    """P2.5 (Q7): at PO time an expired quote no longer holds the PO: RFQ round 2 starts at once."""
     w = await build(session, identity, tmp_path, monkeypatch)
     await set_po_company(session, po_number_format=fmt)
     await recommended_world(session, identity, w)
@@ -222,8 +223,8 @@ async def test_an_expired_quote_holds_the_po(session, identity, tmp_path, monkey
     s = await sel(session, w)
     later = s.quote_expires_at + timedelta(hours=1)
     done = await PO.retry(session, identity, w.agent, w.ticket.ticket_number, now=later)
-    assert done["action"] == "po_on_hold" and done["po_hold_reason"] == "quote_expired"
-    assert "quote expired" in (await notes(session, w.ticket, "work"))[-1].body
+    assert done["action"] == "fresh_rfq"
+    assert (await session.get(Selection, s.id, populate_existing=True)).status == "superseded"
     assert await po_of(session, w.ticket) is None
 
 

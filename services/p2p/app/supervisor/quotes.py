@@ -243,7 +243,7 @@ async def _context(session: AsyncSession, email: EmailMessage):
     req = await session.get(Requisition, rfq.requisition_id)
     line = await session.scalar(select(RequisitionLine).where(RequisitionLine.requisition_id == req.id,
                                                               RequisitionLine.line_no == 1))
-    item = await session.get(Item, line.item_id)
+    item = await RFQ.ordered_item(session, line)      # P2.5: also an item that is not in the catalogue
     return row, rfq, req, line, item
 
 
@@ -271,7 +271,7 @@ async def run_one(session: AsyncSession, reminder_id: int, email_id: uuid.UUID |
         # The model call runs while only this reminder row is locked (owner decision B6).
         result = await reader.read(email_text=email.body or "",
                                    pdf_text="\n".join(a.extracted_text or "" for a in attachments),
-                                   item=f"{item.name} ({item.item_code})", quantity=line.quantity, unit=item.unit,
+                                   item=RFQ.label(item), quantity=line.quantity, unit=item.unit,
                                    flags=flags)
         flags = result.flags or flags
     quote.read_attempts += 1

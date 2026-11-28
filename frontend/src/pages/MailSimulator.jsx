@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { canAddVendorReply, canReadMail, quoteFlagText, rfqReference, vendorReplyProblem } from "../lib/p2p.js";
+import { canAddVendorReply, canReadMail, canReplyTo, quoteFlagText, replyReference, vendorReplyProblem }
+  from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
 /** Inbox of the P2P mail simulator (MAIL_MODE=simulator; owner decision Q3, 25 Nov): what P2P "sent", newest first.
@@ -30,7 +31,7 @@ export default function MailSimulator({ user }) {
   }, [load]);
 
   function replyTo(m) {
-    setPrefill({ reference: rfqReference(m.subject), from_address: m.to[0] ?? "", key: m.message_id });
+    setPrefill({ reference: replyReference(m.subject), from_address: m.to[0] ?? "", key: m.message_id });
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -69,7 +70,7 @@ export default function MailSimulator({ user }) {
                     {"\n\n"}{m.body}
                   </pre>
                   {m.flags.map((f) => <p key={f} className="error-text small">{quoteFlagText(f)}</p>)}
-                  {writer && m.kind === "rfq" && m.direction === "out" && (
+                  {writer && canReplyTo(m) && (
                     <button className="ghost small" onClick={() => replyTo(m)}>Add vendor reply…</button>
                   )}
                 </>
@@ -101,7 +102,7 @@ function VendorReplyForm({ prefill, onSaved }) {
     setError(null);
     setDone(null);
     const data = new FormData();
-    data.append("reference", rfqReference(form.reference));
+    data.append("reference", replyReference(form.reference));
     data.append("from_address", form.from_address.trim());
     data.append("text", form.text);
     if (file) data.append("pdf", file);
@@ -123,12 +124,14 @@ function VendorReplyForm({ prefill, onSaved }) {
     <form className="card" onSubmit={save}>
       <h2>Add a vendor reply</h2>
       <p className="muted small">
-        Simulates a vendor answering an RFQ email. Vendor text is treated as data only. Bank details are removed and
-        never stored.
+        Simulates a vendor answering an RFQ email (reference RT0000012 / V0003) or a purchase order email (reference
+        PO/2026-27/00001 / RT0000012, the vendor's delivery date). Vendor text is treated as data only. Bank details
+        are removed and never stored.
       </p>
       <div className="row tight">
-        <input value={form.reference} onChange={set("reference")} placeholder="RFQ reference: RT0000012 / V0003"
-          aria-label="RFQ reference" maxLength={80} />
+        <input value={form.reference} onChange={set("reference")}
+          placeholder="Reference: RT0000012 / V0003 or PO/2026-27/00001 / RT0000012"
+          aria-label="Reference" maxLength={80} />
         <input value={form.from_address} onChange={set("from_address")} placeholder="From: the vendor's email"
           aria-label="From" maxLength={254} />
       </div>
@@ -143,7 +146,7 @@ function VendorReplyForm({ prefill, onSaved }) {
       {done && (
         <p className="note">
           {done.created ? "Reply saved" : "This reply was already saved"} for {done.ticket_number} / {done.vendor_code};
-          the bot reads it now. See P2P tickets &gt; RFQ.
+          the bot reads it now. See P2P tickets &gt; {done.kind === "po_reply" ? "Purchase order" : "RFQ"}.
           {done.flags.map((f) => <span key={f} className="error-text"><br />{quoteFlagText(f)}</span>)}
         </p>
       )}

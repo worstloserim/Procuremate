@@ -171,7 +171,9 @@ export function rfqTone(status) {
 /** "RFQ round 1 · 2 of 3 vendors asked · 0 quotes received · 1 declined · below minimum" */
 export function rfqHeader(rfq) {
   if (!rfq) return "";
-  const parts = [`RFQ round ${rfq.round}`, `${rfq.vendors_asked} of ${rfq.min_quotes} vendors asked`,
+  // P2.5: fresh quotes (the chosen quote expired) and the one vendor procurement found are named
+  const purpose = { fresh_quotes: " (fresh quotes)", sourcing: " (vendor found by procurement)" }[rfq.purpose] ?? "";
+  const parts = [`RFQ round ${rfq.round}${purpose}`, `${rfq.vendors_asked} of ${rfq.min_quotes} vendors asked`,
     `${rfq.received} quote${rfq.received === 1 ? "" : "s"} received`];
   if (rfq.declined) parts.push(`${rfq.declined} declined`);
   if (rfq.below_minimum) parts.push("below minimum");
@@ -272,11 +274,32 @@ export function rfqReference(text) {
   return match ? `${match[1].toUpperCase()} / ${match[2].toUpperCase()}` : "";
 }
 
+/** P2.5: "Purchase order PO/2026-27/00001 / RT0000012" -> "PO/2026-27/00001 / RT0000012", or "" (same rule as
+ *  P2P's find_po_reference: the RT number after the last " / ", the PO number before it; never an RFQ reference). */
+export function poReference(text) {
+  if (rfqReference(text)) return "";
+  const match = /^\s*(?:re:\s*)?(?:purchase\s+order\s+)?(\S.*?)\s*\/\s*(RT\d{7})\s*$/i.exec(text ?? "");
+  if (!match || !match[1].replace(/[/\s]/g, "")) return "";
+  return `${match[1].trim()} / ${match[2].toUpperCase()}`;
+}
+
+/** The reference a vendor reply carries: an RFQ one or (P2.5) a PO one, or "". */
+export function replyReference(text) {
+  return rfqReference(text) || poReference(text);
+}
+
+/** P2.5: the outgoing emails a vendor may answer in the simulator (the RFQ and the purchase order). */
+export function canReplyTo(message) {
+  return message?.direction === "out" && (message.kind === "rfq" || message.kind === "po_sent");
+}
+
 export const MAX_PDF_MB = 5;   // P2P's QUOTE_PDF_MAX_MB default; P2P checks it again
 
 /** Problem with the vendor reply form, or null. file: { name, size } or null. */
 export function vendorReplyProblem(form, file) {
-  if (!rfqReference(form.reference)) return "Give the RFQ reference, for example RT0000012 / V0003.";
+  if (!rfqReference(form.reference) && !poReference(form.reference)) {
+    return "Give the RFQ reference (RT0000012 / V0003) or the PO reference (PO/2026-27/00001 / RT0000012).";
+  }
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test((form.from_address ?? "").trim())) return "Give the sender's email address.";
   if (!(form.text ?? "").trim() && !file) return "Paste the email text or attach the PDF.";
   if (file && !/\.pdf$/i.test(file.name)) return "Only PDF files can be attached.";
@@ -318,6 +341,49 @@ export function penaltyText(penalty) {
   return `${Number(penalty.pct_per_day)}% per day${grace}, at most ${Number(penalty.max_pct)}% (${whose})`;
 }
 
+// ---------------------------------------------------------------- the vendor's delivery date (Batch P2.5)
+const DATE_STATUS = {
+  waiting: "Waiting for the vendor's date",
+  confirmed: "Confirmed by the vendor",
+  later: "Vendor's date is LATER than Deliver by",
+  needs_review: "Vendor reply needs review",
+};
+
+export function deliveryDateLabel(po) {
+  if (!po || po.state !== "raised") return null;
+  const label = DATE_STATUS[po.delivery_date_status] ?? po.delivery_date_status;
+  if (po.vendor_delivery_date && (po.delivery_date_status === "confirmed" || po.delivery_date_status === "later")) {
+    const who = po.date_set_by && po.date_set_by !== "bot" ? " (set by the finance agent)" : "";
+    return `${label}: ${poDate(po.vendor_delivery_date)}${who}`;
+  }
+  return label;
+}
+
+export function deliveryDateTone(po) {
+  if (po?.delivery_date_status === "confirmed") return "ok";
+  if (po?.delivery_date_status === "later" || po?.delivery_date_status === "needs_review") return "bad";
+  return "warn";
+}
+
+/** "Set delivery date" (owner decision Q5): the ASSIGNED agent, while the ticket is open. */
+export function canSetDeliveryDate(ticket, userId) {
+  return isAssignedAgent(ticket, userId) && ticket?.po?.state === "raised" && Boolean(ticket?.po?.can_set_date);
+}
+
+/** Problem with the Set delivery date form, or null. P2P checks the same again. */
+export function deliveryDateProblem(value, reason, poDateIso) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value ?? "")) return "Pick the date.";
+  if (poDateIso && value < poDateIso) return "The date must be on or after the PO date.";
+  if (!(reason ?? "").trim()) return "Give a reason (for example: confirmed by phone).";
+  if (reason.length > MAX_REASON) return `At most ${MAX_REASON} characters.`;
+  return null;
+}
+
+/** "Request the vendor's quote" (P2.5): an approved sourcing ticket of the old flow, assigned agent only. */
+export function canRequestQuote(ticket, userId) {
+  return isAssignedAgent(ticket, userId) && waitsForPo(ticket);
+}
+
 /** The PDF download path in P2P (always a download: P2P sends Content-Disposition attachment). */
 export function poPdfPath(ticketNumber) {
   return `/tickets/${encodeURIComponent(ticketNumber)}/po/pdf`;
@@ -343,7 +409,11 @@ const SELECTION_LABELS = {
   po_on_hold: "Finalised, PO on hold",
   po_raised: "PO raised",
   closed: "Closed",
+  superseded: "Replaced by fresh quotes",                        // P2.5: the quote expired before the PO
+  awaiting_approval: "Waiting for the requester and the partner", // P2.5: a sourcing quote, before approval
 };
+/** Every selection status P2P can send (P2.5 label test: a raw status must never show). */
+export const SELECTION_STATUSES = Object.keys(SELECTION_LABELS);
 
 /** P2.3a: a recommendation waits for the ASSIGNED agent: "you" for them, their name for everyone else. */
 export function selectionLabel(status, waitingFor = "you") {

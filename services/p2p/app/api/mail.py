@@ -5,6 +5,8 @@
   POST /mail/simulator/vendor-replies   P2.2: add a simulated vendor reply to an RFQ (multipart form: reference
                                         "RT0000012 / V0003", from_address, text and/or one PDF). Roles: finance
                                         agents and procurement (owner decision B3, 27 Nov). Real Outlook comes later.
+                                        P2.5: the reference "PO/2026-27/00001 / RT0000012" adds a reply to a PO
+                                        (the vendor's delivery date, app/supervisor/po_replies.py).
 
 Only with MAIL_MODE=simulator (otherwise 404: real mail is read in Outlook).
 After the reply is saved, the API tries to read it once in the background (B6); the P2P worker reads anything
@@ -25,6 +27,8 @@ from app.db import get_session
 from app.mail.adapter import INBOX_LIMIT
 from app.models import EmailAttachment, EmailMessage, Ticket
 from app.settings import get_settings
+from app.mail import inbound as IN
+from app.supervisor import po_replies as PO_REPLIES
 from app.supervisor import quotes as QUOTES
 from app.tools.errors import commit_or_keep
 
@@ -62,9 +66,9 @@ async def simulator_messages(limit: int = Query(default=50, ge=1, le=INBOX_LIMIT
         numbers = dict((await session.execute(select(Ticket.id, Ticket.ticket_number)
                                               .where(Ticket.id.in_(ids)))).all())
     files: dict = {}
-    inbound = [m.id for m in messages if m.direction == "in"]
-    if inbound:
-        for a in (await session.scalars(select(EmailAttachment).where(EmailAttachment.email_id.in_(inbound)))).all():
+    with_files = [m.id for m in messages]       # P2.5: outgoing PO emails show their PDF too (name and size only)
+    if with_files:
+        for a in (await session.scalars(select(EmailAttachment).where(EmailAttachment.email_id.in_(with_files)))).all():
             files.setdefault(a.email_id, []).append(a)
     return {"messages": [message_view(m, numbers, files) for m in messages]}
 
@@ -72,6 +76,11 @@ async def simulator_messages(limit: int = Query(default=50, ge=1, le=INBOX_LIMIT
 def get_quote_reader():
     """The background read (B6). Tests replace it, because their data is in a rolled-back transaction."""
     return QUOTES.read_now
+
+
+def get_po_reply_reader():
+    """P2.5: the background read of a reply to a PO email (tests replace it, as above)."""
+    return PO_REPLIES.read_now
 
 
 @router.post("/simulator/vendor-replies", status_code=201)
@@ -82,7 +91,7 @@ async def add_vendor_reply(background: BackgroundTasks,
                            pdf: Annotated[UploadFile | None, File()] = None,
                            user: UserPrincipal = Depends(auth.require_role(*REPLY_WRITERS)),
                            session: AsyncSession = Depends(get_session),
-                           read_now=Depends(get_quote_reader)) -> dict:
+                           read_now=Depends(get_quote_reader), read_po_now=Depends(get_po_reply_reader)) -> dict:
     _simulator_only()
     upload = None
     if pdf is not None and pdf.filename:
@@ -90,6 +99,13 @@ async def add_vendor_reply(background: BackgroundTasks,
         raw = await pdf.read(limit + 1)            # one byte more than allowed is enough to refuse it
         upload = (pdf.filename, pdf.content_type or "", raw)
     request_id = get_request_id()
+    if IN.find_po_reference(reference):            # P2.5: "PO/2026-27/00001 / RT0000012" -> a reply to the PO
+        result = await commit_or_keep(session, PO_REPLIES.receive_po_reply(
+            session, user_id=user.user_id, reference_text=reference, from_address=from_address, text=text,
+            pdf=upload, request_id=request_id))
+        if result["created"]:
+            background.add_task(read_po_now, uuid.UUID(result["email_id"]), request_id)
+        return result
     result = await commit_or_keep(session, QUOTES.receive_reply(
         session, user_id=user.user_id, reference=reference, from_address=from_address, text=text, pdf=upload,
         request_id=request_id))

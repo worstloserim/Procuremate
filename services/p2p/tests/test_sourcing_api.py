@@ -78,10 +78,20 @@ async def test_procurement_sees_the_agent_name_and_identity_down_is_soft(api, se
 
 @pytest.mark.asyncio
 async def test_vendor_found_then_the_requester_confirms_on_my_requests(api, session, identity):  # noqa: F811
+    from app.models import Ticket
+    from app.supervisor import approval as A
+    from app.supervisor import finalise as FIN
+    from sqlalchemy import select
+    from tests.quote_data import FakeChat, now_plus, reader, reply
+    from tests.test_sourcing import vendor_quote
+    await only_these_agents(session)
+    agent = await make_agent(session, identity)
     w = await make_world(session, identity)
+    w.agent = agent
     identity.add_procurement("buyer.api2@company.com")
     number = await raise_sourcing_rt(api, w)
     vendor = await make_vendor(session, w.item, 1000)
+    vendor.quote_email = f"q.{vendor.vendor_code.lower()}@vendor.example"
     # the fixture signs in ONE user at a time, so each client is made right before it is used
     r = await api("employee", user_id=w.employee).post(f"/tickets/{number}/sourcing/vendor-found", json={})
     assert r.status_code == 403
@@ -89,7 +99,14 @@ async def test_vendor_found_then_the_requester_confirms_on_my_requests(api, sess
                                       json={"vendor_code": vendor.vendor_code, "unit_price": "4500",
                                             "lead_time_days": 10})
     assert r.status_code == 200, r.text
-    assert r.json()["status"] == "awaiting_requester_confirmation"
+    assert r.json()["status"] == "awaiting_procurement" and r.json()["sourcing"]["status"] == "quote_requested"
+
+    # P2.5 option A: the vendor's quote is read and the assigned agent finalises it
+    ticket = await session.scalar(select(Ticket).where(Ticket.ticket_number == number))
+    text, facts = vendor_quote(4500)
+    result = await reply(session, w, ticket, vendor, text)
+    await A.run_due(session, now=now_plus(), identity=identity, quote_reader=reader(FakeChat(facts)))
+    await FIN.finalise(session, identity, agent, number, uuid.UUID(result["quote_id"]), None)
 
     employee = api("employee", user_id=w.employee)
     mine = next(t for t in (await employee.get("/my/tickets")).json()["tickets"] if t["ticket_number"] == number)
