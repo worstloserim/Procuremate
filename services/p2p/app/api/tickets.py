@@ -5,13 +5,15 @@ Roles (deny by default):
   procurement             procurement (PT) tickets: list, detail, work notes. P1.7: also the RTs of items that are
                           not in the catalogue: work and customer notes, and the sourcing actions
                           POST /tickets/{number}/sourcing/wait | not-available | vendor-found
+P2.2 (finance agents): POST /tickets/{number}/quotes/{quote_id}/fields/{field} (correct a value with a reason),
+POST /tickets/{number}/quotes/{quote_id}/complete, GET /tickets/{number}/attachments/{id} (quote PDF download).
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from ff_auth import AuthError, UserPrincipal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -20,8 +22,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.master_data import get_identity
 from app.clients.identity import IdentityClient, IdentityUnavailable
 from app.core.auth import auth
+from app.core.wiring import get_store
 from app.db import get_session
-from app.models import FinanceAgent, Requisition, Ticket
+from app.models import EmailAttachment, EmailMessage, FinanceAgent, Requisition, Ticket
+from app.supervisor import quotes as QUOTES
 from app.supervisor import sourcing as SOURCING
 from app.tickets import views as V
 from app.tools import ticket as T
@@ -193,3 +197,58 @@ async def sourcing_vendor_found(number: str, body: VendorFoundBody, user: UserPr
                                 session: AsyncSession = Depends(get_session)) -> dict:
     return await commit_or_keep(session, SOURCING.vendor_found(session, user.user_id, number,
                                                                body.model_dump(exclude_none=True)))
+
+
+# ---------------------------------------------------------------- P2.2: vendor quotes (finance agents)
+class FieldBody(Body):
+    value: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=QUOTES.MAX_REASON)
+
+
+class CompleteBody(Body):
+    note: str | None = Field(default=None, max_length=QUOTES.MAX_REASON)
+
+
+@router.post("/{number}/quotes/{quote_id}/fields/{field}")
+async def correct_quote_field(number: str, quote_id: uuid.UUID, field: str, body: FieldBody,
+                              user: UserPrincipal = Depends(agent_only),
+                              session: AsyncSession = Depends(get_session)) -> dict:
+    """The agent corrects one value with a reason (source = agent, audit event p2p.quote_field_corrected)."""
+    async def run():
+        ticket = await _visible(session, user, number)
+        return await QUOTES.correct_field(session, user.user_id, ticket, quote_id, field, body.value, body.reason)
+    return await commit_or_keep(session, run())
+
+
+@router.post("/{number}/quotes/{quote_id}/complete")
+async def complete_quote(number: str, quote_id: uuid.UUID, body: CompleteBody,
+                         user: UserPrincipal = Depends(agent_only),
+                         session: AsyncSession = Depends(get_session)) -> dict:
+    async def run():
+        ticket = await _visible(session, user, number)
+        return await QUOTES.mark_complete(session, user.user_id, ticket, quote_id, body.note)
+    return await commit_or_keep(session, run())
+
+
+@router.get("/{number}/attachments/{attachment_id}")
+async def download_attachment(number: str, attachment_id: uuid.UUID, user: UserPrincipal = Depends(reader),
+                              session: AsyncSession = Depends(get_session)) -> Response:
+    """A vendor's quote PDF, only for staff who can see the ticket (owner decision B2). Always a download
+    (Content-Disposition: attachment), never shown inline in the browser. Read only: no outbox event."""
+    ticket = await _visible(session, user, number)
+    found = (await session.execute(select(EmailAttachment, EmailMessage)
+                                   .join(EmailMessage, EmailMessage.id == EmailAttachment.email_id)
+                                   .where(EmailAttachment.id == attachment_id,
+                                          EmailMessage.ticket_id == ticket.id))).first()
+    if found is None:
+        raise PurchaseError(404, "attachment_not_found", "This file does not belong to the ticket.")
+    attachment = found[0]
+    if not attachment.stored:
+        raise PurchaseError(404, "attachment_not_stored",
+                            "This PDF was not stored because it contained bank details; only its hash is kept.")
+    data = await get_store().get(attachment.storage_key)
+    log.info("attachment_downloaded", extra={"ticket": ticket.ticket_number, "size": len(data)})
+    name = f"{ticket.ticket_number}-quote-{str(attachment.id)[:8]}.pdf"   # our own name, not the vendor's
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"',
+                             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})

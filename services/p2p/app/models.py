@@ -1,5 +1,6 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
-p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ)."""
+p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ,
+p0008 vendor quotes)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -316,6 +317,7 @@ class Reminder(Base):
     approval_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("partner_approvals.id"))
     sourcing_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sourcing.id"))
     rfq_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("rfqs.id"))   # P2.1
+    email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))  # P2.2
     seq: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     due_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     status: Mapped[str] = mapped_column(Text, server_default=text("'due'"))   # due | done | cancelled
@@ -367,10 +369,34 @@ class EmailMessage(Base):
     cc_user_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)), server_default=text("'{}'"))
     subject: Mapped[str] = mapped_column(Text)
     body: Mapped[str] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(Text, server_default=text("'queued'"))   # queued | sent | failed
+    status: Mapped[str] = mapped_column(Text, server_default=text("'queued'"))   # queued | sent | failed | received
     vendor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))   # P2.1
+    # P2.2: an inbound vendor reply (direction 'in') is linked to its RFQ vendor row and the RFQ email it answers
+    rfq_vendor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("rfq_vendors.id"))
+    in_reply_to: Mapped[str | None] = mapped_column(Text)
+    received_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))   # who added it in the simulator
+    flags: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
     created_at: Mapped[datetime] = _now()
     sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+
+
+class EmailAttachment(Base):
+    """A PDF attached to a vendor reply (P2.2). stored = False: bank details were found, so the file is not kept,
+    only its hash and the masked text (owner decision A2, 27 Nov)."""
+    __tablename__ = "email_attachments"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    email_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))
+    file_name: Mapped[str] = mapped_column(Text)
+    content_type: Mapped[str] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(Text)
+    pages: Mapped[int | None] = mapped_column(Integer)
+    extracted_text: Mapped[str | None] = mapped_column(Text)
+    problem: Mapped[str | None] = mapped_column(Text)   # encrypted | too_many_pages | unreadable | no_text
+    stored: Mapped[bool] = mapped_column(Boolean)
+    storage_key: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
 
 
 # ---------------------------------------------------------------- RFQ (section 4 stage 6; p0007, P2.1)
@@ -388,6 +414,7 @@ class Rfq(Base):
     vendors_mapped: Mapped[int] = mapped_column(Integer)
     vendors_asked: Mapped[int] = mapped_column(Integer)
     min_quotes: Mapped[int] = mapped_column(Integer)
+    first_quote_noted_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))   # P2.2
     created_at: Mapped[datetime] = _now()
 
 
@@ -405,3 +432,42 @@ class RfqVendor(Base):
     due_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     replied_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     created_at: Mapped[datetime] = _now()
+
+
+# ---------------------------------------------------------------- quotes (section 4 stage 6; p0008, P2.2)
+class Quote(Base):
+    """One vendor reply read as a quote. status: reading -> complete | incomplete | declined | needs_review.
+    A later reply from the same vendor supersedes it (is_current False); it stays for history."""
+    __tablename__ = "quotes"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    rfq_vendor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("rfq_vendors.id"))
+    email_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"), unique=True)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'reading'"))
+    is_current: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    superseded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("quotes.id"))
+    superseded_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    flags: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    read_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    model: Mapped[str | None] = mapped_column(Text)
+    read_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    missing_asked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    completed_by: Mapped[str | None] = mapped_column(Text)
+    completed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+
+
+class QuoteField(Base):
+    """One value of a quote: where it came from (model | agent | default) and the plain-code check
+    (ok | needs_review | missing)."""
+    __tablename__ = "quote_fields"
+
+    quote_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("quotes.id"), primary_key=True)
+    field: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[str | None] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    check_status: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(Text)
+    set_by: Mapped[str] = mapped_column(Text)
+    set_at: Mapped[datetime] = _now()

@@ -31,7 +31,8 @@ test("the P2P roles get their pages: Data admin for data_admin and procurement, 
   for (const role of ["data_admin", "procurement", "partner"]) assert.ok(ALL_ROLES.includes(role));
   const ids = (roles) => screensFor(roles).map((s) => s.id);
   assert.deepEqual(ids(["data_admin"]), ["chat", "myrequests", "dataadmin", "mailsim", "account"]);   // P1.6
-  assert.deepEqual(ids(["procurement"]), ["chat", "myrequests", "p2ptickets", "dataadmin", "account"]);
+  // P2.2 (owner decision B3): procurement adds vendor replies on the Mail simulator page
+  assert.deepEqual(ids(["procurement"]), ["chat", "myrequests", "p2ptickets", "dataadmin", "mailsim", "account"]);
   assert.deepEqual(ids(["employee", "partner"]), ["chat", "myrequests", "myprojects", "approvals", "account"]);
   assert.ok(!ids(["employee"]).includes("dataadmin") && !ids(["employee"]).includes("myprojects"));
 });

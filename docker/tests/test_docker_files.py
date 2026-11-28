@@ -239,6 +239,30 @@ def test_chat_reaches_p2p_directly_with_the_service_key():
     assert "P2P_URL=http://127.0.0.1:8005" in native
 
 
+def test_p2p_reaches_chat_directly_and_keeps_quote_pdfs_in_a_volume():
+    # P2.2 (owner decisions B1, B2): the quote reader calls Chat's /internal/llm/json on the container name; PDFs
+    # are kept in the p2p_files volume (MinIO bucket financeflow-p2p when STORAGE_BACKEND=s3)
+    example = (ROOT / "services" / "p2p" / ".env.docker.example").read_text(encoding="utf-8")
+    assert "CHAT_URL=http://chat:8003" in example and "P2P_STORAGE_DIR=/data/files" in example
+    api = COMPOSE["services"]["p2p"]
+    assert "p2p_files:/data/files" in api["volumes"] and "p2p_files" in COMPOSE["volumes"]
+    assert api["environment"]["S3_SECRET_KEY"] == "${MINIO_ROOT_PASSWORD:-}"
+    assert "local/financeflow-p2p" in " ".join(COMPOSE["services"]["minio-init"]["entrypoint"])
+    native = (ROOT / "services" / "p2p" / ".env.example").read_text(encoding="utf-8")
+    assert "# CHAT_URL=http://127.0.0.1:8003" in native and "# GST_ALLOWED_RATES=0,5,18,40" in native
+
+
+def test_chat_internal_llm_is_blocked_at_the_gateway_and_smoke_checks_it():
+    # P2.2 (owner decision B1): /internal is never routed, also not /api/chat/internal/llm/json
+    conf = (ROOT / "docker" / "nginx" / "default.conf").read_text(encoding="utf-8")
+    block = re.search(r"location ~ (\S+)\s+\{ return 404; \}", conf[conf.index("Service-to-service APIs"):])
+    pattern = re.compile(block.group(1))
+    for path in ("/api/chat/internal/llm/json", "/internal/llm/json"):
+        assert pattern.search(path), path
+    smoke = (ROOT / "scripts" / "docker_smoke.ps1").read_text(encoding="utf-8")
+    assert '"/api/chat/internal/llm/json"' in smoke and 'Expect "POST $path (P2P only)" POST "$gw$path" 404' in smoke
+
+
 def _powershell() -> str | None:
     return shutil.which("powershell.exe") or shutil.which("pwsh")
 

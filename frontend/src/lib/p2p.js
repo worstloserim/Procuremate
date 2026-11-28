@@ -168,13 +168,120 @@ export function rfqTone(status) {
   return "warn";
 }
 
-/** "RFQ round 1 · 2 of 3 vendors asked · 0 quotes received · below minimum" */
+/** "RFQ round 1 · 2 of 3 vendors asked · 0 quotes received · 1 declined · below minimum" */
 export function rfqHeader(rfq) {
   if (!rfq) return "";
   const parts = [`RFQ round ${rfq.round}`, `${rfq.vendors_asked} of ${rfq.min_quotes} vendors asked`,
     `${rfq.received} quote${rfq.received === 1 ? "" : "s"} received`];
+  if (rfq.declined) parts.push(`${rfq.declined} declined`);
   if (rfq.below_minimum) parts.push("below minimum");
   return parts.join(" · ");
+}
+
+// ---------------------------------------------------------------- vendor quotes (Batch P2.2)
+const QUOTE_LABELS = {
+  reading: "Being read",
+  complete: "Complete",
+  incomplete: "Incomplete",
+  declined: "Declined",
+  needs_review: "Needs review",
+};
+
+export function quoteStatusLabel(status) {
+  return QUOTE_LABELS[status] ?? status;
+}
+
+export function quoteTone(status) {
+  if (status === "complete") return "ok";
+  if (status === "declined") return "bad";
+  if (status === "reading") return "info";
+  return "warn";
+}
+
+const SOURCE_LABELS = { model: "Read by bot", agent: "Set by agent", default: "Default" };
+
+/** Where a quote value came from (model | agent | default). */
+export function quoteSourceLabel(source) {
+  return SOURCE_LABELS[source] ?? source;
+}
+
+const CHECK_LABELS = { ok: "OK", needs_review: "Check", missing: "Missing" };
+
+export function quoteCheckLabel(check) {
+  return CHECK_LABELS[check] ?? check;
+}
+
+export function quoteCheckTone(check) {
+  if (check === "ok") return "ok";
+  if (check === "missing") return "bad";
+  return "warn";
+}
+
+const MONEY_FIELDS = ["unit_price", "total"];
+
+/** A quote value for the table: money as ₹1,88,800, GST as 18%, empty as "–". */
+export function quoteValueText(field) {
+  if (field?.value == null || field.value === "") return "–";
+  if (MONEY_FIELDS.includes(field.field)) return rupees(field.value);
+  if (field.field === "gst_percent") return `${field.value}%`;
+  return String(field.value);
+}
+
+// Same words as P2P's work note (app/supervisor/quotes.py FLAG_TEXT), short for the panel.
+const FLAG_TEXT = {
+  bank_details_sent: "Vendor sent bank details: removed, PDF not stored. Ask the vendor for a clean copy.",
+  instruction_text_found: "The reply has text that looks like instructions to the bot. Read it yourself and fill "
+    + "the fields.",
+  blocked_text: "The reply has text the input guard does not allow. Read it yourself.",
+  text_cut: "The reply was too long; only the first part was read.",
+  no_text: "The reply has no text to read.",
+  pdf_encrypted: "The PDF is password protected.",
+  pdf_too_many_pages: "The PDF has too many pages to read.",
+  pdf_unreadable: "The PDF could not be read.",
+  pdf_no_text: "The PDF has no text (a scan?). No OCR yet: read it yourself.",
+  read_failed: "The model could not be reached. Fill the fields yourself.",
+  unreadable_answer: "The model's answer could not be read. Fill the fields yourself.",
+  rfq_closed: "The RFQ was closed before the reply was read.",
+};
+
+export function quoteFlagText(flag) {
+  return FLAG_TEXT[flag] ?? flag;
+}
+
+/** The agent can correct fields and mark complete only on a quote that has been read and is not declined. */
+export function canEditQuote(quote) {
+  return Boolean(quote) && !["reading", "declined"].includes(quote.status);
+}
+
+const AGENT_ROLE = "finance_support_agent";
+const MAIL_READERS = [AGENT_ROLE, "data_admin", "finance_admin", "auditor"];
+
+/** Who may add a simulated vendor reply (owner decision B3, 27 Nov). */
+export function canAddVendorReply(roles) {
+  return roles.includes(AGENT_ROLE) || roles.includes(PROCUREMENT);
+}
+
+/** Who may read the simulator inbox (same list as P2P's MAIL_READERS). */
+export function canReadMail(roles) {
+  return roles.some((r) => MAIL_READERS.includes(r));
+}
+
+/** "RFQ RT0000012 / V0003: 2 each Laptop" -> "RT0000012 / V0003", or "" (same rule as P2P's find_reference). */
+export function rfqReference(text) {
+  const match = /\b(RT\d{7})\s*\/\s*([A-Z0-9][A-Z0-9_-]{0,29})\b/i.exec(text ?? "");
+  return match ? `${match[1].toUpperCase()} / ${match[2].toUpperCase()}` : "";
+}
+
+export const MAX_PDF_MB = 5;   // P2P's QUOTE_PDF_MAX_MB default; P2P checks it again
+
+/** Problem with the vendor reply form, or null. file: { name, size } or null. */
+export function vendorReplyProblem(form, file) {
+  if (!rfqReference(form.reference)) return "Give the RFQ reference, for example RT0000012 / V0003.";
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test((form.from_address ?? "").trim())) return "Give the sender's email address.";
+  if (!(form.text ?? "").trim() && !file) return "Paste the email text or attach the PDF.";
+  if (file && !/\.pdf$/i.test(file.name)) return "Only PDF files can be attached.";
+  if (file && file.size > MAX_PDF_MB * 1024 * 1024) return `The PDF can be at most ${MAX_PDF_MB} MB.`;
+  return null;
 }
 
 /** A sourcing RT after approval has no RFQ: procurement already gave the vendor and the cost (owner, 27 Nov). */

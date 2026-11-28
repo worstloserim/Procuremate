@@ -2,7 +2,8 @@
 
   my_tickets()     the requester's own RT tickets with CUSTOMER notes only (work notes stay internal, section 12)
   list_tickets()   finance view: tickets with status, agent and age (procurement sees only procurement tickets)
-  ticket_detail()  work and customer notes, status history, linked tickets, the RFQ panel (P2.1)
+  ticket_detail()  work and customer notes, status history, linked tickets, the RFQ panel (P2.1) with each
+                   vendor's current quote (P2.2)
 """
 import uuid
 from datetime import datetime, timezone
@@ -11,8 +12,9 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.models import (Item, Project, Reminder, Requisition, RequisitionLine, Rfq, RfqVendor, Sourcing, Task, Ticket,
-                        TicketLink, TicketNote, TicketStatusHistory, Vendor)
+from app.models import (EmailAttachment, EmailMessage, Item, Project, Quote, QuoteField, Reminder, Requisition,
+                        RequisitionLine, Rfq, RfqVendor, Sourcing, Task, Ticket, TicketLink, TicketNote,
+                        TicketStatusHistory, Vendor)
 from app.tools.errors import PurchaseError
 from app.tools.ticket import CLOSED
 
@@ -156,13 +158,66 @@ async def rfq_view(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
         return None
     rows = (await session.execute(select(RfqVendor, Vendor).join(Vendor, Vendor.id == RfqVendor.vendor_id)
                                   .where(RfqVendor.rfq_id == rfq.id).order_by(Vendor.vendor_code))).all()
+    quotes = await _quotes(session, [r.id for r, _ in rows])
     return {"round": rfq.round, "status": rfq.status, "sent_at": _iso(rfq.sent_at), "due_at": _iso(rfq.due_at),
             "vendors_mapped": rfq.vendors_mapped, "vendors_asked": rfq.vendors_asked, "min_quotes": rfq.min_quotes,
             "below_minimum": rfq.vendors_asked < rfq.min_quotes,
             "received": sum(1 for r, _ in rows if r.status == "replied"),
+            "declined": sum(1 for r, _ in rows if r.status == "declined"),
             "vendors": [{"vendor_code": v.vendor_code, "vendor_name": v.name, "contact_person": v.contact_person,
                          "status": r.status, "reason": r.reason, "sent_at": _iso(r.sent_at),
-                         "due_at": _iso(r.due_at), "replied_at": _iso(r.replied_at)} for r, v in rows]}
+                         "due_at": _iso(r.due_at), "replied_at": _iso(r.replied_at),
+                         **quotes.get(r.id, {"quote": None, "earlier_replies": 0})} for r, v in rows]}
+
+
+QUOTE_FIELD_ORDER = ("unit_price", "gst_percent", "total", "delivery_days", "validity_days", "payment_terms",
+                     "currency")
+QUOTE_LABELS = {"unit_price": "Unit price (excl. GST)", "gst_percent": "GST %", "total": "Total (incl. GST)",
+                "delivery_days": "Delivery (days after PO)", "validity_days": "Validity (days)",
+                "payment_terms": "Payment terms", "currency": "Currency"}
+
+
+async def _quotes(session: AsyncSession, rfq_vendor_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict]:
+    """P2.2: the current quote of each RFQ vendor row (fields with source and check, flags, the PDF without its
+    text) and how many earlier replies it replaced. No email address, no bank data (it was never stored)."""
+    if not rfq_vendor_ids:
+        return {}
+    all_quotes = (await session.scalars(select(Quote).where(Quote.rfq_vendor_id.in_(rfq_vendor_ids))
+                                        .order_by(Quote.created_at))).all()
+    current = {q.rfq_vendor_id: q for q in all_quotes if q.is_current}
+    ids = [q.id for q in current.values()]
+    email_ids = [q.email_id for q in current.values()]
+    fields: dict[uuid.UUID, list[QuoteField]] = {}
+    for f in (await session.scalars(select(QuoteField).where(QuoteField.quote_id.in_(ids)))).all() if ids else []:
+        fields.setdefault(f.quote_id, []).append(f)
+    emails = {e.id: e for e in (await session.scalars(select(EmailMessage).where(EmailMessage.id.in_(email_ids))))
+              .all()} if email_ids else {}
+    files: dict[uuid.UUID, list[EmailAttachment]] = {}
+    if email_ids:
+        for a in (await session.scalars(select(EmailAttachment).where(EmailAttachment.email_id.in_(email_ids))
+                                        .order_by(EmailAttachment.created_at))).all():
+            files.setdefault(a.email_id, []).append(a)
+    out = {}
+    for row_id in rfq_vendor_ids:
+        q = current.get(row_id)
+        earlier = sum(1 for x in all_quotes if x.rfq_vendor_id == row_id and not x.is_current)
+        if q is None:
+            out[row_id] = {"quote": None, "earlier_replies": earlier}
+            continue
+        by_name = {f.field: f for f in fields.get(q.id, [])}
+        email = emails.get(q.email_id)
+        out[row_id] = {"earlier_replies": earlier, "quote": {
+            "quote_id": str(q.id), "status": q.status, "flags": sorted(k for k, v in (q.flags or {}).items() if v),
+            "received_at": _iso(email.created_at) if email else None, "read_at": _iso(q.read_at), "model": q.model,
+            "missing_asked_at": _iso(q.missing_asked_at), "completed_at": _iso(q.completed_at),
+            "completed_by": q.completed_by,
+            "fields": [{"field": name, "label": QUOTE_LABELS[name], "value": by_name[name].value,
+                        "source": by_name[name].source, "check": by_name[name].check_status,
+                        "reason": by_name[name].reason} for name in QUOTE_FIELD_ORDER if name in by_name],
+            "attachments": [{"id": str(a.id), "file_name": a.file_name, "size_bytes": a.size_bytes,
+                             "pages": a.pages, "sha256": a.sha256, "stored": a.stored, "problem": a.problem}
+                            for a in files.get(q.email_id, [])]}}
+    return out
 
 
 async def get_ticket(session: AsyncSession, number: str, *, lock: bool = False) -> Ticket:

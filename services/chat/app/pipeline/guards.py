@@ -26,11 +26,13 @@ class InputGuard:
             text = pattern.sub(replacement, text)
         return text
 
-    def check(self, text: str) -> GuardResult:
+    def check(self, text: str, max_chars: int | None = None) -> GuardResult:
+        """max_chars: only the service-only JSON call for P2P (Batch P2.2) passes its own, larger limit, because a
+        vendor quote is longer than a chat question. The injection and secret rules are the same for everyone."""
         clean = text.strip()
         if not clean:
             return GuardResult(False, "EMPTY", "")
-        if len(clean) > self.max_chars:
+        if len(clean) > (max_chars or self.max_chars):
             return GuardResult(False, "TOO_LONG", "")
         if any(p.search(clean) for p in self.injection):
             return GuardResult(False, "PROMPT_INJECTION", "")

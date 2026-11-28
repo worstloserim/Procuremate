@@ -111,6 +111,21 @@ Stage 6. Request for quotation. The bot emails each mapped vendor separately, at
 - **Delivery location.** Vendors see only the delivery city. The city is taken from the matching company delivery address (Data admin > Company, optional city). A typed address, or an address with no city, shows "Delivery location: shared with the purchase order". The full address never goes into an RFQ, a log or an event.
 - **Customer note.** The requester gets one customer note for the approval and the RFQ: "Your request … is approved by …; we have asked vendors for quotes."
 - The RFQ emails are fixed templates for now. Section 9 allows AI drafting later, through the provider.
+
+Owner decisions, 27 Nov (Batch P2.2, reading replies):
+- **Inbound (simulator).** Until Outlook is connected, finance agents and procurement add a vendor reply on the Mail simulator page: the RFQ reference "RTxxxxxxx / Vxxxx", the From address, the email text and/or one PDF. It is stored as an inbound email_messages row linked to the ticket, the RFQ vendor row and the vendor. An unknown reference, a vendor that was not asked, or a closed RFQ or ticket is refused with a clear message (audited as p2p.vendor_reply_refused). The same request id again returns the saved reply.
+- **Sender (section 12).** For a company domain the From domain must match the vendor's quote email; for public mail domains (gmail.com, yahoo.com, outlook.com, hotmail.com, rediffmail.com and similar, setting PUBLIC_MAIL_DOMAINS) the whole address must be the quote email.
+- **Where the model runs.** The quote reader (Procurement agent) builds the prompt in P2P and calls Chat's service-only POST /internal/llm/json, so the provider stays the only place that calls a model (one fallback chain, one token log; heavy model). Limits: X-Service-Key only, step allow-list (only p2p_quote_read), maximum size (LLM_JSON_MAX_CHARS), the answer must be one JSON object; the gateway blocks it and docker_smoke.ps1 checks the 404.
+- **Untrusted text.** The vendor text goes to the model only inside data tags with a fixed instruction never to follow it; the output must parse into the quote fields (one retry). If the input guard blocks it (for example "ignore previous instructions"), no model is called: the quote is needs review with the flag instruction_text_found, and the vendor gets no missing-fields email.
+- **Checks in code.** A number counts as read only if it appears in the vendor's text (the confidence of section 9). Numbers must be positive (GST and delivery days may be 0), GST must be in GST_ALLOWED_RATES (default 0, 5, 18, 40; another rate is needs review, never rejected), total = unit price × quantity × (1 + GST) within 1% or ₹500, whichever is lower, the vendor must quote the requested quantity, and only INR can be compared. A failed check marks the field needs review; a value is never fixed silently. Validity not stated: 15 days (section 14), source default, not asked. Currency not stated: INR, source default.
+- **Quote record.** One quote per reply (status complete, incomplete, declined or needs review), each field with its value, source (model, agent or default) and check. A later reply supersedes the earlier one, which is kept. rfq_vendors.status becomes replied or declined. No decision trace for reading (the traces start at the recommendation and finalisation); the outbox event p2p.quote_read carries the per-field checks.
+- **Missing fields.** One email per reply to the vendor, agent in CC, asking only for the missing fields; the quote stays incomplete. Not sent when the model could not see the whole reply (blocked, cut, unreadable or scanned PDF). Owner fixes after the manual test, 28 Nov: a value that fails the evidence check (the vendor never wrote it, for example a total the model calculated) is asked in the same email as "please confirm"; when the reply had bank details, the email also says "Your reply contained bank details. We do not accept bank details by email; please send your quotation again without them." If nothing is missing or unconfirmed, a short email with only that request goes. Still at most one email per reply.
+- **Agent review.** On the RFQ panel the agent corrects a field with a reason (source agent, event p2p.quote_field_corrected) and marks a quote complete. A flagged quote stays needs review until the agent marks it complete.
+- **Requester.** No vendor names or prices; one customer note when the first quote arrives: "Quotes from vendors are coming in…".
+- **24 hour check.** The agent's "n of m quotes arrived" counts real replies and names vendors that declined.
+- **PDFs.** At most QUOTE_PDF_MAX_MB (5 MB) and QUOTE_PDF_MAX_PAGES (20 pages); the file must be a PDF (checked by its first bytes); only the text is read (no scripts, no links followed, no OCR: a scanned PDF is needs review). Stored with its sha256 in the object store (local folder by default, MinIO with STORAGE_BACKEND=s3); nothing is erased. Staff who can see the ticket download it, always as an attachment, never shown inline.
+- **Bank details.** Lines with bank details are removed from the stored email and PDF text and never reach the model, a log or an event. A PDF with bank details is not stored at all, only its hash and the masked text; the quote is flagged "vendor sent bank details" and the agent asks for a clean copy.
+- **Reading once.** The API tries to read the reply right after saving it, and the P2P worker reads anything left (Chat down: 3 tries, 5 minutes apart, then the agent fills the fields). Both lock the same quote_read reminder row (FOR UPDATE SKIP LOCKED) and mark it done in the same transaction as the result.
 Stage 7. Finalise. At 48 hours the bot shares all quotes and its recommended best option with the agent: "We received 3 quotes, this one is best; can I finalise it?" The agent confirms or picks another with a reason. If the chosen total is more than 10% above the approved estimate, the partner must approve again.
 Stage 8. Purchase order and delivery date. The bot emails the PO to the vendor, agent in CC, with the late-delivery penalty clause, and asks for the delivery date. The PO value moves to the project's committed budget. When the vendor gives the date, the requester gets a customer note with the expected date and a possible delay window, asking them to be patient.
 Stage 9. Delivery confirmation. The vendor emails that the item is delivered, with the invoice. The bot sets the ticket to Pending and sends a customer note: "The vendor has confirmed delivery; please confirm you received the item." A reminder goes every day for 3 days; after the 3rd day the bot emails the agent to get the confirmation. The requester reports received and fine, damaged, wrong item, or short quantity.
@@ -405,7 +420,7 @@ Quote scoring, three-way match
 How one step runs. The supervisor finds a purchase whose next step is due, calls one agent or tool, saves the result with its outbox event, and sets the next stage and timer. Example: a vendor's quote email arrives → the Mail tool stores it on the right ticket → the supervisor calls the Procurement agent's reading graph → the Check tool validates the fields → the Ticket tool adds a work note → at 48 hours the supervisor asks the finance agent to finalise.
 Rules for LangChain and LangGraph
 • LangGraph orders the steps inside one agent run, such as one chat message or reading one document, with branches for low confidence or blocked input. It never holds a purchase for days; the supervisor does.
-• LangChain is used only inside AI steps: prompt templates, structured output into typed objects, the PDF loader, and embeddings in Knowledge. Structured output is a ChatPromptTemplate plus a PydanticOutputParser around the existing provider's JSON-mode call (one retry, then the bot asks again), so the provider stays the only place that calls a model (owner decision, 24 Nov).
+• LangChain is used only inside AI steps: prompt templates, structured output into typed objects, the PDF loader, and embeddings in Knowledge. (P2.2: PDF text is read with pypdf directly, as Knowledge does, because LangChain's loader needs langchain-community, which is not installed.) Structured output is a ChatPromptTemplate plus a PydanticOutputParser around the existing provider's JSON-mode call (one retry, then the bot asks again), so the provider stays the only place that calls a model (owner decision, 24 Nov).
 • Models are ChatGroq and ChatOllama, called only through the existing provider, so there is one fallback chain and one place that records exact tokens. Light model (20b) for understanding requests, notes and emails; heavy model (120b) for reading quotes and invoices.
 • Plain Python runs the supervisor and every tool. The AI never chooses the next stage, approves, selects, matches or pays.
 Context layer and context graph
@@ -486,7 +501,7 @@ requisitions, requisition_lines, partner_approvals
 Tickets
 tickets, ticket_links, ticket_notes (work or customer), ticket_status_history
 Quotation
-rfqs, rfq_vendors, quotes, quote_lines, selections
+rfqs, rfq_vendors, quotes, quote_fields (P2.2: one value per field; quote_lines comes with multi-line requests), selections
 Order
 purchase_orders, po_lines, po_versions
 Receive
@@ -496,7 +511,7 @@ invoices, invoice_lines, match_results
 Payment
 payments, deductions
 Tracking
-email_messages, reminders, outbox_events
+email_messages, email_attachments (P2.2), reminders, outbox_events
 Context graph
 decision_traces, trace_links
 Infrastructure in Docker

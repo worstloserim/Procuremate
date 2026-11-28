@@ -8,9 +8,12 @@ P1.4:
                  owner is an active partner (re-checked in Identity, fail closed). The owner is the approver
                  (owner correction, 24 Nov: NOT the requester's reporting partner).
   check_budget() stage 3: available = amount - spent - committed must cover the estimate.
+P2.2:
+  check_quote()  stage 6: the plain-code checks after the model reads a vendor reply (see the function).
 Later batches add the 10% rule, quote scoring, three-way match and duplicate invoices.
 """
 import logging
+import re
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -120,6 +123,117 @@ async def check_budget(session: AsyncSession, project: Project, amount: Decimal)
     available = (budget.amount - budget.spent - budget.committed) if budget else Decimal("0.00")
     shortfall = max(amount - available, Decimal("0.00"))
     return BudgetResult(shortfall == 0, available, shortfall)
+
+
+# ---------------------------------------------------------------- stage 6: quote checks (P2.2)
+QUOTE_FIELDS = ("unit_price", "gst_percent", "total", "delivery_days", "validity_days", "payment_terms", "currency")
+REQUIRED_FIELDS = ("unit_price", "gst_percent", "total", "delivery_days", "validity_days", "payment_terms")
+NUMBER_FIELDS = ("unit_price", "gst_percent", "total", "delivery_days", "validity_days")
+FIELD_LABELS = {"unit_price": "Unit price (excluding GST)", "gst_percent": "GST %",
+                "total": "Total amount (including GST)", "delivery_days": "Delivery time (days after the PO)",
+                "validity_days": "Quote validity (days)", "payment_terms": "Payment terms", "currency": "Currency"}
+OK, REVIEW, MISSING = "ok", "needs_review", "missing"
+NOT_IN_TEXT = "this number is not in the vendor's text"   # A4 evidence check; such values are asked to confirm
+# A number that does not start inside a word: "V5A2" and "RT0000012" are codes, not amounts. "Rs80000" and
+# "INR80000" are amounts, so those prefixes are removed first.
+_NUMBER_RE = re.compile(r"(?<![A-Za-z\d])\d[\d,]*(?:\.\d+)?")
+_MONEY_PREFIX_RE = re.compile(r"(?i)\b(?:rs|inr)\.?(?=\d)")
+
+
+@dataclass(frozen=True)
+class FieldCheck:
+    value: str | None
+    source: str          # model | default (agent corrections are written by the supervisor)
+    check: str           # ok | needs_review | missing
+    reason: str | None = None
+
+
+def numbers_in(text: str) -> set[Decimal]:
+    """Every number written in the vendor's text: '1,77,000' -> 177000, '18%' -> 18 (A4 evidence check)."""
+    found = set()
+    for raw in _NUMBER_RE.findall(_MONEY_PREFIX_RE.sub(" ", text or "")):
+        digits = raw.replace(",", "").rstrip(".")
+        if digits:
+            found.add(Decimal(digits))
+    return found
+
+
+def plain(value: Decimal) -> str:
+    """Decimal as plain text without exponent: 177000.00 -> '177000.00', 18 -> '18'."""
+    return format(value, "f")
+
+
+def check_quote(facts: dict, *, quantity: Decimal, source_text: str, gst_rates: set[Decimal],
+                tolerance_pct: Decimal, tolerance_inr: Decimal, validity_default_days: int) -> dict[str, FieldCheck]:
+    """Fixed rules after the model (owner decisions 27 Nov). A failed check marks the field needs_review; a value
+    is never fixed silently.
+    - A4: a number is ok only if it appears in the vendor's text.
+    - numbers must be positive (GST and delivery days may be 0).
+    - B4: GST must be in GST_ALLOWED_RATES; total = unit price x quantity x (1 + GST/100) within 1% or Rs 500,
+      whichever is lower.
+    - the vendor must quote our quantity; currency INR (not stated: INR, source default).
+    - A1: validity not stated -> QUOTE_VALIDITY_DEFAULT_DAYS (15), source default."""
+    seen = numbers_in(source_text)
+    out: dict[str, FieldCheck] = {}
+    for name in NUMBER_FIELDS:
+        value = facts.get(name)
+        if value is None:
+            if name == "validity_days":
+                out[name] = FieldCheck(str(validity_default_days), "default", OK,
+                                       f"not stated; {validity_default_days} days by default")
+            else:
+                out[name] = FieldCheck(None, "model", MISSING)
+            continue
+        value = Decimal(str(value))
+        zero_ok = name in ("gst_percent", "delivery_days")
+        if value < 0 or (value == 0 and not zero_ok):
+            out[name] = FieldCheck(plain(value), "model", REVIEW, "must be more than 0")
+        elif value not in seen:
+            out[name] = FieldCheck(plain(value), "model", REVIEW, NOT_IN_TEXT)
+        else:
+            out[name] = FieldCheck(plain(value), "model", OK)
+
+    gst = out["gst_percent"]
+    if gst.check == OK and Decimal(gst.value) not in gst_rates:
+        rates = ", ".join(plain(r) for r in sorted(gst_rates))
+        out["gst_percent"] = FieldCheck(gst.value, "model", REVIEW, f"GST {gst.value}% is not an allowed rate ({rates})")
+
+    quoted_qty = facts.get("quantity")
+    unit = out["unit_price"]
+    if unit.value is not None and quoted_qty is not None and Decimal(str(quoted_qty)) != quantity:
+        out["unit_price"] = FieldCheck(unit.value, "model", REVIEW,
+                                       f"the vendor quoted for {plain(Decimal(str(quoted_qty)))}, "
+                                       f"the request is for {plain(quantity.normalize())}")
+
+    total = out["total"]
+    if all(out[f].value is not None for f in ("unit_price", "gst_percent", "total")):
+        expected = _money(Decimal(out["unit_price"].value) * quantity * (1 + Decimal(out["gst_percent"].value) / 100))
+        allowed = min(expected * tolerance_pct / 100, tolerance_inr)
+        if abs(Decimal(total.value) - expected) > allowed and total.check != REVIEW:
+            out["total"] = FieldCheck(total.value, "model", REVIEW,
+                                      f"unit price x quantity x (1 + GST) is {inr(expected)}")
+
+    terms = (facts.get("payment_terms") or "").strip()
+    out["payment_terms"] = FieldCheck(terms[:200], "model", OK) if terms else FieldCheck(None, "model", MISSING)
+
+    currency = (facts.get("currency") or "").strip().upper()
+    if not currency:
+        out["currency"] = FieldCheck("INR", "default", OK, "not stated; INR by default")
+    elif currency != "INR":
+        out["currency"] = FieldCheck(currency[:3], "model", REVIEW, "only INR quotes can be compared")
+    else:
+        out["currency"] = FieldCheck("INR", "model", OK)
+    return out
+
+
+def missing_fields(checks: dict[str, FieldCheck]) -> list[str]:
+    return [f for f in REQUIRED_FIELDS if checks[f].check == MISSING]
+
+
+def unconfirmed_fields(checks: dict[str, FieldCheck]) -> list[str]:
+    """Values the vendor never wrote (A4 failed, e.g. a total the model calculated): the vendor is asked to confirm
+    them in the same email as the missing fields (owner fix 1 after the P2.2 manual test)."""
+    return [f for f in NUMBER_FIELDS if checks[f].check == REVIEW and checks[f].reason == NOT_IN_TEXT]
 
 
 # ---------------------------------------------------------------- money text

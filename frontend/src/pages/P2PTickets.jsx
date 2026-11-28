@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
-  MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canReassign, canSource,
-  costText, defaultNoteType, noteHint, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees, statusLabel,
-  ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
+  MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canReassign,
+  canSource, costText, defaultNoteType, noteHint, quoteCheckLabel, quoteCheckTone, quoteFlagText, quoteSourceLabel,
+  quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
+  statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -111,7 +112,7 @@ export default function P2PTickets({ user }) {
           <>
             <Summary t={detail} agents={agents} />
             {canSource(user.roles, detail) && <SourcingPanel t={detail} onSaved={changed} />}
-            {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} />}
+            {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} onSaved={changed} />}
             <Notes t={detail} />
             <NoteForm key={detail.ticket_number} number={detail.ticket_number}
               customer={canCustomerNote(user.roles, detail)} initialType={defaultNoteType(user.roles, detail)}
@@ -194,8 +195,10 @@ function Notes({ t }) {
   );
 }
 
-/** Batch P2.1: each vendor asked for a quote, with status, sent and due time (finance agents only). */
-function RfqPanel({ t }) {
+/** Batch P2.1: each vendor asked for a quote, with status, sent and due time (finance agents only).
+ *  P2.2: and its quote (open a row to see the fields). */
+function RfqPanel({ t, onSaved }) {
+  const [open, setOpen] = useState(null);   // vendor code of the open quote
   if (!t.rfq) {
     return (
       <div className="card">
@@ -218,7 +221,7 @@ function RfqPanel({ t }) {
       </p>
       {rfq.vendors.length === 0 ? <p className="muted">No active vendor is mapped to this item.</p> : (
         <table>
-          <thead><tr><th>Vendor</th><th>Contact</th><th>Status</th><th>Sent</th><th>Due</th></tr></thead>
+          <thead><tr><th>Vendor</th><th>Contact</th><th>Status</th><th>Sent</th><th>Due</th><th>Quote</th></tr></thead>
           <tbody>
             {rfq.vendors.map((v) => (
               <tr key={v.vendor_code}>
@@ -227,11 +230,137 @@ function RfqPanel({ t }) {
                 <td><span className={`pill ${rfqTone(v.status)}`}>{rfqStatusLabel(v.status, v.reason)}</span></td>
                 <td className="small">{v.sent_at ? when(v.sent_at) : "–"}</td>
                 <td className="small">{v.due_at ? when(v.due_at) : "–"}</td>
+                <td className="small">
+                  {v.quote ? (
+                    <button className="ghost small" onClick={() => setOpen(open === v.vendor_code ? null : v.vendor_code)}>
+                      <span className={`pill ${quoteTone(v.quote.status)}`}>{quoteStatusLabel(v.quote.status)}</span>
+                      {v.quote.flags.length > 0 && " ⚠"}
+                    </button>
+                  ) : "–"}
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
       )}
+      {rfq.vendors.filter((v) => v.quote && v.vendor_code === open).map((v) => (
+        <QuoteDetail key={v.quote.quote_id} t={t} v={v} onSaved={onSaved} />
+      ))}
+    </div>
+  );
+}
+
+/** Batch P2.2: one vendor's current quote. Each value shows where it came from and the bot's check; the agent
+ *  corrects a value with a reason (audited) and marks the quote complete. Vendor text never runs as instructions. */
+function QuoteDetail({ t, v, onSaved }) {
+  const quote = v.quote;
+  const editable = canEditQuote(quote);
+  const [edit, setEdit] = useState(null);       // field name
+  const [value, setValue] = useState("");
+  const [reason, setReason] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const base = `/tickets/${t.ticket_number}/quotes/${quote.quote_id}`;
+
+  async function run(action) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      setEdit(null);
+      await onSaved();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const saveField = (event) => {
+    event.preventDefault();
+    run(() => call("p2p", `${base}/fields/${edit}`, { method: "POST", json: { value: value.trim(), reason: reason.trim() } }));
+  };
+  const complete = () => run(() => call("p2p", `${base}/complete`, { method: "POST", json: { note: note.trim() || null } }));
+
+  async function download(a) {
+    setError(null);
+    try {
+      const response = await call("p2p", `/tickets/${t.ticket_number}/attachments/${a.id}`, { raw: true });
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${t.ticket_number}-${v.vendor_code}.pdf`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h4>Quote from {v.vendor_code} {v.vendor_name} · <span className={`pill ${quoteTone(quote.status)}`}>
+        {quoteStatusLabel(quote.status)}</span></h4>
+      <p className="muted small">
+        Received {when(quote.received_at)}{quote.read_at && ` · read ${when(quote.read_at)}`}
+        {quote.missing_asked_at && ` · missing details asked ${when(quote.missing_asked_at)}`}
+        {v.earlier_replies > 0 && ` · replaces ${v.earlier_replies} earlier repl${v.earlier_replies === 1 ? "y" : "ies"}`}
+        {quote.completed_at && ` · marked complete ${when(quote.completed_at)}`}
+      </p>
+      {quote.flags.map((f) => <p key={f} className="error-text small">{quoteFlagText(f)}</p>)}
+      {quote.status === "reading" && <p className="muted">The bot is reading this reply; refresh in a moment.</p>}
+      {quote.fields.length > 0 && (
+        <table>
+          <thead><tr><th>Field</th><th>Value</th><th>From</th><th>Check</th>{editable && <th />}</tr></thead>
+          <tbody>
+            {quote.fields.map((f) => (
+              <tr key={f.field}>
+                <td>{f.label}</td>
+                <td className="mono">{quoteValueText(f)}</td>
+                <td className="small">{quoteSourceLabel(f.source)}</td>
+                <td className="small">
+                  <span className={`pill ${quoteCheckTone(f.check)}`}>{quoteCheckLabel(f.check)}</span>
+                  {f.reason && <div className="muted">{f.reason}</div>}
+                </td>
+                {editable && (
+                  <td>
+                    <button className="ghost small" onClick={() => { setEdit(f.field); setValue(f.value ?? ""); setReason(""); }}>
+                      Correct…
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {edit && (
+        <form className="row tight" onSubmit={saveField}>
+          <b className="small">{quote.fields.find((f) => f.field === edit)?.label}</b>
+          <input value={value} onChange={(e) => setValue(e.target.value)} maxLength={200} aria-label="New value" />
+          <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
+            placeholder="Reason (kept in the audit trail)" aria-label="Reason" />
+          <button disabled={busy || !value.trim() || !reason.trim()}>Save</button>
+          <button type="button" className="ghost" onClick={() => setEdit(null)}>Cancel</button>
+        </form>
+      )}
+      {quote.attachments.map((a) => (
+        <p key={a.id} className="small">
+          PDF {a.file_name} · {Math.ceil(a.size_bytes / 1024)} KB{a.pages != null && ` · ${a.pages} page(s)`}
+          {a.problem && ` · ${a.problem}`} · sha256 <span className="mono">{a.sha256.slice(0, 12)}…</span>{" "}
+          {a.stored ? <button className="ghost small" onClick={() => download(a)}>Download</button>
+            : <span className="muted">(not stored)</span>}
+        </p>
+      ))}
+      {editable && quote.status !== "complete" && (
+        <div className="row tight">
+          <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={MAX_REASON}
+            placeholder="Note (optional)" aria-label="Note" />
+          <button disabled={busy} onClick={complete}>Mark complete</button>
+        </div>
+      )}
+      <ErrorNote error={error} />
     </div>
   );
 }

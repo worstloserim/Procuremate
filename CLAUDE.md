@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 314, Human Support 6, P2P 234, ff_auth 10, Docker files 48
-(`docker\tests`), frontend 50.
+Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 290, ff_auth 10, Docker files 50
+(`docker\tests`), frontend 55.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -338,7 +338,41 @@ Tests today: Identity 89, Knowledge 34, Chat 314, Human Support 6, P2P 234, ff_a
   - Ticket detail has "rfq" (vendors, status, sent, due; no emails). Frontend: RfqPanel in P2P tickets (agents),
     the "waits for the PO" line on sourcing RTs, City input in Data admin > Company, and helpers in lib/p2p.js.
 
+- Done in P2.2: vendor quotes, RFQ replies (owner decisions 27 Nov; P2P_DESIGN.md section 4 stage 6 "reading replies").
+  - Migration p0008: inbound email_messages (direction 'in', status 'received', rfq_vendor_id, in_reply_to,
+    received_by, flags), email_attachments (sha256, pages, masked text, stored), quotes (one per reply; is_current,
+    superseded_by; status reading | complete | incomplete | declined | needs_review), quote_fields (value, source
+    model | agent | default, check ok | needs_review | missing), rfqs.first_quote_noted_at, reminder kind quote_read
+    with reminders.email_id.
+  - Inbound: POST /mail/simulator/vendor-replies (finance agents and procurement; multipart reference, from_address,
+    text, pdf). `app/mail/inbound.py`: reference match, sender rule (A5: company domain match; public domains in
+    PUBLIC_MAIL_DOMAINS need the exact quote email), bank-details masking (A2: a PDF with bank details is not stored),
+    PDF checks (5 MB, %PDF-, 20 pages, text only; scanned/encrypted -> needs review). Refusals: p2p.vendor_reply_refused.
+  - Model: `app/agents/quote_reader.py` (small LangGraph prepare -> extract -> check; ChatPromptTemplate +
+    PydanticOutputParser, one retry) calls Chat's POST /internal/llm/json through `app/clients/chat.py` (B1:
+    X-Service-Key only, step allow-list p2p_quote_read = heavy tier, LLM_JSON_MAX_CHARS, JSON object only; the
+    guard takes a larger max_chars only there). Guard block -> needs_review + instruction_text_found, no vendor email.
+  - Checks: `check.check_quote()` (A4 evidence: a number must be in the vendor's text; positive; GST_ALLOWED_RATES
+    0,5,18,40; total within 1% or Rs 500 whichever is lower; requested quantity; INR; validity default 15 days).
+  - `app/supervisor/quotes.py`: receive_reply, run_one (worker; quote_read row FOR UPDATE SKIP LOCKED, done in the
+    result's transaction; the API's background try uses the same row, B6; Chat down: 3 tries 5 minutes apart),
+    ONE vendor email per reply (agent in CC; vendor_request()): missing fields, values that failed the evidence check
+    as "please confirm" (check.unconfirmed_fields), and the bank-details request (BANK_REQUEST; alone if nothing
+    else is asked; manual-test fixes 28 Nov), one "quotes are coming in" customer note, correct_field
+    (reason, source agent), mark_complete. The 24 h agent check counts replied and names declined vendors.
+  - APIs: POST /tickets/{n}/quotes/{id}/fields/{field}, /complete (agents), GET /tickets/{n}/attachments/{id}
+    (attachment download, nosniff, our own file name). Storage: `app/filestore/object_store.py` (not "storage": the root .gitignore ignores storage/; local
+    P2P_STORAGE_DIR, s3 bucket financeflow-p2p), Docker volume p2p_files. No decision trace for reading (B5).
+  - Events: p2p.vendor_reply_received, vendor_reply_refused, quote_superseded, quote_read (per-field checks),
+    quote_read_failed, quote_declined, quote_fields_requested, quote_field_corrected, quote_marked_complete.
+    Metric ff_p2p_quote_events_total{event}.
+  - Frontend: Mail simulator "Add a vendor reply" form (procurement now sees the page, form only), RFQ panel Quote
+    column with fields, source, check, flags, Correct..., Download, Mark complete; helpers in lib/p2p.js.
+
 ## P2P open items for later batches
+- P2.2 follow-ups: real inbound mail (Graph) reuses `inbound.find_reference()` on the subject; an agent button
+  "ask the vendor again" for missing fields after the one automatic email; OCR for scanned PDFs; quote validity
+  expiry (section 6 "Quote expires before PO") comes with the 48 h finalise batch.
 - Real mail (Microsoft Graph), owner note 27 Nov:
   - Sending must not happen inside the business transaction.
   - Write the email row as queued in the same transaction, and let the worker send it after commit (outbox

@@ -26,7 +26,8 @@ export const SCREENS = [
   { id: "dataadmin", label: "Data admin", roles: ["data_admin", "procurement"] },
   { id: "myprojects", label: "My projects", roles: ["partner"] },
   { id: "approvals", label: "Approvals", roles: ["partner"] },
-  { id: "mailsim", label: "Mail simulator", roles: ["finance_support_agent", "data_admin", "finance_admin", "auditor"] },
+  // P2.2: procurement opens it too, to add simulated vendor replies (it sees only the form, not the inbox)
+  { id: "mailsim", label: "Mail simulator", roles: ["finance_support_agent", "data_admin", "finance_admin", "auditor", "procurement"] },
   { id: "account", label: "My profile", roles: null },
 ];
 

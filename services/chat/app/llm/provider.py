@@ -97,10 +97,10 @@ class LLMClient:
         return chain
 
     # ---------- 1. input guard ----------
-    def _input_guard(self, user_input: str | None) -> None:
+    def _input_guard(self, user_input: str | None, max_chars: int | None = None) -> None:
         if user_input is None:
             return
-        result = self._guard.check(user_input)
+        result = self._guard.check(user_input, max_chars)
         if not result.passed:
             log.warning("llm_input_blocked", extra={"reason": result.reason_code})
             raise InputBlocked(result.reason_code)
@@ -143,9 +143,9 @@ class LLMClient:
     # ---------- the chain ----------
     async def complete(
         self, messages: list[dict], *, tier: str = "heavy", json_mode: bool = False,
-        max_tokens: int = 1500, user_input: str | None = None,
+        max_tokens: int = 1500, user_input: str | None = None, guard_max_chars: int | None = None,
     ) -> LLMResult:
-        self._input_guard(user_input)                       # 1
+        self._input_guard(user_input, guard_max_chars)      # 1 (guard_max_chars: P2.2 vendor quotes only)
         messages = self._mask_pii(messages, user_input)     # 2
         # Light-tier requests (contextualize, classify, purchase extraction) give each Groq attempt at most
         # GROQ_LIGHT_TIMEOUT_S, then the fallback runs; heavy-tier requests keep the client's GROQ_TIMEOUT_S.

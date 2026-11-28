@@ -7,6 +7,8 @@ from ff_observability.observability import setup_observability
 from app.api.admin import router as admin_router
 from app.api.chat import router as chat_router
 from app.api.errors import add_error_handlers
+from app.api.internal import add_service_key_handler
+from app.api.internal import router as internal_router
 from app.core.wiring import settings
 from app.db import engine, ping_database
 from app.core.telemetry import install_telemetry
@@ -35,3 +37,5 @@ add_auth_error_handler(app)
 add_error_handlers(app)
 app.include_router(chat_router)
 app.include_router(admin_router)
+add_service_key_handler(app)
+app.include_router(internal_router)  # P2.2: P2P's quote reader (X-Service-Key only; blocked at the gateway)

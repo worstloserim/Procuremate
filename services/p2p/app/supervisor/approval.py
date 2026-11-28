@@ -363,27 +363,31 @@ async def _cancel_reminders(session: AsyncSession, approval: PartnerApproval, no
 
 # ---------------------------------------------------------------- timers (P2P worker)
 async def run_due(session: AsyncSession, now: datetime | None = None, settings: Settings | None = None,
-                  limit: int = DUE_BATCH, identity: IdentityClient | None = None) -> int:
+                  limit: int = DUE_BATCH, identity: IdentityClient | None = None, quote_reader=None) -> int:
     """Run every due reminder; one commit per reminder, so one failure does not undo the others.
     Returns how many reminders did something (cancelled ones are not counted)."""
+    from app.supervisor import quotes as QUOTES       # P2.2: quotes imports rfq, which imports this module
     from app.supervisor import rfq as RFQ             # rfq imports this module (day_length, _ref)
     from app.supervisor import sourcing as SOURCING   # sourcing imports this module (send_approval)
 
     now = now or _now()
     settings = settings or get_settings()
     due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id,
-                                        Reminder.rfq_id)
+                                        Reminder.rfq_id, Reminder.email_id)
                                  .where(Reminder.status == "due", Reminder.due_at <= now)
                                  .order_by(Reminder.due_at, Reminder.id).limit(limit))).all()
     await session.commit()                         # end the read (nothing pending); one transaction per reminder
     ran = 0
-    for reminder_id, kind, approval_id, sourcing_id, rfq_id in due:
+    for reminder_id, kind, approval_id, sourcing_id, rfq_id, email_id in due:
         set_request_id(new_request_id())           # rule 9: every worker action has a request id
         try:
             if kind in SOURCING.KINDS:              # P1.7: items that are not in the catalogue
                 ran += await SOURCING.run_one(session, reminder_id, sourcing_id, now, settings, identity)
             elif kind in RFQ.KINDS:                 # P2.1: RFQ 18 h vendor reminder and 24 h agent check
                 ran += await RFQ.run_one(session, reminder_id, rfq_id, now, settings, identity)
+            elif kind in QUOTES.KINDS:              # P2.2: read one vendor reply (model call through Chat)
+                ran += await QUOTES.run_one(session, reminder_id, email_id, now, settings, reader=quote_reader,
+                                            identity=identity)
             else:
                 ran += await _run_one(session, reminder_id, approval_id, now, settings)
             await session.commit()

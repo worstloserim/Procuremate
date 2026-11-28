@@ -118,6 +118,13 @@ P2P_RFQ = _metric(Counter, "ff_p2p_rfq_events_total",
                   "RFQ events: sent, below_minimum, vendor_reminder, agent_check, not_needed (P2.1)", ["event"])
 _RFQ_LOG_EVENTS = {"rfq_sent": "sent", "rfq_vendor_reminder_sent": "vendor_reminder",
                    "rfq_agent_check_sent": "agent_check", "rfq_not_needed": "not_needed"}
+P2P_QUOTES = _metric(Counter, "ff_p2p_quote_events_total",
+                     "Vendor quote events: received, refused, read_<status>, retry, fields_requested, corrected, "
+                     "marked_complete (P2.2)", ["event"])
+_QUOTE_LOG_EVENTS = {"vendor_reply_received": "received", "vendor_reply_refused": "refused",
+                     "quote_read_retry": "retry", "quote_fields_requested": "fields_requested",
+                     "quote_field_corrected": "corrected", "quote_marked_complete": "marked_complete"}
+_QUOTE_STATUSES = ("complete", "incomplete", "declined", "needs_review")
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -171,6 +178,11 @@ def _record_metrics(record: logging.LogRecord) -> None:
         P2P_RFQ.labels(_RFQ_LOG_EVENTS[event]).inc()
         if event == "rfq_sent" and get("below_minimum"):
             P2P_RFQ.labels("below_minimum").inc()
+    elif event in _QUOTE_LOG_EVENTS:
+        P2P_QUOTES.labels(_QUOTE_LOG_EVENTS[event]).inc()
+    elif event == "quote_read":
+        status = str(get("status") or "?")
+        P2P_QUOTES.labels(f"read_{status}" if status in _QUOTE_STATUSES else "read_other").inc()
     elif event == "approval_decided":
         decision = str(get("decision") or "?")
         P2P_APPROVALS.labels("self_approved" if decision == "approved" and get("self_approval") else decision).inc()
@@ -248,6 +260,8 @@ def _start_at_zero() -> None:
         P2P_SOURCING.labels(event)
     for event in (*_RFQ_LOG_EVENTS.values(), "below_minimum"):
         P2P_RFQ.labels(event)
+    for event in (*_QUOTE_LOG_EVENTS.values(), *(f"read_{s}" for s in _QUOTE_STATUSES)):
+        P2P_QUOTES.labels(event)
 
 
 def install_logging_extras() -> None:

@@ -12,7 +12,8 @@ Batch P2.1, owner decisions 27 Nov). Plain rules, no AI: the emails are fixed te
   run_one()    the P2P worker (approval.run_due dispatches here by kind). Calendar hours / TIME_SCALE.
                - rfq_vendor_reminder (18 h): vendors still "sent" get "quote due in 6 hours", agent in CC.
                - rfq_agent_check (24 h): if any vendor is still "sent", the agent gets "these quotes arrived
-                 (n of m), can we go ahead?" and a work note. Statuses stay "sent" (replies come in P2.2).
+                 (n of m), can we go ahead?" and a work note. P2.2: n counts the real replies (rfq_vendors
+                 replied); vendors that declined are named separately.
 
 Items that are not in the catalogue (P1.7 sourcing RTs) never get an RFQ: procurement already gave the vendor and
 the cost, so they wait for the purchase order (owner decision 27 Nov; approval.decide()).
@@ -301,13 +302,16 @@ async def _agent_check(session: AsyncSession, ticket: Ticket, rfq: Rfq, rows: li
                        line: RequisitionLine, item: Item, agent: dict | None) -> None:
     """Section 4 stage 6 / section 7: after 24 hours, if any vendor has not replied, ask the agent."""
     asked = [(r, v) for r, v in rows if r.status != "not_sent"]
-    arrived = [(r, v) for r, v in asked if r.status == "replied"]
+    arrived = [(r, v) for r, v in asked if r.status == "replied"]      # P2.2: real replies (quotes read or reading)
+    declined = [(r, v) for r, v in asked if r.status == "declined"]
     got = f"{len(arrived)} of {len(asked)}"
     arrived_text = ", ".join(_vendor_text(v) for _, v in arrived) or "none yet"
+    declined_text = ", ".join(_vendor_text(v) for _, v in declined)
     missing_text = ", ".join(_vendor_text(v) for _, v in waiting)
     await T.add_note(session, ticket, "work",
-                     f"RFQ due time passed: these quotes arrived ({got}): {arrived_text}. No reply yet from "
-                     f"{missing_text}. Finance agent: can we go ahead with the quotes received?",
+                     f"RFQ due time passed: these quotes arrived ({got}): {arrived_text}."
+                     + (f" Declined: {declined_text}." if declined else "")
+                     + f" No reply yet from {missing_text}. Finance agent: can we go ahead with the quotes received?",
                      author_id=T.BOT, author_type="bot", on_behalf_of=ticket.requester_id)
     if agent:
         await MAIL.send(session, kind="rfq_agent_check", to=[agent],
@@ -316,12 +320,14 @@ async def _agent_check(session: AsyncSession, ticket: Ticket, rfq: Rfq, rows: li
                             f"The quotes for {ticket.ticket_number} ({_what(line, item)}) were due at "
                             f"{shown(rfq.due_at)}.", "",
                             f"These quotes arrived ({got}): {arrived_text}",
+                            *([f"Declined: {declined_text}"] if declined else []),
                             f"No reply yet: {missing_text}", "",
                             "Can we go ahead with the quotes received? Please answer with a work note on the "
                             "ticket in FinanceFlow > P2P tickets."]),
                         ticket=ticket)
     publish(session, "p2p.rfq_agent_check_sent", ticket_number=ticket.ticket_number, rfq_id=str(rfq.id),
-            received=len(arrived), asked=len(asked), missing_vendor_codes=[v.vendor_code for _, v in waiting],
+            received=len(arrived), asked=len(asked), declined=len(declined),
+            missing_vendor_codes=[v.vendor_code for _, v in waiting],
             agent_emailed=agent is not None)
     log.info("rfq_agent_check_sent", extra={"ticket": ticket.ticket_number, "received": len(arrived),
                                             "asked": len(asked)})

@@ -2,10 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  MAX_REASON, NOTE_ONLY_HINT, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, approvalAmountText, approvalLabel,
-  approvalTone, canCancelSourcing, canConfirmCost, canCustomerNote, canDecide, canReassign, canSource, costText,
-  defaultNoteType, noteHint, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees, statusLabel, ticketQuery,
-  ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
+  MAX_PDF_MB, MAX_REASON, NOTE_ONLY_HINT, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, approvalAmountText,
+  approvalLabel, approvalTone, canAddVendorReply, canCancelSourcing, canConfirmCost, canCustomerNote, canDecide,
+  canEditQuote, canReadMail, canReassign, canSource, costText, defaultNoteType, noteHint, quoteCheckLabel,
+  quoteCheckTone, quoteFlagText, quoteSourceLabel, quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem,
+  rfqHeader, rfqReference, rfqStatusLabel, rfqTone, rupees, statusLabel, ticketQuery, ticketTone, vendorFoundProblem,
+  vendorReplyProblem, waitProblem, waitsForPo,
 } from "../src/lib/p2p.js";
 import { actionsFor, messageToItem } from "../src/lib/format.js";
 import { screensFor } from "../src/lib/roles.js";
@@ -138,7 +140,9 @@ test("Approvals tab is for partners only; the Mail simulator for admins (P1.6)",
   for (const role of ["finance_support_agent", "data_admin", "finance_admin", "auditor"]) {
     assert.ok(ids([role]).includes("mailsim"), role);
   }
-  for (const role of ["employee", "partner", "procurement"]) assert.ok(!ids([role]).includes("mailsim"), role);
+  for (const role of ["employee", "partner"]) assert.ok(!ids([role]).includes("mailsim"), role);
+  // P2.2 (owner decision B3, 27 Nov): procurement opens it to add vendor replies (form only, no inbox)
+  assert.ok(ids(["procurement"]).includes("mailsim"));
 });
 
 test("approval labels, tones and who can decide", () => {
@@ -217,4 +221,56 @@ test("an approved sourcing RT has no RFQ and waits for the PO", () => {
   assert.equal(waitsForPo({ source: "non_catalogue", status: "in_progress", rfq: null }), true);
   assert.equal(waitsForPo({ source: "non_catalogue", status: "awaiting_partner_approval", rfq: null }), false);
   assert.equal(waitsForPo({ source: "catalogue", status: "in_progress", rfq: null }), false);
+});
+
+// ---------------------------------------------------------------- vendor quotes (Batch P2.2)
+test("who adds vendor replies and who reads the simulator inbox (owner decision B3)", () => {
+  assert.ok(canAddVendorReply(["finance_support_agent"]) && canAddVendorReply(["procurement"]));
+  for (const role of ["data_admin", "finance_admin", "auditor", "employee", "partner"]) {
+    assert.ok(!canAddVendorReply([role]), role);
+  }
+  assert.ok(canReadMail(["auditor"]) && canReadMail(["finance_support_agent"]));
+  assert.ok(!canReadMail(["procurement"]) && !canReadMail(["employee"]));
+});
+
+test("the RFQ reference is read from the subject like P2P does", () => {
+  assert.equal(rfqReference("RFQ RT0000012 / V0003: 2 each Laptop"), "RT0000012 / V0003");
+  assert.equal(rfqReference("re: rfq rt0000012/vt1a2b"), "RT0000012 / VT1A2B");
+  assert.equal(rfqReference("Approval needed: RT0000012"), "");
+});
+
+test("vendor reply form problems", () => {
+  const ok = { reference: "RT0000012 / V0003", from_address: "sales@vendor.example", text: "Price 10" };
+  assert.equal(vendorReplyProblem(ok, null), null);
+  assert.match(vendorReplyProblem({ ...ok, reference: "hello" }, null), /RFQ reference/);
+  assert.match(vendorReplyProblem({ ...ok, from_address: "sales" }, null), /email address/);
+  assert.match(vendorReplyProblem({ ...ok, text: " " }, null), /text or attach/);
+  assert.equal(vendorReplyProblem({ ...ok, text: "" }, { name: "q.PDF", size: 1000 }), null);
+  assert.match(vendorReplyProblem(ok, { name: "q.docx", size: 1000 }), /Only PDF/);
+  assert.match(vendorReplyProblem(ok, { name: "q.pdf", size: (MAX_PDF_MB + 1) * 1024 * 1024 }), /at most 5 MB/);
+});
+
+test("quote labels, tones, sources, checks and values", () => {
+  for (const status of ["reading", "complete", "incomplete", "declined", "needs_review"]) {
+    assert.notEqual(quoteStatusLabel(status), status);
+  }
+  assert.equal(quoteTone("complete"), "ok");
+  assert.equal(quoteTone("declined"), "bad");
+  assert.equal(quoteTone("needs_review"), "warn");
+  assert.equal(quoteSourceLabel("agent"), "Set by agent");
+  assert.equal(quoteSourceLabel("default"), "Default");
+  assert.equal(quoteCheckLabel("needs_review"), "Check");
+  assert.equal(quoteCheckTone("missing"), "bad");
+  assert.equal(quoteValueText({ field: "total", value: "188800" }), "₹1,88,800");
+  assert.equal(quoteValueText({ field: "gst_percent", value: "18" }), "18%");
+  assert.equal(quoteValueText({ field: "delivery_days", value: null }), "–");
+  assert.match(quoteFlagText("bank_details_sent"), /clean copy/);
+  assert.match(quoteFlagText("instruction_text_found"), /instructions to the bot/);
+  assert.ok(canEditQuote({ status: "needs_review" }) && !canEditQuote({ status: "reading" }));
+  assert.ok(!canEditQuote({ status: "declined" }) && !canEditQuote(null));
+});
+
+test("RFQ header names declined vendors (P2.2)", () => {
+  const rfq = { round: 1, vendors_asked: 3, min_quotes: 3, received: 1, declined: 1, below_minimum: false };
+  assert.equal(rfqHeader(rfq), "RFQ round 1 · 3 of 3 vendors asked · 1 quote received · 1 declined");
 });

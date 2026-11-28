@@ -178,6 +178,11 @@ services:
       INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?missing in the root .env}
       # No TIME_SCALE / P2P_TIMER_INTERVAL_SECONDS here: environment: wins over env_file, so a value here would
       # hide services/p2p/.env.docker (manual test, 25 Nov). Missing there -> app/settings.py defaults 1 and 300.
+      # P2.2 quote PDFs: used only when STORAGE_BACKEND=s3 (services/p2p/.env.docker)
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:-}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-}
+    volumes:
+      - p2p_files:/data/files      # P2.2: vendor quote PDFs (P2P_STORAGE_DIR=/data/files); nothing is erased
     ports:
       - "127.0.0.1:8005:8005"
 
@@ -267,7 +272,8 @@ services:
       - -c
       - >-
         mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null &&
-        mc mb --ignore-existing local/financeflow-documents
+        mc mb --ignore-existing local/financeflow-documents &&
+        mc mb --ignore-existing local/financeflow-p2p
 
   prometheus:
     image: prom/prometheus:v3.5.0
@@ -305,6 +311,7 @@ volumes:
   pg_data:
   knowledge_files:
   chat_cold:
+  p2p_files:
   rabbitmq_data:
   minio_data:
   prometheus_data:

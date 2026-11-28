@@ -1,5 +1,6 @@
 """All P2P settings come from environment / .env files (root .env first, then services\\p2p\\.env).
 Every threshold is a setting with the default from docs/P2P_DESIGN.md section 14."""
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -62,10 +63,44 @@ class Settings(BaseSettings):
     rfq_quote_hours: int = Field(default=24, ge=1)
     rfq_vendor_reminder_hours: int = Field(default=18, ge=1)
     min_quotes: int = Field(default=3, ge=1)
+
+    # Vendor quotes (P2.2, owner decisions 27 Nov). The model is called through Chat's POST /internal/llm/json
+    # (B1), so there is one provider, one fallback chain and one token log.
+    chat_url: str = "http://127.0.0.1:8003"
+    chat_timeout_s: float = 100.0          # heavy tier: up to 30 s per model, then the fallback models
+    # Uploaded quote PDFs (B2): STORAGE_BACKEND=local -> folder P2P_STORAGE_DIR, s3 -> MinIO / S3. Nothing erased.
+    storage_backend: Literal["local", "s3"] = "local"
+    p2p_storage_dir: Path = Path("C:/financeflow/p2p_files")
+    s3_endpoint_url: str = "http://127.0.0.1:9000"
+    s3_bucket: str = "financeflow-p2p"
+    s3_access_key: SecretStr = SecretStr("")
+    s3_secret_key: SecretStr = SecretStr("")
+    s3_region: str = "us-east-1"
+    quote_pdf_max_mb: int = Field(default=5, ge=1, le=25)
+    quote_pdf_max_pages: int = Field(default=20, ge=1)
+    quote_text_max_chars: int = Field(default=20000, ge=1000)     # email + PDF text sent to the model
+    # Total check (B4): unit price x quantity x (1 + GST) within 1% or Rs 500, whichever is lower (section 14).
+    quote_total_tolerance_pct: Decimal = Field(default=Decimal("1"), ge=0)
+    quote_total_tolerance_inr: Decimal = Field(default=Decimal("500"), ge=0)
+    gst_allowed_rates: str = "0,5,18,40"   # comma separated; a rate outside the list -> needs review, never rejected
+    quote_validity_default_days: int = Field(default=15, ge=1)   # A1: validity not stated -> 15 days (section 14)
+    quote_read_max_attempts: int = Field(default=3, ge=1)       # Chat down: retry, then the agent reads it
+    quote_read_retry_minutes: int = Field(default=5, ge=1)
+    # A5: for these mail domains the full From address must be the vendor's quote email (company domains: the
+    # domain is enough). Comma separated.
+    public_mail_domains: str = ("gmail.com,googlemail.com,yahoo.com,yahoo.co.in,yahoo.in,outlook.com,outlook.in,"
+                                "hotmail.com,live.com,msn.com,rediffmail.com,icloud.com,me.com,aol.com,"
+                                "protonmail.com,proton.me,zohomail.com,zohomail.in,gmx.com,mail.com")
     # The worker touches this file every loop; the Docker healthcheck reads its age.
     p2p_heartbeat_file: Path = PROJECT_ROOT / "logs" / "p2p_worker.heartbeat"
 
     outbox_purge_days: int = 7
+
+    def gst_rates(self) -> set[Decimal]:
+        return {Decimal(p.strip()) for p in self.gst_allowed_rates.split(",") if p.strip()}
+
+    def public_domains(self) -> set[str]:
+        return {p.strip().lower() for p in self.public_mail_domains.split(",") if p.strip()}
 
 
 @lru_cache

@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     # Local Ollama models always cost 0. Real values go in services\chat\.env (see .env.example).
     llm_prices_inr: dict[str, dict[str, float]] = {}
     llm_usage_retention_months: int = 13  # llm_usage rows are removed after this (retention job)
+    # POST /internal/llm/json (Batch P2.2, owner decision B1, 27 Nov): P2P's quote reader calls the provider here,
+    # so there is one fallback chain and one token log. Largest request (all message text together).
+    llm_json_max_chars: int = 30000
 
     # Retrieval
     retrieval_k: int = 6

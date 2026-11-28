@@ -98,6 +98,10 @@ $anyUser = [guid]::NewGuid()
 foreach ($path in "/api/identity/internal/users/$anyUser/hierarchy", "/internal/users/$anyUser/hierarchy") {
     Expect "GET $path (services only)" GET "$gw$path" 404 | Out-Null
 }
+# P2.2 (owner decision B1): P2P's model call through Chat is service-to-service only
+foreach ($path in "/api/chat/internal/llm/json", "/internal/llm/json") {
+    Expect "POST $path (P2P only)" POST "$gw$path" 404 | Out-Null
+}
 Expect "old page /demo (removed 19 Nov)" GET "$gw/api/chat/demo" 404 | Out-Null
 Expect "old page /agent (removed 19 Nov)" GET "$gw/agent" 404 | Out-Null
 
