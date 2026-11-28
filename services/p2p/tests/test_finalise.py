@@ -404,6 +404,26 @@ async def round2(session, identity, w):
 
 
 @pytest.mark.asyncio
+async def test_an_old_row_stored_before_the_round_up_shows_10_01_without_a_data_change(session, identity, fw):
+    """P3.1 fix 4 (RT0002535): a selection saved before P2.3a holds 10.00 although it went to round 2. Every view
+    (Finalise box, Approvals tab, round-2 lines) shows 10.01 from the stored amounts; the stored row stays as it is."""
+    w = fw
+    await round2(session, identity, w)
+    s = await selection(session, w)
+    s.increase_pct = Decimal("10.00")                     # as the P2.3 code (half-up) stored it
+    await session.flush()
+    assert FIN.shown_increase_pct(s) == Decimal("10.01")
+    assert (await V.ticket_detail(session, w.ticket))["rfq"]["selection"]["increase_pct"] == "10.01"
+    tab = await A.list_for_partner(session, w.partner, "pending")
+    assert next(a for a in tab if a["ticket_number"] == w.ticket.ticket_number)["round2"]["increase_pct"] == "10.01"
+    assert "10.01% above the approved amount" in " ".join(await FIN.reapproval_lines(session, s))
+    assert (await selection(session, w)).increase_pct == Decimal("10.00")      # no data change
+    # exactly 10% (no round 2) still shows 10.00; below shows the plain value
+    s.amount_excl_gst, s.reapproval_id = Decimal("176000.00"), None
+    assert FIN.shown_increase_pct(s) == Decimal("10.00")
+
+
+@pytest.mark.asyncio
 async def test_more_than_ten_percent_goes_to_the_partner_again_and_approval_readies_the_po(session, identity, fw):
     w = fw
     done = await round2(session, identity, w)

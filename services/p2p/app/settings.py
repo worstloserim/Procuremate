@@ -72,6 +72,12 @@ class Settings(BaseSettings):
     # after the PO -> one reminder to the vendor (agent in CC); 48 hours -> the agent is alerted.
     po_date_reminder_hours: int = Field(default=24, ge=1)
     po_date_agent_hours: int = Field(default=48, ge=1)
+    # Delivery and invoice (stage 9, P3.1, owner decisions 28 Nov; P2P days = 1 day / TIME_SCALE). After the first
+    # invoice is saved the requester gets a daily customer note for DELIVERY_CONFIRM_WAIT_DAYS days; on the day after
+    # the last one (day 4) the assigned agent gets one email. Invoice sums must agree within INVOICE_SUM_TOLERANCE_INR.
+    delivery_reminder_every_days: int = Field(default=1, ge=1)
+    delivery_confirm_wait_days: int = Field(default=3, ge=1)
+    invoice_sum_tolerance_inr: Decimal = Field(default=Decimal("1"), ge=0)
 
     # Vendor quotes (P2.2, owner decisions 27 Nov). The model is called through Chat's POST /internal/llm/json
     # (B1), so there is one provider, one fallback chain and one token log.

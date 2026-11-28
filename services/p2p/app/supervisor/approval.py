@@ -429,7 +429,7 @@ async def _cancel_reminders(session: AsyncSession, approval: PartnerApproval, no
 # ---------------------------------------------------------------- timers (P2P worker)
 async def run_due(session: AsyncSession, now: datetime | None = None, settings: Settings | None = None,
                   limit: int = DUE_BATCH, identity: IdentityClient | None = None, quote_reader=None,
-                  po_reader=None) -> int:
+                  po_reader=None, invoice_reader=None) -> int:
     """Run every due reminder; one commit per reminder, so one failure does not undo the others.
     Returns how many reminders did something (cancelled ones are not counted)."""
     from app.supervisor import finalise as FIN        # P2.3: finalise imports this module
@@ -441,6 +441,8 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
     settings = settings or get_settings()
     from app.supervisor import fresh_rfq as FRESH         # P2.5: fresh quotes when the chosen quote expired
     from app.supervisor import po_replies as PO_REPLIES   # P2.5: the vendor's delivery date and the PO timers
+    from app.supervisor import delivery as DELIVERY       # P3.1: the requester's delivery confirmation timers
+    from app.supervisor import invoices as INVOICES       # P3.1: read the vendor's invoice
 
     due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id,
                                         Reminder.rfq_id, Reminder.email_id, Reminder.po_id)
@@ -451,7 +453,11 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
     for reminder_id, kind, approval_id, sourcing_id, rfq_id, email_id, po_id in due:
         set_request_id(new_request_id())           # rule 9: every worker action has a request id
         try:
-            if kind in PO_REPLIES.KINDS:
+            if kind in INVOICES.KINDS:
+                ran += await INVOICES.run_one(session, reminder_id, now, settings, identity, reader=invoice_reader)
+            elif kind in DELIVERY.KINDS:
+                ran += await DELIVERY.run_one(session, reminder_id, now, settings, identity)
+            elif kind in PO_REPLIES.KINDS:
                 ran += await PO_REPLIES.run_one(session, reminder_id, po_id, kind, now, settings, identity,
                                                 reader=po_reader)
             elif kind in FRESH.KINDS:

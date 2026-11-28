@@ -299,7 +299,10 @@ def test_missing_env_docker_keys_are_named_without_values(tmp_path):
     script = (f". '{ROOT / 'scripts' / 'env_keys.ps1'}'; "
               f"(Get-MissingEnvKeys '{example}' '{target}') -join ','; "
               f"(Get-MissingEnvKeys '{example}' '{example}').Count")
-    out = subprocess.run([_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
+    # P3.1 fix 5: -ExecutionPolicy Bypass for this one child process only (our own repo script). Without it the test
+    # passed from a PowerShell session but failed from Git Bash / cmd, where Windows' policy blocks .ps1 files.
+    out = subprocess.run([_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                          "-Command", script],
                          capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert out.stdout.split() == ["IDENTITY_URL,MAIL_MODE", "0"]

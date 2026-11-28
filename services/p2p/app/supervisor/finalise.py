@@ -458,10 +458,22 @@ async def finalise(session: AsyncSession, identity: IdentityClient, agent_id: uu
     return {"action": outcome, **_result(ticket, selection)}
 
 
+def shown_increase_pct(s: Selection) -> Decimal | None:
+    """The increase % as every view and email shows it (P3.1 fix 4, owner rule P2.3a): when round 2 was needed, it
+    rounds UP (10.00125 -> 10.01). Worked out from the stored amounts, so selections saved before P2.3a (stored
+    10.00 although they went to round 2, e.g. RT0002535) show the same as new ones; the stored row is not changed."""
+    if s.increase_pct is None or s.amount_excl_gst is None or not s.approved_amount:
+        return s.increase_pct
+    round2 = s.reapproval_id is not None or CHECK.needs_reapproval(s.amount_excl_gst, s.approved_amount,
+                                                                   get_settings().reapproval_pct)
+    return CHECK.increase_pct(s.amount_excl_gst, s.approved_amount, round_up=round2)
+
+
 def _result(ticket: Ticket, s: Selection) -> dict:
+    shown = shown_increase_pct(s)
     return {"ticket_number": ticket.ticket_number, "ticket_status": ticket.status, "selection_status": s.status,
             "amount_excl_gst": str(s.amount_excl_gst) if s.amount_excl_gst is not None else None,
-            "increase_pct": str(s.increase_pct) if s.increase_pct is not None else None}
+            "increase_pct": str(shown) if shown is not None else None}
 
 
 async def _approved(session: AsyncSession, ticket: Ticket) -> PartnerApproval:
@@ -571,7 +583,7 @@ async def round2_view(session: AsyncSession, s: Selection) -> dict:
     if rec is not None:
         rec_vendor = await session.get(Vendor, (await session.get(RfqVendor, rec.rfq_vendor_id)).vendor_id)
     return {"approved_amount": str(s.approved_amount), "amount_excl_gst": str(s.amount_excl_gst),
-            "amount_incl_gst": str(s.amount_incl_gst), "increase_pct": str(s.increase_pct),
+            "amount_incl_gst": str(s.amount_incl_gst), "increase_pct": str(shown_increase_pct(s)),
             "vendor_code": vendor.vendor_code, "vendor_name": vendor.name,
             "quotes_compared": len(s.inputs or []), "followed_recommendation": s.chosen_quote_id == s.recommended_quote_id,
             "recommended_vendor_code": rec_vendor.vendor_code if rec_vendor else None, "reason": s.reason}

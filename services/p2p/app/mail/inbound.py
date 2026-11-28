@@ -70,6 +70,18 @@ def mask_bank_details(text: str) -> tuple[str, bool]:
     return "\n".join(lines), found
 
 
+# P3.1 (owner 28 Nov): "please note our NEW bank account", "bank details have changed" -> only flagged for the agent;
+# a bank change is never accepted by email (section 6). Read on the raw text, before the masking.
+_BANK_CHANGE = re.compile(
+    r"\b(?:change[ds]?|new|updated?|revised|different)\b[^.\n]{0,40}\b(?:bank|account|a/c|ifsc|beneficiary)\b"
+    r"|\b(?:bank|account|a/c|ifsc|beneficiary)\b[^.\n]{0,40}\b(?:change[ds]?|updated|revised)\b",
+    re.IGNORECASE)
+
+
+def bank_change_requested(text: str | None) -> bool:
+    return bool(_BANK_CHANGE.search(text or ""))
+
+
 def _domain(address: str) -> str:
     return address.rsplit("@", 1)[-1].strip().lower()
 

@@ -227,7 +227,8 @@ export function quoteTone(status) {
   return "warn";
 }
 
-const SOURCE_LABELS = { model: "Read by bot", agent: "Set by agent", default: "Default" };
+const SOURCE_LABELS = { model: "Read by bot", agent: "Set by agent", default: "Default",
+  po: "From the PO terms" };   // P3.1: invoice payment days
 
 /** Where a quote value came from (model | agent | default). */
 export function quoteSourceLabel(source) {
@@ -271,7 +272,43 @@ const FLAG_TEXT = {
   read_failed: "The model could not be reached. Fill the fields yourself.",
   unreadable_answer: "The model's answer could not be read. Fill the fields yourself.",
   rfq_closed: "The RFQ was closed before the reply was read.",
+  // P3.1: delivery and invoice emails
+  unknown_po_reference: "The reference does not match this ticket's purchase order: not attached to any PO.",
+  unknown_reference: "The reference does not name a ticket: not attached to any PO. The finance agents are told.",
+  duplicate_invoice: "Duplicate invoice: this vendor already sent this invoice number. It was not saved again.",
+  second_invoice: "A second, different invoice for the same purchase order (no partial invoices yet).",
+  bank_change_requested: "The vendor asks to change bank details: never accepted by email; verify by phone.",
+  vendor_gstin_not_on_record: "The vendor has no GSTIN in master data, so the invoice GSTIN was not compared.",
+  ticket_closed: "The ticket was closed before the invoice was read.",
 };
+
+/** P3.1 fix 3: who wrote a note in the finance view. The requester's own actions (a delivery answer, a cancel, a
+ *  cost confirmation) show "Requester", never "Agent". */
+export function noteAuthor(note, ticket) {
+  if (note?.author_type === "bot") return "Bot";
+  if (ticket?.requester_id && note?.author_id === ticket.requester_id) return "Requester";
+  return "Agent";
+}
+
+/** P3.1 fix 1: a flag of one email in the Mail simulator. "bank_details_sent" mentions the PDF only when a PDF was
+ *  attached; a delivery + invoice PDF is kept (owner decision Q2b), a quote or PO reply PDF is not (rule A2).
+ *  message: a simulator message ({kind, attachments}) or a saved-reply answer ({kind, has_pdf | attachments}). */
+export function mailFlagText(flag, message) {
+  if (flag !== "bank_details_sent") return quoteFlagText(flag);
+  const known = message && ("has_pdf" in message || Array.isArray(message.attachments));
+  const pdf = Boolean(message?.has_pdf) || (message?.attachments || []).length > 0;
+  if (message?.kind === "delivery_invoice") {
+    return pdf ? "Contains bank details: removed from the text. The invoice PDF is kept for finance agents only."
+      : "Contains bank details: removed from the email text.";
+  }
+  if (known && !pdf) return "Vendor sent bank details: removed from the email text. Bank details are never accepted by email.";
+  return quoteFlagText(flag);
+}
+
+/** P3.1: a delivery + invoice email that was not attached to any PO (red pill in the Mail simulator). */
+export function isUnmatched(message) {
+  return (message?.flags || []).some((f) => f === "unknown_reference" || f === "unknown_po_reference");
+}
 
 export function quoteFlagText(flag) {
   return FLAG_TEXT[flag] ?? flag;
@@ -311,10 +348,29 @@ export function poReference(text) {
 }
 
 /** P2.5a: the reference shown after a reply is saved: "PO/2026-27/00004 / RT0002535" for a PO reply,
- *  "RT0002535 / V0082" for an RFQ reply. */
+ *  "RT0002535 / V0082" for an RFQ reply. P3.1: a delivery + invoice email with an unknown reference. */
 export function savedReplyRef(done) {
-  if (done?.kind === "po_reply" && done.po_number) return `${done.po_number} / ${done.ticket_number}`;
+  if ((done?.kind === "po_reply" || done?.kind === "delivery_invoice") && done.po_number) {
+    return `${done.po_number} / ${done.ticket_number}`;
+  }
+  if (done?.kind === "delivery_invoice") {
+    return done.ticket_number ? `${done.ticket_number} (unknown PO reference)` : "an unknown reference";
+  }
   return `${done?.ticket_number} / ${done?.vendor_code}`;
+}
+
+/** P3.1: the Mail simulator's "Reply type". Empty = from the reference, as before. */
+export const REPLY_KINDS = [
+  { value: "", label: "Detect from the reference (quote or PO delivery date)" },
+  { value: "quote", label: "Quote (reply to an RFQ)" },
+  { value: "po_reply", label: "Delivery date (reply to a PO)" },
+  { value: "delivery_invoice", label: "Delivered, invoice attached" },
+];
+
+/** P3.1: where the result of a saved reply shows in P2P tickets. */
+export function savedReplyPlace(done) {
+  if (done?.kind === "delivery_invoice") return done.po_number ? "Delivery and invoice" : "the work notes (unmatched)";
+  return done?.kind === "po_reply" ? "Purchase order" : "RFQ";
 }
 
 /** The reference a vendor reply carries: an RFQ one or (P2.5) a PO one, or "". */
@@ -331,7 +387,10 @@ export const MAX_PDF_MB = 5;   // P2P's QUOTE_PDF_MAX_MB default; P2P checks it 
 
 /** Problem with the vendor reply form, or null. file: { name, size } or null. */
 export function vendorReplyProblem(form, file) {
-  if (!rfqReference(form.reference) && !poReference(form.reference)) {
+  if (form.kind === "delivery_invoice") {
+    // P3.1: any reference is sent; an unknown one goes to the finance agents for review (never a guessed PO)
+    if (!(form.reference ?? "").trim()) return "Give the PO reference (PO/2026-27/00001 / RT0000012).";
+  } else if (!rfqReference(form.reference) && !poReference(form.reference)) {
     return "Give the RFQ reference (RT0000012 / V0003) or the PO reference (PO/2026-27/00001 / RT0000012).";
   }
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test((form.from_address ?? "").trim())) return "Give the sender's email address.";
@@ -442,6 +501,145 @@ export function poFileName(poNumber) {
 /** A sourcing RT after approval has no RFQ: procurement already gave the vendor and the cost (owner, 27 Nov). */
 export function waitsForPo(ticket) {
   return ticket?.source === "non_catalogue" && ticket?.status === "in_progress" && !ticket?.rfq;
+}
+
+// ---------------------------------------------------------------- delivery and invoice, stage 9 (Batch P3.1)
+const INVOICE_STATUS = { complete: "Complete", needs_review: "Needs review" };
+
+export function invoiceStatusLabel(status) {
+  return INVOICE_STATUS[status] ?? status;
+}
+
+export function invoiceTone(status) {
+  return status === "complete" ? "ok" : "bad";
+}
+
+/** The invoice's flags: red until the agent marks it reviewed, then grey "Reviewed: …" (like PO replies).
+ *  P2P sends the text of each flag; "contains bank details" is always grey (owner decision Q2). */
+export function invoiceFlagLines(inv) {
+  const lines = (inv?.flags || []).map((f) => {
+    const text = inv.flag_text?.[f] ?? quoteFlagText(f);
+    const shown = text.charAt(0).toUpperCase() + text.slice(1);
+    return inv.reviewed
+      ? { flag: f, text: `Reviewed: ${shown}`, className: "muted small" }
+      : { flag: f, text: shown, className: "error-text small" };
+  });
+  for (const f of inv?.info_flags || []) {        // P3.1 fix 2: grey info (e.g. no GSTIN in master data)
+    const text = inv.flag_text?.[f] ?? quoteFlagText(f);
+    lines.push({ flag: f, text: text.charAt(0).toUpperCase() + text.slice(1), className: "muted small" });
+  }
+  if (inv?.has_bank_details) {
+    lines.push({ flag: "bank_details_sent", text: "Contains bank details (masked in the text; never shown or sent).",
+      className: "muted small" });
+  }
+  return lines;
+}
+
+/** Every header value and every line value passes its check (Mark reviewed needs this; P2P checks it again). */
+export function invoiceChecksOk(inv) {
+  if (!inv) return false;
+  const fields = (inv.fields || []).every((f) => f.check === "ok");
+  const lines = (inv.lines || []).every((l) => Object.values(l.checks || {}).every((c) => c.check === "ok"));
+  return fields && lines && (inv.lines || []).length > 0;
+}
+
+/** Correct, add a line and Mark reviewed: the ASSIGNED agent, while the ticket is open. */
+export function canEditInvoice(ticket, userId) {
+  return isAssignedAgent(ticket, userId) && Boolean(ticket?.delivery)
+    && !["closed", "cancelled"].includes(ticket?.status);
+}
+
+export function canMarkReviewed(inv) {
+  return Boolean(inv) && !inv.reviewed && (inv.status === "needs_review" || (inv.flags || []).length > 0);
+}
+
+/** "Record confirmation…": the ASSIGNED agent, only while no answer exists (P2P sends can_record). */
+export function canRecordDelivery(ticket, userId) {
+  return isAssignedAgent(ticket, userId) && Boolean(ticket?.delivery?.can_record);
+}
+
+export function invoicePdfPath(ticketNumber, invoiceId) {
+  return `/tickets/${encodeURIComponent(ticketNumber)}/invoices/${encodeURIComponent(invoiceId)}/pdf`;
+}
+
+export function invoiceFileName(ticketNumber, invoiceId) {
+  return `${ticketNumber}-invoice-${String(invoiceId).slice(0, 8)}.pdf`;
+}
+
+/** A line value with its check (or "–"). */
+export function invoiceLineCheck(line, name) {
+  return line?.checks?.[name] ?? { check: line?.[name] == null ? "missing" : "ok" };
+}
+
+export const DELIVERY_OUTCOMES = [
+  { value: "received_ok", label: "Received and fine" },
+  { value: "damaged", label: "Damaged" },
+  { value: "wrong_item", label: "Wrong item" },
+  { value: "short_quantity", label: "Short quantity" },
+];
+
+export function outcomeLabel(outcome) {
+  return DELIVERY_OUTCOMES.find((o) => o.value === outcome)?.label ?? outcome;
+}
+
+/** My requests: the vendor said it is delivered and there is no answer yet (P2P sends delivery). */
+export function canConfirmDelivery(ticket) {
+  return Boolean(ticket?.delivery?.awaiting_confirmation);
+}
+
+/** Problem with a delivery answer, or null. P2P checks everything again.
+ *  answer: { outcome, received_date, quantity_received, description, reason? }. */
+export function deliveryAnswerProblem(answer, { ordered, today, needsReason = false } = {}) {
+  if (!DELIVERY_OUTCOMES.some((o) => o.value === answer?.outcome)) return "Choose what happened.";
+  const date = answer.received_date ?? "";
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) return "Pick the date you received it.";
+  if (date && today && date > today) return "The received date cannot be in the future.";
+  if (answer.outcome === "short_quantity") {
+    const q = Number(answer.quantity_received);
+    if (answer.quantity_received === "" || answer.quantity_received == null || Number.isNaN(q)) {
+      return "Give the quantity you received.";
+    }
+    if (q < 0 || (ordered != null && q >= Number(ordered))) {
+      return `The quantity received must be 0 or more and less than the ${ordered} ordered.`;
+    }
+  }
+  const description = (answer.description ?? "").trim();
+  if (answer.outcome !== "received_ok" && !description) return "Describe the problem in a few words.";
+  if (description.length > MAX_REASON) return `At most ${MAX_REASON} characters.`;
+  if (needsReason && !(answer.reason ?? "").trim()) return "Give a reason (for example: confirmed by phone).";
+  return null;
+}
+
+/** The JSON P2P gets (no empty strings; the received date defaults to today in P2P). */
+export function deliveryAnswerBody(answer, { withReason = false } = {}) {
+  const body = { outcome: answer.outcome };
+  if (answer.received_date) body.received_date = answer.received_date;
+  if (answer.outcome === "short_quantity") body.quantity_received = String(answer.quantity_received).trim();
+  if ((answer.description ?? "").trim()) body.description = answer.description.trim();
+  if (withReason) body.reason = (answer.reason ?? "").trim();
+  return body;
+}
+
+/** "Received and fine on 28 Nov 2026 · recorded by Asha on behalf of Ravi (confirmed by phone)". */
+export function confirmationText(c) {
+  if (!c) return null;
+  let text = `${outcomeLabel(c.outcome)} · received on ${poDate(c.received_date)}`;
+  const short = (c.lines || []).find((l) => l.condition === "short");
+  if (short) text += ` · ${short.quantity_received} of ${short.quantity_ordered}`;
+  if (c.recorded_by_type === "agent") {
+    text += ` · recorded by ${c.recorded_by_name || "the finance agent"} on behalf of ${c.on_behalf_of_name || "the requester"}`;
+    if (c.reason) text += ` (${c.reason})`;
+  } else {
+    text += " · answered by the requester";
+  }
+  return text;
+}
+
+/** Today in India as YYYY-MM-DD (P2P uses the IST date for the default and the "not in the future" rule). */
+export function todayIst(now = new Date()) {
+  const ist = new Date(now.getTime() + (330 + now.getTimezoneOffset()) * 60000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${ist.getFullYear()}-${p(ist.getMonth() + 1)}-${p(ist.getDate())}`;
 }
 
 // ---------------------------------------------------------------- finalise, stage 7 (Batch P2.3)

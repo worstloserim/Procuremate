@@ -12,6 +12,11 @@ P2.4 (finance agents): the "po" panel in GET /tickets/{number}, GET /tickets/{nu
 POST /tickets/{number}/po/retry ("Raise PO again", the assigned agent only).
 P2.5: POST /tickets/{number}/po/delivery-date (assigned agent, date + reason) and
 POST /tickets/{number}/sourcing/request-quote (assigned agent, old-flow sourcing tickets).
+P3.1 (delivery and invoice; finance agents, changes by the ASSIGNED agent only):
+  the "delivery" panel in GET /tickets/{number};
+  POST /tickets/{number}/invoices/{id}/fields/{field} and /invoices/{id}/lines/{line_no}/{field} (value + reason);
+  POST /tickets/{number}/invoices/{id}/reviewed; GET /tickets/{number}/invoices/{id}/pdf (download only);
+  POST /tickets/{number}/delivery/record (the requester's answer, recorded on their behalf with a reason).
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
@@ -30,7 +35,9 @@ from app.core.auth import auth
 from app.core.wiring import get_store
 from app.db import get_session
 from app.models import EmailAttachment, EmailMessage, FinanceAgent, Requisition, Ticket
+from app.supervisor import delivery as DELIVERY
 from app.supervisor import finalise as FIN
+from app.supervisor import invoices as INVOICES
 from app.supervisor import po_replies as PO_REPLIES
 from app.supervisor import purchase_order as PO
 from app.supervisor import quotes as QUOTES
@@ -137,6 +144,8 @@ async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
     detail = await V.ticket_detail(session, ticket)
     # P2.4: the PO panel is for finance agents only (procurement and the requester never get it)
     detail["po"] = await PO.po_view(session, ticket) if _is_agent(user) else None
+    # P3.1: the "Delivery and invoice" panel, finance agents only (invoices may hold bank details in the PDF)
+    detail["delivery"] = await INVOICES.delivery_panel(session, ticket) if _is_agent(user) else None
     names = await agent_names(identity) if detail["assigned_agent_id"] else {}
     return _with_agent_name(detail, names)
 
@@ -347,6 +356,76 @@ async def po_pdf(number: str, user: UserPrincipal = Depends(agent_only),
                              "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
 
+# ---------------------------------------------------------------- P3.1: delivery and invoice
+class ReviewedBody(Body):
+    note: str | None = Field(default=None, max_length=INVOICES.MAX_REASON)
+
+
+class DeliveryBody(Body):
+    outcome: Literal["received_ok", "damaged", "wrong_item", "short_quantity"]
+    received_date: str | None = Field(default=None, max_length=10)      # YYYY-MM-DD, default today (IST)
+    quantity_received: str | float | None = Field(default=None)
+    description: str | None = Field(default=None, max_length=DELIVERY.MAX_TEXT)
+
+
+class RecordBody(DeliveryBody):
+    reason: str = Field(min_length=1, max_length=DELIVERY.MAX_TEXT)
+
+
+@router.post("/{number}/invoices/{invoice_id}/fields/{field}")
+async def correct_invoice_field(number: str, invoice_id: uuid.UUID, field: str, body: FieldBody,
+                                user: UserPrincipal = Depends(agent_only),
+                                session: AsyncSession = Depends(get_session)) -> dict:
+    """The assigned agent fills or corrects one invoice value with a reason (source agent, audited)."""
+    return await commit_or_keep(session, INVOICES.correct_field(session, user.user_id, number, invoice_id, field,
+                                                                body.value, body.reason))
+
+
+@router.post("/{number}/invoices/{invoice_id}/lines/{line_no}/{field}")
+async def correct_invoice_line(number: str, invoice_id: uuid.UUID, line_no: int, field: str, body: FieldBody,
+                               user: UserPrincipal = Depends(agent_only),
+                               session: AsyncSession = Depends(get_session)) -> dict:
+    return await commit_or_keep(session, INVOICES.correct_line(session, user.user_id, number, invoice_id, line_no,
+                                                               field, body.value, body.reason))
+
+
+@router.post("/{number}/invoices/{invoice_id}/reviewed")
+async def invoice_reviewed(number: str, invoice_id: uuid.UUID, body: ReviewedBody,
+                           user: UserPrincipal = Depends(agent_only),
+                           session: AsyncSession = Depends(get_session)) -> dict:
+    """Mark reviewed: only when every check is ok; the flags then show in grey."""
+    return await commit_or_keep(session, INVOICES.mark_reviewed(session, user.user_id, number, invoice_id, body.note))
+
+
+@router.get("/{number}/invoices/{invoice_id}/pdf")
+async def invoice_pdf(number: str, invoice_id: uuid.UUID, user: UserPrincipal = Depends(agent_only),
+                      session: AsyncSession = Depends(get_session)) -> Response:
+    """The vendor's invoice PDF (owner decision Q2: kept even with bank details): finance agents only, always a
+    download (attachment, nosniff, no-store). Read only: no outbox event."""
+    from app.models import Invoice
+    ticket = await V.get_ticket(session, number)
+    invoice = await session.scalar(select(Invoice).where(Invoice.id == invoice_id, Invoice.ticket_id == ticket.id))
+    attachment = await session.scalar(select(EmailAttachment).where(EmailAttachment.email_id == invoice.email_id)
+                                      .order_by(EmailAttachment.created_at).limit(1)) if invoice else None
+    if attachment is None or not attachment.stored:
+        raise PurchaseError(404, "invoice_pdf_not_found", "This invoice has no PDF.")
+    data = await get_store().get(attachment.storage_key)
+    log.info("invoice_pdf_downloaded", extra={"ticket": ticket.ticket_number, "size": len(data)})
+    name = f"{ticket.ticket_number}-invoice-{str(invoice.id)[:8]}.pdf"     # our own name, not the vendor's
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"',
+                             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+
+@router.post("/{number}/delivery/record")
+async def delivery_record(number: str, body: RecordBody, user: UserPrincipal = Depends(agent_only),
+                          session: AsyncSession = Depends(get_session),
+                          identity: IdentityClient = Depends(get_identity)) -> dict:
+    """The assigned agent records the requester's answer (e.g. after a phone call), only while there is none."""
+    answer = body.model_dump(exclude={"reason"})
+    return await commit_or_keep(session, DELIVERY.record(session, identity, user.user_id, number, answer, body.reason))
+
+
 @router.get("/{number}/attachments/{attachment_id}")
 async def download_attachment(number: str, attachment_id: uuid.UUID, user: UserPrincipal = Depends(reader),
                               session: AsyncSession = Depends(get_session)) -> Response:
@@ -360,6 +439,8 @@ async def download_attachment(number: str, attachment_id: uuid.UUID, user: UserP
     if found is None:
         raise PurchaseError(404, "attachment_not_found", "This file does not belong to the ticket.")
     attachment = found[0]
+    if found[1].kind == INVOICES.KIND and not _is_agent(user):    # P3.1 (Q2): invoice PDFs, finance agents only
+        raise PurchaseError(404, "attachment_not_found", "This file does not belong to the ticket.")
     if not attachment.stored:
         raise PurchaseError(404, "attachment_not_stored",
                             "This PDF was not stored because it contained bank details; only its hash is kept.")

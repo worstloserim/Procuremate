@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 369, ff_auth 10, Docker files 51
-(`docker\tests`), frontend 95.
+Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 400, ff_auth 10, Docker files 51
+(`docker\tests`), frontend 107.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -548,3 +548,92 @@ Tests today: Identity 89, Knowledge 34, Chat 344, Human Support 6, P2P 369, ff_a
   GET /my/tickets (own only) and GET /approvals (own, within the state); not a number -> empty list, never an error.
   GET /tickets items carry `attention` (recommended, po_on_hold, quote_needs_review, po_date_needs_review) from
   `views.attention()` (3 batched queries; closed tickets none). Tests: `services/p2p/tests/test_ticket_search.py`.
+
+## P3.1: Delivery and invoice, stage 9 (owner decisions 28 Nov; P2P_DESIGN.md section 4 stage 9)
+- Not in P3.1: three-way match, exception (EX) and finance tracking (FT) tickets, returns, payment (P3.2, Phase 4).
+- Migration p0012 (upgrade only, no data inserted):
+  - invoices: one per saved invoice; status complete | needs_review; checks jsonb {field: {source, check, reason}};
+    starts_confirmation = the first invoice of the PO. Partial UNIQUE (vendor_id, invoice_number_norm).
+  - invoice_lines (per-value checks), delivery_confirmations (one per ticket; requester | agent with reason and work
+    names), delivery_lines.
+  - reminders.invoice_id; kinds invoice_read, delivery_reminder, delivery_agent_alert.
+  - email_messages inbound check allows kind delivery_invoice.
+- Inbound (`app/supervisor/invoices.py` receive_invoice):
+  - Mail simulator form field `kind` = quote | po_reply | delivery_invoice; left out = from the reference, as before.
+  - "PO… / RT…" links to the PO like a PO reply.
+  - Q1, unknown or wrong reference: saved unlinked with a red flag (unknown_po_reference on the RT, or
+    unknown_reference with no ticket), never attached to a guessed PO. This needs a known active vendor sender
+    (`known_vendor`: exact address first, then domain); an unknown sender is refused.
+  - The unmatched email goes once to the RT's assigned agent (plus a work note), else to every active P2P agent
+    (`p2p_agents`). Event p2p.invoice_unmatched (no email address).
+  - Q2, invoices only: the PDF is stored even with bank details (`invoices/<RT>/<email id>.pdf`), finance agents
+    only. The text stays masked. `inbound.bank_change_requested()` sets the flag bank_change_requested (only flagged).
+- Reader `app/agents/invoice_reader.py`: LangGraph prepare -> extract -> check. Heavy step p2p_invoice_read (Chat
+  ALLOWED_STEPS), InvoiceFacts with lines, one retry. Injection -> needs_review, and the agent fills the fields.
+- Checks `check.check_invoice()`:
+  - evidence for model values (agent values skip only this rule);
+  - GST 0/5/18/40; line sums and taxable + GST = grand, each within INVOICE_SUM_TOLERANCE_INR (₹1);
+  - PO number = the linked PO;
+  - Q6: invoice date not in the future and not before the PO date; GSTIN = master GSTIN (no master GSTIN: info flag
+    vendor_gstin_not_on_record).
+  - `payment_days()` (Q3: "30 days after invoice" = 30, Net 45, advance = 0, unclear -> needs review);
+    `normalise_ref()`.
+- Worker `invoices.run_one`:
+  - the model call runs with only the reminder locked, then PO -> ticket locked;
+  - duplicate (same vendor + normalised number) -> not saved, email flag duplicate_invoice, work note and agent
+    email. The insert runs in a savepoint (`begin_nested`), so a race on the unique index takes the same path,
+    never a 500;
+  - a second, different invoice for the PO -> needs_review with second_invoice, an agent email, no reminders;
+  - the first invoice -> `delivery.start()`.
+  - Chat down: 3 tries (reminder.seq counts them), then read_failed.
+- `app/supervisor/delivery.py`:
+  - start(): PO date timers stopped; RT -> Pending; the customer note "The vendor has confirmed delivery; please
+    confirm you received the item."; delivery_reminder on days 1-3 (the last one says the agent will contact them),
+    delivery_agent_alert on day 4 (Q5). P2P days = 1 day / TIME_SCALE.
+  - confirm(): only the ticket's own requester (others -> 404). record(): the assigned agent, with a reason, only
+    while no answer exists ("recorded by <agent> on behalf of <requester>").
+  - Answers received_ok (date, default today IST) | damaged | wrong_item | short_quantity (0 <= qty < ordered);
+    the last three need a description.
+  - Each answer: an acknowledging customer note, a work note; a problem answer also gives one agent email (Q7).
+    The ticket stays Pending (P3.2 closes it).
+- APIs:
+  - GET /tickets/{n} "delivery" panel (finance agents only).
+  - POST /tickets/{n}/invoices/{id}/fields/{field} and /invoices/{id}/lines/{line_no}/{field} (value + reason; the
+    next line_no adds a line).
+  - POST /tickets/{n}/invoices/{id}/reviewed (only when every check is ok).
+  - GET /tickets/{n}/invoices/{id}/pdf (finance agents). The generic /attachments route also refuses invoice PDFs
+    to non-agents.
+  - POST /tickets/{n}/delivery/record.
+  - POST /my/tickets/{n}/delivery. GET /my/tickets items carry `delivery` (no amounts, no vendor).
+- Attention flags invoice_needs_review (needs_review, or unreviewed bank_change / GSTIN flags, or an unmatched
+  email newer than the latest invoice) and delivery_unconfirmed (the day-4 alert went, no answer yet).
+- Events: p2p.invoice_received, invoice_unmatched, invoice_read, invoice_read_failed, invoice_duplicate,
+  invoice_field_corrected (GSTIN masked), invoice_reviewed, delivery_confirmation_requested, delivery_reminder_sent,
+  delivery_agent_alerted, delivery_confirmed (quantities and condition; no description text).
+- Metrics ff_p2p_invoice_events_total{event}, ff_p2p_delivery_events_total{event}.
+- Settings (settings.py only, not in the examples): DELIVERY_REMINDER_EVERY_DAYS=1, DELIVERY_CONFIRM_WAIT_DAYS=3,
+  INVOICE_SUM_TOLERANCE_INR=1.
+- Frontend:
+  - P2P tickets DeliveryPanel + InvoiceDetail: fields and lines with checks, flags red until reviewed, contains bank
+    details in grey, due date, Download invoice, Correct…, Add line, Mark reviewed, Record confirmation….
+  - `components/DeliveryAnswerForm.jsx` (shared). My requests DeliveryActions. Home "Please confirm delivery" card
+    (`home.deliveryWaiting`).
+  - Mail simulator Reply type and the "Not attached to a PO" pill. Helpers in lib/p2p.js;
+    tests `frontend/tests/p3_1.test.js`.
+- Tests: `services/p2p/tests/test_invoices.py`, `test_delivery.py`, `test_invoice_api.py` (helpers
+  `invoice_data.py`), Chat `test_internal_llm.py::test_invoice_step_uses_the_heavy_model`.
+- Open for later: a "link to ticket" button for unmatched invoice emails; partial invoices; real mail (Graph) must
+  tell a delivery + invoice email from a PO date reply without the simulator's Reply type.
+- P3.1 fixes after the manual test (28 Nov, no migration, no data change):
+  1. `lib/p2p.js mailFlagText()`: the bank-details line mentions the PDF only when one was attached.
+     Delivery_invoice PDFs are kept; quotes and PO replies keep A2 (tests for both). The saved-invoice answer
+     carries has_pdf.
+  2. vendor_gstin_not_on_record is an info flag (view `info_flags`, grey, no attention). A real GSTIN mismatch is a
+     failed field check (red).
+  3. `noteAuthor()`: notes by the ticket's requester show "Requester" (not "Agent") in P2P tickets.
+  4. `finalise.shown_increase_pct()`: every view and email works the % out from the stored amounts and rounds UP
+     when round 2 was needed. Rows saved before P2.3a (RT0002535 and 2 others store 10.00) now show 10.01; the
+     stored increase_pct is unchanged. Owner decision 28 Nov: leave those 3 stored rows as they are; showing the %
+     from the amounts is enough (no data fix).
+  5. `docker\tests` env-keys test runs powershell.exe with `-ExecutionPolicy Bypass` (it failed from Git Bash,
+     where Windows blocks .ps1 files; unrelated to docker_up).

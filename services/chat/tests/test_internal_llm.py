@@ -75,6 +75,14 @@ def test_po_date_step_uses_the_light_model(client):
     assert client.seen[-1]["usage_rows"][0][:2] == ("p2p_po_date_read", "service:p2p")
 
 
+def test_invoice_step_uses_the_heavy_model(client):
+    """P3.1: reading a vendor's invoice is allow-listed, on the heavy model (P2P_DESIGN section 10)."""
+    r = call(client, body(step="p2p_invoice_read"))
+    assert r.status_code == 200, r.text
+    assert client.seen[0]["model"] == get_settings().groq_heavy_model
+    assert client.seen[-1]["usage_rows"][0][:2] == ("p2p_invoice_read", "service:p2p")
+
+
 def test_step_must_be_allowed(client):
     r = call(client, body(step="generate"))
     assert r.status_code == 422 and r.json()["code"] == "step_not_allowed"

@@ -138,6 +138,8 @@ async def my_tickets(session: AsyncSession, requester_id: uuid.UUID, *, number: 
         query = query.where(Ticket.ticket_number == wanted)
     rows = (await session.execute(query.order_by(Ticket.created_at.desc()).limit(LIST_LIMIT))).all()
     notes = await _notes(session, [row[0].id for row in rows], customer_only=True)
+    from app.supervisor import delivery as DELIVERY     # P3.1: what the requester has to confirm (no amounts)
+    delivery = await DELIVERY.requester_views(session, [row[0] for row in rows])
     views = []
     for row in rows:
         s = _summary(*row)
@@ -145,7 +147,7 @@ async def my_tickets(session: AsyncSession, requester_id: uuid.UUID, *, number: 
                                          "item_name", "quantity", "unit", "need_by", "delivery_location",
                                          "project_code", "task_code", "estimate_total", "source",
                                          "specification", "sourcing")}
-                     | {"customer_notes": notes.get(row[0].id, [])})
+                     | {"customer_notes": notes.get(row[0].id, []), "delivery": delivery.get(row[0].id)})
     return views
 
 
@@ -194,13 +196,15 @@ async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status
             for row in rows]
 
 
-ATTENTION = ("recommended", "po_on_hold", "quote_needs_review", "po_date_needs_review")
+ATTENTION = ("recommended", "po_on_hold", "quote_needs_review", "po_date_needs_review", "invoice_needs_review",
+             "delivery_unconfirmed")
 
 
 async def attention(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.UUID, list[str]]:
-    """U1 (owner decision Q4): what waits for a finance agent on each OPEN ticket, in 3 batched read-only queries:
+    """U1 (owner decision Q4): what waits for a finance agent on each OPEN ticket, in batched read-only queries:
     the latest RFQ's selection is recommended or po_on_hold, a current quote of the latest RFQ needs review, or the
-    vendor's PO reply needs review. Closed tickets have none."""
+    vendor's PO reply needs review. P3.1: invoice_needs_review and delivery_unconfirmed (after day 4). Closed
+    tickets have none."""
     ids = [t.id for t in tickets if t.status not in CLOSED]
     if not ids:
         return {}
@@ -228,6 +232,13 @@ async def attention(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.U
                                               PurchaseOrder.delivery_date_status == "needs_review"))).scalars().all()
     for ticket_id in po_review:
         out.setdefault(ticket_id, set()).add("po_date_needs_review")
+    # P3.1: an invoice to review, and a delivery the requester has not confirmed after the day-4 agent email
+    from app.supervisor import delivery as DELIVERY
+    from app.supervisor import invoices as INVOICES
+    for ticket_id in await INVOICES.needs_review(session, ids):
+        out.setdefault(ticket_id, set()).add("invoice_needs_review")
+    for ticket_id in await DELIVERY.unconfirmed_after_alert(session, ids):
+        out.setdefault(ticket_id, set()).add("delivery_unconfirmed")
     return {k: [f for f in ATTENTION if f in v] for k, v in out.items()}
 
 
@@ -271,6 +282,7 @@ async def selection_view(session: AsyncSession, s: Selection | None) -> dict | N
         return found
 
     money = lambda v: str(v) if v is not None else None  # noqa: E731
+    from app.supervisor.finalise import shown_increase_pct   # P3.1 fix 4: round 2 rounds UP, old rows too
     return {"status": s.status, "trigger": s.trigger, "rule": s.rule, "meets_need_by": s.meets_need_by,
             "candidates": s.inputs or [], "recommended_at": _iso(s.recommended_at),
             "recommended_quote_id": str(s.recommended_quote_id) if s.recommended_quote_id else None,
@@ -279,7 +291,7 @@ async def selection_view(session: AsyncSession, s: Selection | None) -> dict | N
             "chosen_vendor_code": await code(s.chosen_quote_id), "chosen_by": s.chosen_by,
             "chosen_at": _iso(s.chosen_at), "reason": s.reason, "amount_excl_gst": money(s.amount_excl_gst),
             "amount_incl_gst": money(s.amount_incl_gst), "approved_amount": money(s.approved_amount),
-            "increase_pct": money(s.increase_pct), "quote_expires_at": _iso(s.quote_expires_at)}
+            "increase_pct": money(shown_increase_pct(s)), "quote_expires_at": _iso(s.quote_expires_at)}
 
 
 QUOTE_FIELD_ORDER = ("unit_price", "gst_percent", "total", "delivery_days", "validity_days", "payment_terms",

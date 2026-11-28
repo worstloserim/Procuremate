@@ -12,13 +12,16 @@ P2.2:
   check_quote()  stage 6: the plain-code checks after the model reads a vendor reply (see the function).
 P2.3:
   recommend()    stage 7: the best usable quote by a fixed rule; needs_reapproval(): the 10% rule.
-Later batches add the 10% rule, quote scoring, three-way match and duplicate invoices.
+P3.1:
+  check_invoice() stage 9: evidence, GST rates, sums within Rs 1, PO number, invoice date, GSTIN; payment_days()
+                  reads the PO terms; normalise_ref() is the form used for duplicate invoice numbers.
+Later batches add the three-way match.
 """
 import logging
 import re
 from dataclasses import dataclass
 from datetime import timedelta
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -351,6 +354,209 @@ def check_po_date(value, *, source_text: str, po_date, deliver_by) -> tuple[str,
     if value < po_date:
         return "no_date", "the date is before the purchase order date"
     return ("confirmed", None) if value <= deliver_by else ("later", None)
+
+
+# ---------------------------------------------------------------- stage 9: invoice checks (P3.1)
+INVOICE_FIELDS = ("invoice_number", "invoice_date", "vendor_gstin", "po_number", "delivered_date", "taxable_total",
+                  "gst_total", "grand_total", "payment_days")
+INVOICE_REQUIRED = ("invoice_number", "invoice_date", "vendor_gstin", "po_number", "taxable_total", "gst_total",
+                    "grand_total", "payment_days")
+LINE_FIELDS = ("description", "quantity", "unit_price", "gst_percent")
+INVOICE_LABELS = {"invoice_number": "Invoice number", "invoice_date": "Invoice date", "vendor_gstin": "Vendor GSTIN",
+                  "po_number": "PO number on the invoice", "delivered_date": "Delivered on",
+                  "taxable_total": "Taxable total (excl. GST)", "gst_total": "GST total",
+                  "grand_total": "Grand total (incl. GST)", "payment_days": "Payment days (from the PO terms)",
+                  "description": "Item", "quantity": "Quantity", "unit_price": "Unit price (excl. GST)",
+                  "gst_percent": "GST %"}
+NOT_WRITTEN = "this value is not in the vendor's text"
+_GSTIN_RE = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+_NORM_RE = re.compile(r"[\s\-/_.]+")
+
+
+def normalise_ref(value: str | None) -> str | None:
+    """'INV/2026-27/0042 ' -> 'INV2026270042'. Invoice and PO numbers are compared in this form (duplicates too)."""
+    if value is None:
+        return None
+    norm = _NORM_RE.sub("", str(value)).upper()
+    return norm or None
+
+
+def payment_days(terms: str | None) -> int | None:
+    """Days after the invoice from the PO payment terms (owner decision Q3, 28 Nov): "30 days after invoice" -> 30,
+    "Net 45" -> 45, "within 15 days" -> 15, "advance" / "immediate" / "on delivery" -> 0. Anything else (two numbers,
+    a % split, no number) -> None: the invoice needs review and the agent enters the days."""
+    text = (terms or "").lower()
+    if not text.strip() or "%" in text:
+        return None
+    days = {int(d) for d in re.findall(r"\b(\d{1,3})\s*(?:days?|d)\b", text)}
+    days |= {int(d) for d in re.findall(r"\bnet\s*-?\s*(\d{1,3})\b", text)}
+    now_words = re.search(r"\b(advance|immediate(?:ly)?|on delivery|against delivery|cash on delivery|cod)\b", text)
+    if len(days) == 1 and not now_words:
+        value = days.pop()
+        return value if value <= 365 else None
+    if not days and now_words:
+        return 0
+    return None
+
+
+def _num(value) -> Decimal | None:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return Decimal(str(value).replace(",", "").strip())
+    except InvalidOperation:
+        return None
+
+
+def check_invoice(header: dict, lines: list[dict], *, agent_set: set[str], source_text: str, po_number: str,
+                  po_date, today, master_gstin: str | None, gst_rates: set[Decimal],
+                  tolerance_inr: Decimal) -> tuple[dict[str, FieldCheck], list[dict[str, FieldCheck]], dict]:
+    """Plain-code checks of one invoice (Batch P3.1, owner decisions 28 Nov). Returns (header checks, line checks,
+    info flags). A failed check marks the value needs_review; nothing is fixed silently.
+    - Evidence: a value the model read must be written in the vendor's text (numbers, the invoice and PO numbers,
+      dates). Values the agent set (agent_set: "invoice_number", "line:1:quantity") skip only this rule.
+    - GST rate of every line in GST_ALLOWED_RATES (0, 5, 18, 40).
+    - Sum of the lines = taxable total, sum of line GST = GST total, taxable + GST = grand total, each within
+      INVOICE_SUM_TOLERANCE_INR (Rs 1).
+    - The invoice's PO number = the linked PO (normalised).
+    - Q6: the invoice date is not after today and not before the PO date; the GSTIN must equal the vendor's GSTIN in
+      master data (no GSTIN on record: only the info flag vendor_gstin_not_on_record).
+    - payment_days comes from the PO terms (payment_days()); not readable -> needs_review."""
+    seen_numbers = numbers_in(source_text)
+    seen_text = normalise_ref(source_text) or ""
+    seen_dates = dates_in(source_text, po_date)
+    info: dict = {}
+
+    def src(key: str) -> str:
+        return "agent" if key in agent_set else "model"
+
+    def ok(key, value):
+        return FieldCheck(value, src(key), OK)
+
+    def review(key, value, reason):
+        return FieldCheck(value, src(key), REVIEW, reason)
+
+    def missing(key):
+        return FieldCheck(None, src(key), MISSING)
+
+    def written_number(key, value: Decimal) -> bool:
+        return key in agent_set or value in seen_numbers
+
+    out: dict[str, FieldCheck] = {}
+    # text fields
+    for key in ("invoice_number", "po_number"):
+        value = (header.get(key) or "").strip() or None
+        if value is None:
+            out[key] = missing(key)
+        elif key not in agent_set and normalise_ref(value) not in seen_text:
+            out[key] = review(key, value, NOT_WRITTEN)
+        else:
+            out[key] = ok(key, value)
+    po = out["po_number"]
+    if po.value is not None and po.check == OK and normalise_ref(po.value) != normalise_ref(po_number):
+        out["po_number"] = review("po_number", po.value, f"the invoice names {po.value}; this is {po_number}")
+
+    gstin = (header.get("vendor_gstin") or "").strip().upper() or None
+    if gstin is None:
+        out["vendor_gstin"] = missing("vendor_gstin")
+    elif not _GSTIN_RE.match(gstin):
+        out["vendor_gstin"] = review("vendor_gstin", gstin, "not a valid GSTIN")
+    elif "vendor_gstin" not in agent_set and gstin not in seen_text:
+        out["vendor_gstin"] = review("vendor_gstin", gstin, NOT_WRITTEN)
+    elif master_gstin and gstin != master_gstin.strip().upper():
+        out["vendor_gstin"] = review("vendor_gstin", gstin, "does not match the vendor's GSTIN in master data")
+    else:
+        out["vendor_gstin"] = ok("vendor_gstin", gstin)
+        if not master_gstin:
+            info["vendor_gstin_not_on_record"] = True
+
+    # dates
+    for key in ("invoice_date", "delivered_date"):
+        value = header.get(key)
+        if value is None:
+            out[key] = missing(key) if key == "invoice_date" else FieldCheck(None, src(key), OK, "not stated")
+            continue
+        shown = value.isoformat()
+        if key not in agent_set and value not in seen_dates:
+            out[key] = review(key, shown, NOT_WRITTEN)
+        elif value < po_date:
+            out[key] = review(key, shown, "before the purchase order date")
+        elif value > today:
+            out[key] = review(key, shown, "after today")
+        else:
+            out[key] = ok(key, shown)
+
+    # totals
+    for key in ("taxable_total", "gst_total", "grand_total"):
+        value = _num(header.get(key))
+        if value is None:
+            out[key] = missing(key)
+        elif value < 0 or (value == 0 and key != "gst_total"):
+            out[key] = review(key, plain(value), "must be more than 0")
+        elif not written_number(key, value):
+            out[key] = review(key, plain(value), NOT_WRITTEN)
+        else:
+            out[key] = ok(key, plain(value))
+
+    # payment days (from the PO, or the agent)
+    days = header.get("payment_days")
+    out["payment_days"] = (FieldCheck(str(days), "agent" if "payment_days" in agent_set else "po", OK)
+                           if days is not None else
+                           FieldCheck(None, "po", REVIEW, "the PO payment terms do not give a number of days"))
+
+    # lines
+    line_checks: list[dict[str, FieldCheck]] = []
+    taxable_sum, gst_sum, complete_lines = Decimal("0"), Decimal("0"), bool(lines)
+    rates = ", ".join(plain(r) for r in sorted(gst_rates))
+    for i, line in enumerate(lines, start=1):
+        c: dict[str, FieldCheck] = {}
+        k = lambda name: f"line:{i}:{name}"   # noqa: E731
+        desc = (line.get("description") or "").strip() or None
+        c["description"] = FieldCheck(desc[:200] if desc else None, src(k("description")), OK if desc else MISSING)
+        for name in ("quantity", "unit_price", "gst_percent"):
+            value = _num(line.get(name))
+            if value is None:
+                c[name] = FieldCheck(None, src(k(name)), MISSING)
+            elif value < 0 or (value == 0 and name != "gst_percent"):
+                c[name] = FieldCheck(plain(value), src(k(name)), REVIEW, "must be more than 0")
+            elif k(name) not in agent_set and value not in seen_numbers:
+                c[name] = FieldCheck(plain(value), src(k(name)), REVIEW, NOT_WRITTEN)
+            elif name == "gst_percent" and value not in gst_rates:
+                c[name] = FieldCheck(plain(value), src(k(name)), REVIEW,
+                                     f"GST {plain(value)}% is not an allowed rate ({rates})")
+            else:
+                c[name] = FieldCheck(plain(value), src(k(name)), OK)
+        values = [_num(c[n].value) for n in ("quantity", "unit_price", "gst_percent")]
+        if any(v is None for v in values):
+            complete_lines = False
+        else:
+            qty, unit, gst = values
+            amount = _money(qty * unit)
+            taxable_sum += amount
+            gst_sum += _money(amount * gst / 100)
+        line_checks.append(c)
+
+    if not lines:
+        out["lines"] = FieldCheck(None, "model", MISSING, "no invoice lines were read")
+    if complete_lines:
+        for key, expected, what in (("taxable_total", taxable_sum, "the sum of the lines"),
+                                    ("gst_total", gst_sum, "the sum of the line GST")):
+            got = _num(out[key].value)
+            if got is not None and out[key].check == OK and abs(got - expected) > tolerance_inr:
+                out[key] = review(key, out[key].value, f"{what} is {inr(expected)}")
+    taxable, gst_total, grand = (_num(out[n].value) for n in ("taxable_total", "gst_total", "grand_total"))
+    if None not in (taxable, gst_total, grand) and out["grand_total"].check == OK \
+            and abs(taxable + gst_total - grand) > tolerance_inr:
+        out["grand_total"] = review("grand_total", out["grand_total"].value,
+                                    f"taxable total + GST total is {inr(taxable + gst_total)}")
+    return out, line_checks, info
+
+
+def invoice_ok(header: dict[str, FieldCheck], lines: list[dict[str, FieldCheck]]) -> bool:
+    """Every required value present and every check ok (delivered_date is optional)."""
+    if any(c.check != OK for c in header.values()):
+        return False
+    return all(c.check == OK for line in lines for c in line.values())
 
 
 # ---------------------------------------------------------------- money text

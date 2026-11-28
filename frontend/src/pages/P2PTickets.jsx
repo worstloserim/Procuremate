@@ -7,12 +7,15 @@ import {
   canRequestQuote, canSetDeliveryDate, changeText, deliveryDateLabel, deliveryDateProblem, deliveryDateTone,
   defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel, replyFlagLines, sourcingSummary,
   VENDOR_FOUND_BUTTON, VENDOR_FOUND_DONE,
+  canEditInvoice, canMarkReviewed, canRecordDelivery, confirmationText, invoiceChecksOk, invoiceFileName,
+  invoiceFlagLines, invoiceLineCheck, invoicePdfPath, invoiceStatusLabel, invoiceTone, noteAuthor, outcomeLabel,
   selectionLabel, selectionTone, quoteCheckTone, quoteFlagText, quoteSourceLabel,
   quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
   shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import ActionButton from "../components/ActionButton.jsx";
+import DeliveryAnswerForm from "../components/DeliveryAnswerForm.jsx";
 import TicketSearch from "../components/TicketSearch.jsx";
 import { SEARCH_DOWN_TEXT, notFoundText } from "../lib/search.js";
 
@@ -161,6 +164,9 @@ export default function P2PTickets({ user, ticket = null, go }) {
               <SelectionBox key={detail.rfq.selection?.recommended_quote_id ?? "none"} t={detail} userId={user.id}
                 agents={agents} onSaved={changed} failed={failed} />
             )}
+            {agent && detail.delivery && (
+              <DeliveryPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />
+            )}
             {agent && detail.po && <PoPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />}
             {agent && (detail.rfq || waitsForPo(detail)) && (
               <RfqPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />
@@ -231,7 +237,7 @@ function Notes({ t }) {
             </span>
             {n.body}
             <small>
-              {n.author_type === "bot" ? "Bot" : "Agent"} · {when(n.created_at)}
+              {noteAuthor(n, t)} · {when(n.created_at)}
               {n.email_status && ` · email ${n.email_status}`}
             </small>
           </li>
@@ -323,6 +329,206 @@ function PoPanel({ t, userId, onSaved, failed }) {
       )}
       {po.state !== "raised" && !isAssignedAgent(t, userId) && (
         <p className="muted small">Only the assigned finance agent can raise it again (reassign the ticket first).</p>
+      )}
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
+/** Batch P3.1 (stage 9): the vendor's delivery + invoice emails, finance agents only (P2P sends delivery only to
+ *  them). Each invoice: fields and lines with their checks, flags (red until reviewed), due date, the PDF (always a
+ *  download). The requester's confirmation and the next reminder. The ASSIGNED agent corrects values, marks the
+ *  invoice reviewed and records the confirmation for the requester (with a reason). */
+function DeliveryPanel({ t, userId, onSaved, failed }) {
+  const d = t.delivery;
+  const [recording, setRecording] = useState(false);
+  async function record(body) {
+    await call("p2p", `/tickets/${t.ticket_number}/delivery/record`, { method: "POST", json: body });
+    setRecording(false);
+    await onSaved();
+  }
+  return (
+    <div className="card">
+      <h4>Delivery and invoice{" "}
+        {d.confirmation
+          ? <span className={`pill ${d.confirmation.outcome === "received_ok" ? "ok" : "bad"}`}>
+              {outcomeLabel(d.confirmation.outcome)}</span>
+          : d.awaiting_confirmation && (
+            <span className={`pill ${d.unconfirmed_after_alert ? "bad" : "warn"}`}>Waiting for the requester</span>)}
+      </h4>
+      <dl className="facts">
+        <dt>Requester</dt>
+        <dd>
+          {d.confirmation ? confirmationText(d.confirmation)
+            : d.awaiting_confirmation ? `Not confirmed yet · ${d.reminders_sent} reminder(s) sent`
+              + (d.agent_alerted ? " · you were emailed on day 4" : "") : "No delivery confirmation asked yet"}
+          {d.confirmation?.description && <div className="muted small">“{d.confirmation.description}”</div>}
+        </dd>
+        {d.next_reminder && <><dt>Next reminder</dt><dd>{when(d.next_reminder)}</dd></>}
+      </dl>
+      {canRecordDelivery(t, userId) && (recording
+        ? <>
+            <DeliveryAnswerForm ordered={d.quantity_ordered} unit={d.unit} needsReason send={record} />
+            <button className="ghost small" onClick={() => setRecording(false)}>Cancel</button>
+          </>
+        : <button className="ghost small" onClick={() => setRecording(true)}>Record confirmation…</button>)}
+      {d.awaiting_confirmation && !isAssignedAgent(t, userId) && (
+        <p className="muted small">Only the assigned finance agent can record the confirmation (reassign first).</p>
+      )}
+      {d.invoices.map((inv) => (
+        <InvoiceDetail key={inv.invoice_id} t={t} inv={inv} editable={canEditInvoice(t, userId)} onSaved={onSaved}
+          failed={failed} />
+      ))}
+      {d.other_emails.map((e) => (
+        <div key={e.email_id} className="panel small">
+          <b>{e.kind === "duplicate" ? "Duplicate invoice blocked" : "Email not attached to this PO"}</b>{" "}
+          · {e.vendor_code} · {when(e.received_at)}
+          {e.flags.map((f) => <div key={f} className="error-text">{e.flag_text?.[f] ?? quoteFlagText(f)}</div>)}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const INVOICE_LINE_FIELDS = [["description", "Item"], ["quantity", "Qty"], ["unit_price", "Unit price (excl. GST)"],
+  ["gst_percent", "GST %"]];
+
+function InvoiceDetail({ t, inv, editable, onSaved, failed }) {
+  const [edit, setEdit] = useState(null);        // {field, label, line_no?}
+  const [value, setValue] = useState("");
+  const [reason, setReason] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const base = `/tickets/${t.ticket_number}/invoices/${inv.invoice_id}`;
+
+  async function run(action) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      setEdit(null);
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const start = (target, current) => { setEdit(target); setValue(current ?? ""); setReason(""); };
+  const saveField = (event) => {
+    event.preventDefault();
+    const path = edit.line_no ? `${base}/lines/${edit.line_no}/${edit.field}` : `${base}/fields/${edit.field}`;
+    run(() => call("p2p", path, { method: "POST", json: { value: value.trim(), reason: reason.trim() } }));
+  };
+  const reviewed = () => run(() => call("p2p", `${base}/reviewed`, { method: "POST", json: { note: note.trim() || null } }));
+
+  async function download() {
+    setError(null);
+    try {
+      const response = await call("p2p", invoicePdfPath(t.ticket_number, inv.invoice_id), { raw: true });
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = invoiceFileName(t.ticket_number, inv.invoice_id);
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  const nextLine = (inv.lines || []).length + 1;
+  return (
+    <div className="panel">
+      <h4>Invoice <span className={`pill ${invoiceTone(inv.status)}`}>{invoiceStatusLabel(inv.status)}</span>
+        {!inv.first && <span className="pill warn">Second invoice</span>}</h4>
+      <p className="muted small">
+        Received {when(inv.received_at)} · due date <b>{inv.due_date ? poDate(inv.due_date) : "not known yet"}</b>
+        {inv.payment_days != null && ` (${inv.payment_days} days after the invoice)`}
+        {inv.reviewed && ` · reviewed ${when(inv.reviewed_at)}`}
+      </p>
+      {invoiceFlagLines(inv).map((l) => <div key={l.flag} className={l.className}>{l.text}</div>)}
+      <table>
+        <thead><tr><th>Field</th><th>Value</th><th>From</th><th>Check</th>{editable && <th />}</tr></thead>
+        <tbody>
+          {inv.fields.map((f) => (
+            <tr key={f.field}>
+              <td>{f.label}</td>
+              <td className="mono">{f.value ?? "–"}</td>
+              <td className="small">{quoteSourceLabel(f.source)}</td>
+              <td className="small">
+                <span className={`pill ${quoteCheckTone(f.check)}`}>{quoteCheckLabel(f.check)}</span>
+                {f.reason && <div className="muted">{f.reason}</div>}
+              </td>
+              {editable && (
+                <td>{f.field !== "lines" && (
+                  <button className="ghost small" onClick={() => start({ field: f.field, label: f.label }, f.value)}>
+                    Correct…</button>)}
+                </td>
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <table>
+        <thead><tr><th>#</th>{INVOICE_LINE_FIELDS.map(([, label]) => <th key={label}>{label}</th>)}<th>Amount</th></tr></thead>
+        <tbody>
+          {(inv.lines || []).map((l) => (
+            <tr key={l.line_no}>
+              <td>{l.line_no}</td>
+              {INVOICE_LINE_FIELDS.map(([name, label]) => {
+                const c = invoiceLineCheck(l, name);
+                return (
+                  <td key={name} className="small">
+                    <span className="mono">{l[name] ?? "–"}</span>{" "}
+                    {c.check !== "ok" && <span className={`pill ${quoteCheckTone(c.check)}`}>{quoteCheckLabel(c.check)}</span>}
+                    {c.reason && <div className="muted">{c.reason}</div>}
+                    {editable && (
+                      <button className="ghost small"
+                        onClick={() => start({ field: name, label: `Line ${l.line_no} ${label}`, line_no: l.line_no }, l[name])}>
+                        Correct…</button>
+                    )}
+                  </td>
+                );
+              })}
+              <td className="mono small">{l.amount_excl_gst ? rupees(l.amount_excl_gst) : "–"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {editable && nextLine <= 20 && (
+        <button className="ghost small"
+          onClick={() => start({ field: "description", label: `Line ${nextLine} Item (new line)`, line_no: nextLine }, "")}>
+          Add line {nextLine}…</button>
+      )}
+      {edit && (
+        <form className="row tight" onSubmit={saveField}>
+          <b className="small">{edit.label}</b>
+          <input value={value} onChange={(e) => setValue(e.target.value)} maxLength={200} aria-label="New value"
+            placeholder={/date/.test(edit.field) ? "YYYY-MM-DD" : ""} />
+          <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
+            placeholder="Reason (kept in the audit trail)" aria-label="Reason" />
+          <button disabled={busy || !value.trim() || !reason.trim()}>Save</button>
+          <button type="button" className="ghost" onClick={() => setEdit(null)}>Cancel</button>
+        </form>
+      )}
+      {inv.attachments.length > 0 && (
+        <p className="small">
+          PDF · {Math.ceil(inv.attachments[0].size_bytes / 1024)} KB
+          {inv.attachments[0].pages != null && ` · ${inv.attachments[0].pages} page(s)`} · sha256{" "}
+          <span className="mono">{inv.attachments[0].sha256.slice(0, 12)}…</span>{" "}
+          <button className="ghost small" onClick={download}>Download invoice</button>
+        </p>
+      )}
+      {editable && canMarkReviewed(inv) && (
+        <div className="row tight">
+          <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={MAX_REASON}
+            placeholder="Note (optional)" aria-label="Review note" />
+          <ActionButton disabled={busy || !invoiceChecksOk(inv)} onClick={reviewed}>Mark reviewed</ActionButton>
+          {!invoiceChecksOk(inv) && <span className="muted small">Fill or correct the values that fail a check first.</span>}
+        </div>
       )}
       <ErrorNote error={error} />
     </div>

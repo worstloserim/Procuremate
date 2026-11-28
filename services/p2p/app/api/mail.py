@@ -7,13 +7,16 @@
                                         agents and procurement (owner decision B3, 27 Nov). Real Outlook comes later.
                                         P2.5: the reference "PO/2026-27/00001 / RT0000012" adds a reply to a PO
                                         (the vendor's delivery date, app/supervisor/po_replies.py).
+                                        P3.1: the form field kind = quote | po_reply | delivery_invoice picks
+                                        the email type (left out: from the reference, as before). delivery_invoice
+                                        = "delivered, invoice attached" (app/supervisor/invoices.py).
 
 Only with MAIL_MODE=simulator (otherwise 404: real mail is read in Outlook).
 After the reply is saved, the API tries to read it once in the background (B6); the P2P worker reads anything
 left. Both lock the same quote_read row (SKIP LOCKED), so a reply is never read twice.
 """
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from ff_auth import UserPrincipal
@@ -21,6 +24,8 @@ from ff_observability.request_id import get_request_id
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.master_data import get_identity
+from app.clients.identity import IdentityClient
 from app.core.auth import auth
 from app.core.wiring import get_mail_adapter
 from app.db import get_session
@@ -28,6 +33,7 @@ from app.mail.adapter import INBOX_LIMIT
 from app.models import EmailAttachment, EmailMessage, Ticket
 from app.settings import get_settings
 from app.mail import inbound as IN
+from app.supervisor import invoices as INVOICES
 from app.supervisor import po_replies as PO_REPLIES
 from app.supervisor import quotes as QUOTES
 from app.tools.errors import commit_or_keep
@@ -83,15 +89,23 @@ def get_po_reply_reader():
     return PO_REPLIES.read_now
 
 
+def get_invoice_reader():
+    """P3.1: the background read of a delivery + invoice email (tests replace it, as above)."""
+    return INVOICES.read_now
+
+
 @router.post("/simulator/vendor-replies", status_code=201)
 async def add_vendor_reply(background: BackgroundTasks,
                            reference: Annotated[str, Form(min_length=1, max_length=80)],
                            from_address: Annotated[str, Form(min_length=3, max_length=254)],
                            text: Annotated[str, Form(max_length=MAX_REPLY_TEXT)] = "",
                            pdf: Annotated[UploadFile | None, File()] = None,
+                           kind: Annotated[Literal["quote", "po_reply", "delivery_invoice"] | None, Form()] = None,
                            user: UserPrincipal = Depends(auth.require_role(*REPLY_WRITERS)),
                            session: AsyncSession = Depends(get_session),
-                           read_now=Depends(get_quote_reader), read_po_now=Depends(get_po_reply_reader)) -> dict:
+                           identity: IdentityClient = Depends(get_identity),
+                           read_now=Depends(get_quote_reader), read_po_now=Depends(get_po_reply_reader),
+                           read_invoice_now=Depends(get_invoice_reader)) -> dict:
     _simulator_only()
     upload = None
     if pdf is not None and pdf.filename:
@@ -99,7 +113,14 @@ async def add_vendor_reply(background: BackgroundTasks,
         raw = await pdf.read(limit + 1)            # one byte more than allowed is enough to refuse it
         upload = (pdf.filename, pdf.content_type or "", raw)
     request_id = get_request_id()
-    if IN.find_po_reference(reference):            # P2.5: "PO/2026-27/00001 / RT0000012" -> a reply to the PO
+    if kind == "delivery_invoice":                 # P3.1: the vendor says it is delivered, with the invoice
+        result = await commit_or_keep(session, INVOICES.receive_invoice(
+            session, user_id=user.user_id, reference_text=reference, from_address=from_address, text=text,
+            pdf=upload, request_id=request_id, identity=identity))
+        if result["created"] and result["invoice_status"] == "reading":
+            background.add_task(read_invoice_now, uuid.UUID(result["email_id"]), request_id)
+        return result
+    if kind == "po_reply" or (kind is None and IN.find_po_reference(reference)):   # P2.5: a reply to the PO
         result = await commit_or_keep(session, PO_REPLIES.receive_po_reply(
             session, user_id=user.user_id, reference_text=reference, from_address=from_address, text=text,
             pdf=upload, request_id=request_id))

@@ -1,6 +1,7 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
 p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ,
-p0008 vendor quotes, p0009 finalise, p0010 purchase orders, p0011 PO replies and fresh RFQs)."""
+p0008 vendor quotes, p0009 finalise, p0010 purchase orders, p0011 PO replies and fresh RFQs, p0012 delivery and
+invoice)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -319,6 +320,7 @@ class Reminder(Base):
     rfq_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("rfqs.id"))   # P2.1
     email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))  # P2.2
     po_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))   # P2.5
+    invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"))   # P3.1
     seq: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     due_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     status: Mapped[str] = mapped_column(Text, server_default=text("'due'"))   # due | done | cancelled
@@ -596,3 +598,80 @@ class QuoteField(Base):
     reason: Mapped[str | None] = mapped_column(Text)
     set_by: Mapped[str] = mapped_column(Text)
     set_at: Mapped[datetime] = _now()
+
+
+# ---------------------------------------------------------------- delivery and invoice (stage 9; p0012, P3.1)
+class Invoice(Base):
+    """One saved vendor invoice. A duplicate (same vendor + normalised number) is never saved (unique index).
+    status complete | needs_review. checks: {field: {source, check, reason}}."""
+    __tablename__ = "invoices"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    vendor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))
+    email_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"), unique=True)
+    status: Mapped[str] = mapped_column(Text)
+    invoice_number: Mapped[str | None] = mapped_column(Text)
+    invoice_number_norm: Mapped[str | None] = mapped_column(Text)
+    invoice_date: Mapped[date | None] = mapped_column(Date)
+    vendor_gstin: Mapped[str | None] = mapped_column(Text)
+    po_number_on_invoice: Mapped[str | None] = mapped_column(Text)
+    delivered_date: Mapped[date | None] = mapped_column(Date)
+    taxable_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    gst_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    grand_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    payment_days: Mapped[int | None] = mapped_column(Integer)
+    due_date: Mapped[date | None] = mapped_column(Date)
+    checks: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    flags: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    model: Mapped[str | None] = mapped_column(Text)
+    starts_confirmation: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    reviewed_by: Mapped[str | None] = mapped_column(Text)
+    reviewed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    review_note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+
+
+class InvoiceLine(Base):
+    __tablename__ = "invoice_lines"
+
+    invoice_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"), primary_key=True)
+    line_no: Mapped[int] = mapped_column(Integer, primary_key=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    quantity: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    unit_price: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    gst_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    checks: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+
+
+class DeliveryConfirmation(Base):
+    """The requester's answer (one per ticket), or the agent's record of it on their behalf (with a reason)."""
+    __tablename__ = "delivery_confirmations"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"), unique=True)
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"))
+    outcome: Mapped[str] = mapped_column(Text)        # received_ok | damaged | wrong_item | short_quantity
+    received_date: Mapped[date] = mapped_column(Date)
+    description: Mapped[str | None] = mapped_column(Text)
+    recorded_by: Mapped[str] = mapped_column(Text)
+    recorded_by_type: Mapped[str] = mapped_column(Text)   # requester | agent
+    recorded_by_name: Mapped[str | None] = mapped_column(Text)
+    on_behalf_of: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    on_behalf_of_name: Mapped[str | None] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+
+
+class DeliveryLine(Base):
+    __tablename__ = "delivery_lines"
+
+    confirmation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("delivery_confirmations.id"),
+                                                       primary_key=True)
+    line_no: Mapped[int] = mapped_column(Integer, primary_key=True)
+    quantity_ordered: Mapped[Decimal] = mapped_column(Numeric(12, 3))
+    quantity_received: Mapped[Decimal] = mapped_column(Numeric(12, 3))
+    condition: Mapped[str] = mapped_column(Text)      # ok | damaged | wrong_item | short

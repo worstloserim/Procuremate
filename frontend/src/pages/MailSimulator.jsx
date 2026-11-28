@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { canAddVendorReply, canReadMail, canReplyTo, quoteFlagText, replyReference, savedReplyRef, vendorReplyProblem }
+import { REPLY_KINDS, canAddVendorReply, canReadMail, canReplyTo, isUnmatched, mailFlagText, replyReference,
+  savedReplyPlace,
+  savedReplyRef, vendorReplyProblem }
   from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -54,7 +56,8 @@ export default function MailSimulator({ user }) {
             <div key={m.message_id} className="ticket">
               <button className="conv" onClick={() => setOpen(open === m.message_id ? null : m.message_id)}>
                 <span>
-                  {m.direction === "in" && <span className="pill info">Received</span>} <b>{m.subject}</b>
+                  {m.direction === "in" && <span className="pill info">Received</span>}
+                  {isUnmatched(m) && <span className="pill bad">Not attached to a PO</span>} <b>{m.subject}</b>
                 </span>
                 <small>
                   {m.kind} · {m.direction === "in" ? `from ${m.from ?? "–"}` : `to ${m.to.join(", ") || "–"}`}
@@ -69,7 +72,7 @@ export default function MailSimulator({ user }) {
                       `${a.file_name}${a.stored ? "" : " (not stored)"}${a.problem ? ` (${a.problem})` : ""}`).join(", ")}`}
                     {"\n\n"}{m.body}
                   </pre>
-                  {m.flags.map((f) => <p key={f} className="error-text small">{quoteFlagText(f)}</p>)}
+                  {m.flags.map((f) => <p key={f} className="error-text small">{mailFlagText(f, m)}</p>)}
                   {writer && canReplyTo(m) && (
                     <button className="ghost small" onClick={() => replyTo(m)}>Add vendor reply…</button>
                   )}
@@ -87,7 +90,7 @@ export default function MailSimulator({ user }) {
  *  the bank details again; the bot then reads it (the result shows on P2P tickets > RFQ). */
 function VendorReplyForm({ prefill, onSaved }) {
   const [form, setForm] = useState({ reference: prefill?.reference ?? "", from_address: prefill?.from_address ?? "",
-    text: "" });
+    text: "", kind: "" });
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -102,9 +105,11 @@ function VendorReplyForm({ prefill, onSaved }) {
     setError(null);
     setDone(null);
     const data = new FormData();
-    data.append("reference", replyReference(form.reference));
+    // P3.1: a delivery + invoice email keeps its reference as typed: P2P never guesses a PO from an unknown one
+    data.append("reference", form.kind === "delivery_invoice" ? form.reference.trim() : replyReference(form.reference));
     data.append("from_address", form.from_address.trim());
     data.append("text", form.text);
+    if (form.kind) data.append("kind", form.kind);
     if (file) data.append("pdf", file);
     try {
       const result = await call("p2p", "/mail/simulator/vendor-replies", { method: "POST", form: data });
@@ -125,9 +130,15 @@ function VendorReplyForm({ prefill, onSaved }) {
       <h2>Add a vendor reply</h2>
       <p className="muted small">
         Simulates a vendor answering an RFQ email (reference RT0000012 / V0003) or a purchase order email (reference
-        PO/2026-27/00001 / RT0000012, the vendor's delivery date). Vendor text is treated as data only. Bank details
-        are removed and never stored.
+        PO/2026-27/00001 / RT0000012, the vendor's delivery date), or saying the item is delivered with the invoice
+        (Reply type "Delivered, invoice attached"). Vendor text is treated as data only. Bank details are removed
+        from the text; an invoice PDF is kept for finance agents only.
       </p>
+      <div className="row tight">
+        <select value={form.kind} onChange={set("kind")} aria-label="Reply type">
+          {REPLY_KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}
+        </select>
+      </div>
       <div className="row tight">
         <input value={form.reference} onChange={set("reference")}
           placeholder="Reference: RT0000012 / V0003 or PO/2026-27/00001 / RT0000012"
@@ -146,8 +157,9 @@ function VendorReplyForm({ prefill, onSaved }) {
       {done && (
         <p className="note">
           {done.created ? "Reply saved" : "This reply was already saved"} for {savedReplyRef(done)};
-          the bot reads it now. See P2P tickets &gt; {done.kind === "po_reply" ? "Purchase order" : "RFQ"}.
-          {done.flags.map((f) => <span key={f} className="error-text"><br />{quoteFlagText(f)}</span>)}
+          {done.invoice_status === "unmatched" ? " it was not attached to any purchase order; the finance agents are told."
+            : " the bot reads it now."} See P2P tickets &gt; {savedReplyPlace(done)}.
+          {done.flags.map((f) => <span key={f} className="error-text"><br />{mailFlagText(f, done)}</span>)}
         </p>
       )}
       <ErrorNote error={error} />

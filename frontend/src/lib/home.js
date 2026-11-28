@@ -25,7 +25,14 @@ export const ATTENTION_LABELS = {
   po_on_hold: "PO on hold",
   quote_needs_review: "Vendor quote needs review",
   po_date_needs_review: "Vendor's PO reply needs review",
+  invoice_needs_review: "Invoice needs review",                     // P3.1
+  delivery_unconfirmed: "Delivery not confirmed by the requester",  // P3.1: after the day-4 email
 };
+
+/** P3.1: the requester's "Please confirm delivery" card (P2P sends delivery.awaiting_confirmation). */
+export function deliveryWaiting(tickets) {
+  return (tickets || []).filter((t) => t.delivery?.awaiting_confirmation && !CLOSED.includes(t.status));
+}
 
 export function attentionText(flags) {
   return (flags || []).map((f) => ATTENTION_LABELS[f] ?? f).join(" · ");

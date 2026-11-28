@@ -139,6 +139,19 @@ _PO_LOG_EVENTS = {"po_raised": "raised", "po_on_hold": "on_hold", "po_reply_rece
                   "po_date_confirmed": "date_confirmed", "po_date_later": "date_later",
                   "po_date_requested": "date_asked", "po_reminder_sent": "reminder", "po_agent_alerted": "agent_alert",
                   "fresh_rfq_started": "fresh_rfq", "sourcing_back_to_procurement": "sourcing_back"}
+P2P_INVOICES = _metric(Counter, "ff_p2p_invoice_events_total",
+                       "Invoice events: received, unmatched, read_<status>, second_invoice, duplicate, retry, corrected, "
+                       "reviewed (P3.1)", ["event"])
+_INVOICE_LOG_EVENTS = {"invoice_received": "received", "invoice_unmatched": "unmatched",
+                       "invoice_duplicate": "duplicate", "invoice_read_retry": "retry",
+                       "invoice_field_corrected": "corrected", "invoice_reviewed": "reviewed"}
+_INVOICE_STATUSES = ("complete", "needs_review")
+P2P_DELIVERY = _metric(Counter, "ff_p2p_delivery_events_total",
+                       "Delivery confirmation events: requested, reminder, agent_alert, <outcome>, recorded_by_agent "
+                       "(P3.1)", ["event"])
+_DELIVERY_LOG_EVENTS = {"delivery_confirmation_requested": "requested", "delivery_reminder_sent": "reminder",
+                        "delivery_agent_alerted": "agent_alert"}
+_DELIVERY_OUTCOMES = ("received_ok", "damaged", "wrong_item", "short_quantity")
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -201,6 +214,20 @@ def _record_metrics(record: logging.LogRecord) -> None:
     elif event == "quote_read":
         status = str(get("status") or "?")
         P2P_QUOTES.labels(f"read_{status}" if status in _QUOTE_STATUSES else "read_other").inc()
+    elif event in _INVOICE_LOG_EVENTS:
+        P2P_INVOICES.labels(_INVOICE_LOG_EVENTS[event]).inc()
+    elif event == "invoice_read":
+        status = str(get("status") or "?")
+        P2P_INVOICES.labels(f"read_{status}" if status in _INVOICE_STATUSES else "read_other").inc()
+        if get("second_invoice"):
+            P2P_INVOICES.labels("second_invoice").inc()
+    elif event in _DELIVERY_LOG_EVENTS:
+        P2P_DELIVERY.labels(_DELIVERY_LOG_EVENTS[event]).inc()
+    elif event == "delivery_confirmed":
+        outcome = str(get("outcome") or "?")
+        P2P_DELIVERY.labels(outcome if outcome in _DELIVERY_OUTCOMES else "other").inc()
+        if get("by_type") == "agent":
+            P2P_DELIVERY.labels("recorded_by_agent").inc()
     elif event == "approval_decided":
         decision = str(get("decision") or "?")
         P2P_APPROVALS.labels("self_approved" if decision == "approved" and get("self_approval") else decision).inc()
@@ -284,6 +311,10 @@ def _start_at_zero() -> None:
         P2P_FINALISE.labels(event)
     for event in _PO_LOG_EVENTS.values():
         P2P_PO.labels(event)
+    for event in (*_INVOICE_LOG_EVENTS.values(), *(f"read_{s}" for s in _INVOICE_STATUSES), "second_invoice"):
+        P2P_INVOICES.labels(event)
+    for event in (*_DELIVERY_LOG_EVENTS.values(), *_DELIVERY_OUTCOMES, "recorded_by_agent"):
+        P2P_DELIVERY.labels(event)
 
 
 def install_logging_extras() -> None:

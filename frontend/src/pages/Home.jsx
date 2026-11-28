@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { attentionText, greeting, homeCards, openRequests, sourcingWaiting, waitingForMe } from "../lib/home.js";
+import { attentionText, deliveryWaiting, greeting, homeCards, openRequests, sourcingWaiting, waitingForMe }
+  from "../lib/home.js";
 import { PRODUCT, TAGLINE } from "../lib/nav.js";
 import { hashFor } from "../lib/router.js";
 import { approvalAmountText, statusLabel, ticketTone } from "../lib/p2p.js";
@@ -30,6 +31,7 @@ export default function Home({ user, name }) {
         {cards.includes("agent") && <AgentCards />}
         {cards.includes("approvals") && <ApprovalsCard />}
         {cards.includes("sourcing") && <SourcingCard />}
+        {cards.includes("requests") && <DeliveryCard />}
         {cards.includes("requests") && <RequestsCard />}
       </div>
     </div>
@@ -78,6 +80,23 @@ function RequestsCard() {
           <a className="mono" href={hashFor("myrequests", t.ticket_number)}>{t.ticket_number}</a>{" "}
           <span className={`pill ${ticketTone(t.status)}`}>{statusLabel(t.status)}</span> {t.item_name}
           {t.latest && <small className="muted">{t.latest.body} · {when(t.latest.created_at)}</small>}
+        </li>
+      )} />
+    </Card>
+  );
+}
+
+/** P3.1: deliveries the requester still has to confirm. Shown only when something waits. */
+function DeliveryCard() {
+  const state = useList("p2p", "/my/tickets", "tickets");
+  const rows = state.rows && deliveryWaiting(state.rows);
+  if (state.error || !rows || rows.length === 0) return null;    // the requests card shows any error
+  return (
+    <Card title="Please confirm delivery" more={hashFor("myrequests")}>
+      <Rows state={{ rows, error: null }} empty="" render={(t) => (
+        <li key={t.ticket_number}>
+          <a className="mono" href={hashFor("myrequests", t.ticket_number)}>{t.ticket_number}</a> {t.item_name}
+          <small className="muted">The vendor has confirmed delivery; tell us if you received it.</small>
         </li>
       )} />
     </Card>
