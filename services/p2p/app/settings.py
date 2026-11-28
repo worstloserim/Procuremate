@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     rfq_quote_hours: int = Field(default=24, ge=1)
     rfq_vendor_reminder_hours: int = Field(default=18, ge=1)
     min_quotes: int = Field(default=3, ge=1)
+    # Finalise (stage 7, P2.3, owner decisions 28 Nov): the recommendation goes to the agent 48 hours after the RFQ
+    # (calendar hours / TIME_SCALE), or earlier when every asked vendor has answered. A final amount (excl. GST)
+    # more than REAPPROVAL_PCT above the approved amount needs the partner again (section 14: 10%).
+    rfq_finalise_hours: int = Field(default=48, ge=1)
+    reapproval_pct: Decimal = Field(default=Decimal("10"), ge=0)
 
     # Vendor quotes (P2.2, owner decisions 27 Nov). The model is called through Chat's POST /internal/llm/json
     # (B1), so there is one provider, one fallback chain and one token log.

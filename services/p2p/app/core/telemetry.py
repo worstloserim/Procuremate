@@ -125,6 +125,12 @@ _QUOTE_LOG_EVENTS = {"vendor_reply_received": "received", "vendor_reply_refused"
                      "quote_read_retry": "retry", "quote_fields_requested": "fields_requested",
                      "quote_field_corrected": "corrected", "quote_marked_complete": "marked_complete"}
 _QUOTE_STATUSES = ("complete", "incomplete", "declined", "needs_review")
+P2P_FINALISE = _metric(Counter, "ff_p2p_finalise_events_total",
+                       "Stage 7 events: recommended, no_usable, finalised, reapproval, ready_for_po, quote_expired "
+                       "(P2.3)", ["event"])
+_FINALISE_LOG_EVENTS = {"quote_recommended": "recommended", "quote_no_usable": "no_usable",
+                        "quote_finalised": "finalised", "reapproval_needed": "reapproval",
+                        "ready_for_po": "ready_for_po", "quote_validity_expired": "quote_expired"}
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -180,6 +186,8 @@ def _record_metrics(record: logging.LogRecord) -> None:
             P2P_RFQ.labels("below_minimum").inc()
     elif event in _QUOTE_LOG_EVENTS:
         P2P_QUOTES.labels(_QUOTE_LOG_EVENTS[event]).inc()
+    elif event in _FINALISE_LOG_EVENTS:
+        P2P_FINALISE.labels(_FINALISE_LOG_EVENTS[event]).inc()
     elif event == "quote_read":
         status = str(get("status") or "?")
         P2P_QUOTES.labels(f"read_{status}" if status in _QUOTE_STATUSES else "read_other").inc()
@@ -262,6 +270,8 @@ def _start_at_zero() -> None:
         P2P_RFQ.labels(event)
     for event in (*_QUOTE_LOG_EVENTS.values(), *(f"read_{s}" for s in _QUOTE_STATUSES)):
         P2P_QUOTES.labels(event)
+    for event in _FINALISE_LOG_EVENTS.values():
+        P2P_FINALISE.labels(event)
 
 
 def install_logging_extras() -> None:

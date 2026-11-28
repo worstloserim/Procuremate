@@ -7,6 +7,7 @@ Roles (deny by default):
                           POST /tickets/{number}/sourcing/wait | not-available | vendor-found
 P2.2 (finance agents): POST /tickets/{number}/quotes/{quote_id}/fields/{field} (correct a value with a reason),
 POST /tickets/{number}/quotes/{quote_id}/complete, GET /tickets/{number}/attachments/{id} (quote PDF download).
+P2.3 (the ASSIGNED finance agent): POST /tickets/{number}/rfq/go-ahead | finalise | budget-recheck.
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
@@ -25,6 +26,7 @@ from app.core.auth import auth
 from app.core.wiring import get_store
 from app.db import get_session
 from app.models import EmailAttachment, EmailMessage, FinanceAgent, Requisition, Ticket
+from app.supervisor import finalise as FIN
 from app.supervisor import quotes as QUOTES
 from app.supervisor import sourcing as SOURCING
 from app.tickets import views as V
@@ -212,22 +214,55 @@ class CompleteBody(Body):
 @router.post("/{number}/quotes/{quote_id}/fields/{field}")
 async def correct_quote_field(number: str, quote_id: uuid.UUID, field: str, body: FieldBody,
                               user: UserPrincipal = Depends(agent_only),
-                              session: AsyncSession = Depends(get_session)) -> dict:
+                              session: AsyncSession = Depends(get_session),
+                              identity: IdentityClient = Depends(get_identity)) -> dict:
     """The agent corrects one value with a reason (source = agent, audit event p2p.quote_field_corrected)."""
     async def run():
         ticket = await _visible(session, user, number)
-        return await QUOTES.correct_field(session, user.user_id, ticket, quote_id, field, body.value, body.reason)
+        return await QUOTES.correct_field(session, user.user_id, ticket, quote_id, field, body.value, body.reason,
+                                          identity=identity)
     return await commit_or_keep(session, run())
 
 
 @router.post("/{number}/quotes/{quote_id}/complete")
 async def complete_quote(number: str, quote_id: uuid.UUID, body: CompleteBody,
                          user: UserPrincipal = Depends(agent_only),
-                         session: AsyncSession = Depends(get_session)) -> dict:
+                         session: AsyncSession = Depends(get_session),
+                         identity: IdentityClient = Depends(get_identity)) -> dict:
     async def run():
         ticket = await _visible(session, user, number)
-        return await QUOTES.mark_complete(session, user.user_id, ticket, quote_id, body.note)
+        return await QUOTES.mark_complete(session, user.user_id, ticket, quote_id, body.note, identity=identity)
     return await commit_or_keep(session, run())
+
+
+# ---------------------------------------------------------------- P2.3: finalise (stage 7), assigned agent only
+class FinaliseBody(Body):
+    quote_id: uuid.UUID
+    reason: str | None = Field(default=None, max_length=FIN.MAX_REASON)
+
+
+@router.post("/{number}/rfq/go-ahead")
+async def rfq_go_ahead(number: str, user: UserPrincipal = Depends(agent_only),
+                       session: AsyncSession = Depends(get_session),
+                       identity: IdentityClient = Depends(get_identity)) -> dict:
+    """"Go ahead with fewer quotes" (from the 24 h check on): the recommendation now."""
+    return await commit_or_keep(session, FIN.go_ahead(session, identity, user.user_id, number))
+
+
+@router.post("/{number}/rfq/finalise")
+async def rfq_finalise(number: str, body: FinaliseBody, user: UserPrincipal = Depends(agent_only),
+                       session: AsyncSession = Depends(get_session),
+                       identity: IdentityClient = Depends(get_identity)) -> dict:
+    """The recommended quote, or another one with a reason. Then budget, the 10% rule, ready for the PO."""
+    return await commit_or_keep(session, FIN.finalise(session, identity, user.user_id, number, body.quote_id,
+                                                      body.reason))
+
+
+@router.post("/{number}/rfq/budget-recheck")
+async def rfq_budget_recheck(number: str, user: UserPrincipal = Depends(agent_only),
+                             session: AsyncSession = Depends(get_session),
+                             identity: IdentityClient = Depends(get_identity)) -> dict:
+    return await commit_or_keep(session, FIN.budget_recheck(session, identity, user.user_id, number))
 
 
 @router.get("/{number}/attachments/{attachment_id}")

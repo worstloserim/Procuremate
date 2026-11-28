@@ -7,7 +7,8 @@ import {
   canEditQuote, canReadMail, canReassign, canSource, costText, defaultNoteType, noteHint, quoteCheckLabel,
   quoteCheckTone, quoteFlagText, quoteSourceLabel, quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem,
   rfqHeader, rfqReference, rfqStatusLabel, rfqTone, rupees, statusLabel, ticketQuery, ticketTone, vendorFoundProblem,
-  vendorReplyProblem, waitProblem, waitsForPo,
+  vendorReplyProblem, waitProblem, waitsForPo, canFinalise, finaliseProblem, isAssignedAgent, round2Lines,
+  selectionLabel, selectionTone,
 } from "../src/lib/p2p.js";
 import { actionsFor, messageToItem } from "../src/lib/format.js";
 import { screensFor } from "../src/lib/roles.js";
@@ -273,4 +274,38 @@ test("quote labels, tones, sources, checks and values", () => {
 test("RFQ header names declined vendors (P2.2)", () => {
   const rfq = { round: 1, vendors_asked: 3, min_quotes: 3, received: 1, declined: 1, below_minimum: false };
   assert.equal(rfqHeader(rfq), "RFQ round 1 · 3 of 3 vendors asked · 1 quote received · 1 declined");
+});
+
+// ---------------------------------------------------------------- finalise, stage 7 (Batch P2.3)
+test("selection labels and tones", () => {
+  for (const s of ["no_usable_quote", "recommended", "on_hold_budget", "awaiting_reapproval", "ready_for_po", "closed"]) {
+    assert.notEqual(selectionLabel(s), s);
+  }
+  assert.equal(selectionTone("ready_for_po"), "ok");
+  assert.equal(selectionTone("no_usable_quote"), "bad");
+  assert.equal(selectionTone("on_hold_budget"), "warn");
+});
+
+test("only the assigned agent finalises, and only while a recommendation waits", () => {
+  const t = { assigned_agent_id: "a1", rfq: { selection: { status: "recommended" } } };
+  assert.ok(isAssignedAgent(t, "a1") && !isAssignedAgent(t, "a2") && !isAssignedAgent({}, "a1"));
+  assert.ok(canFinalise(t, "a1") && !canFinalise(t, "a2"));
+  assert.ok(!canFinalise({ ...t, rfq: { selection: { status: "ready_for_po" } } }, "a1"));
+});
+
+test("another quote than the recommendation needs a reason", () => {
+  assert.equal(finaliseProblem("q1", "q1", ""), null);
+  assert.match(finaliseProblem("q2", "q1", " "), /reason/);
+  assert.equal(finaliseProblem("q2", "q1", "better warranty"), null);
+  assert.match(finaliseProblem("", "q1", ""), /Choose/);
+});
+
+test("round 2 lines for the partner", () => {
+  const lines = round2Lines({ approved_amount: "160000.00", amount_excl_gst: "176002.00", amount_incl_gst: "207682.36",
+    increase_pct: "10.00", vendor_code: "V1", vendor_name: "Acme", quotes_compared: 2,
+    followed_recommendation: false, recommended_vendor_code: "V2", reason: "warranty" });
+  assert.equal(lines[0], "Second approval: approved before ₹1,60,000 excl. GST.");
+  assert.match(lines[1], /₹1,76,002 excl\. GST .*10\.00% more/);
+  assert.equal(lines[3], "Not the recommended quote (V2). Reason: warranty");
+  assert.deepEqual(round2Lines(null), []);
 });

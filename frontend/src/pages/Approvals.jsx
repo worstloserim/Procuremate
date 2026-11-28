@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
-  MAX_REASON, approvalAmountText, approvalLabel, approvalTone, canDecide, rejectReasonProblem,
+  MAX_REASON, approvalAmountText, approvalLabel, approvalTone, canDecide, rejectReasonProblem, round2Lines,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -94,6 +94,11 @@ function ApprovalCard({ a, onDone }) {
         {a.decided_at && ` · decided ${when(a.decided_at)}`}
       </div>
       {a.reason && <div className="small">Reason: {a.reason}</div>}
+      {a.round2 && (
+        <div className="note small">
+          {round2Lines(a.round2).map((line) => <div key={line}>{line}</div>)}
+        </div>
+      )}
 
       {canDecide(a) && !a.on_hold && (
         <div className="row">

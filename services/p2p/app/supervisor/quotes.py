@@ -350,6 +350,9 @@ async def run_one(session: AsyncSession, reminder_id: int, email_id: uuid.UUID |
         publish(session, "p2p.quote_declined", ticket_number=ticket.ticket_number, vendor_code=vendor.vendor_code,
                 quote_id=str(quote.id))
     log.info("quote_read", extra={"ticket": ticket.ticket_number, "status": status, "outcome": result.outcome})
+    if quote.is_current and not flags.get("rfq_closed"):     # P2.3 (Q2): every asked vendor answered?
+        from app.supervisor import finalise as FIN
+        await FIN.maybe_recommend_early(session, identity, rfq, ticket, now, settings)
     reminder.status, reminder.done_at = "done", now
     await session.flush()
     return 1
@@ -488,12 +491,14 @@ def _value(field: str, raw: str) -> str:
 
 async def _agent_quote(session: AsyncSession, ticket: Ticket, quote_id: uuid.UUID) -> tuple[Quote, RfqVendor, Vendor]:
     """The quote, locked, if it belongs to this ticket's RFQ (lock order rfq -> rfq_vendor -> quote -> ticket:
-    the caller locks the ticket after this)."""
+    P2.3 locks the rfq first, because completing a quote may start the recommendation)."""
     found = (await session.execute(select(Quote, RfqVendor, Rfq).join(RfqVendor, RfqVendor.id == Quote.rfq_vendor_id)
                                    .join(Rfq, Rfq.id == RfqVendor.rfq_id)
                                    .where(Quote.id == quote_id, Rfq.ticket_id == ticket.id))).first()
     if found is None:
         raise PurchaseError(404, "quote_not_found", "This quote does not belong to the ticket.")
+    await session.scalar(select(Rfq).where(Rfq.id == found[2].id).with_for_update()
+                         .execution_options(populate_existing=True))
     quote = await session.scalar(select(Quote).where(Quote.id == quote_id).with_for_update()
                                  .execution_options(populate_existing=True))
     row = found[1]
@@ -510,7 +515,7 @@ async def _fields(session: AsyncSession, quote: Quote) -> dict[str, QuoteField]:
 
 
 async def correct_field(session: AsyncSession, user_id: uuid.UUID, ticket: Ticket, quote_id: uuid.UUID, field: str,
-                        raw_value: str, reason: str) -> dict:
+                        raw_value: str, reason: str, identity=None) -> dict:
     if field not in CHECK.QUOTE_FIELDS:
         raise PurchaseError(422, "unknown_field", f"{field} is not a quote field.")
     reason = (reason or "").strip()
@@ -544,6 +549,8 @@ async def correct_field(session: AsyncSession, user_id: uuid.UUID, ticket: Ticke
             new_value=F.mask_text(value) if field == "payment_terms" else value, old_source=old_source,
             reason=F.mask_text(reason), by=str(user_id), quote_status=quote.status)
     log.info("quote_field_corrected", extra={"ticket": ticket.ticket_number, "field": field})
+    if quote.status == "complete":
+        await _after_complete(session, ticket, quote, now, identity)
     await session.flush()
     return {"quote_id": str(quote.id), "status": quote.status, "field": field, "value": value}
 
@@ -557,8 +564,16 @@ def _status_from_rows(fields: dict[str, QuoteField], flags: dict) -> str:
     return "complete"
 
 
+async def _after_complete(session: AsyncSession, ticket: Ticket, quote: Quote, now: datetime, identity) -> None:
+    """P2.3 (Q2): a quote just became complete; maybe every asked vendor has answered now. The rfq is locked."""
+    from app.supervisor import finalise as FIN
+    row = await session.get(RfqVendor, quote.rfq_vendor_id)
+    rfq = await session.get(Rfq, row.rfq_id)
+    await FIN.maybe_recommend_early(session, identity, rfq, ticket, now)
+
+
 async def mark_complete(session: AsyncSession, user_id: uuid.UUID, ticket: Ticket, quote_id: uuid.UUID,
-                        note: str | None) -> dict:
+                        note: str | None, identity=None) -> dict:
     quote, _, vendor = await _agent_quote(session, ticket, quote_id)
     fields = await _fields(session, quote)
     missing = [f for f in CHECK.REQUIRED_FIELDS if fields.get(f) is None or fields[f].value is None]
@@ -579,5 +594,6 @@ async def mark_complete(session: AsyncSession, user_id: uuid.UUID, ticket: Ticke
             quote_id=str(quote.id), confirmed_needs_review=still, flags=flag_list(quote.flags),
             note=F.mask_text(note) or None, by=str(user_id))
     log.info("quote_marked_complete", extra={"ticket": ticket.ticket_number})
+    await _after_complete(session, ticket, quote, now, identity)
     await session.flush()
     return {"quote_id": str(quote.id), "status": "complete", "changed": True}

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.models import (EmailAttachment, EmailMessage, Item, Project, Quote, QuoteField, Reminder, Requisition,
-                        RequisitionLine, Rfq, RfqVendor, Sourcing, Task, Ticket, TicketLink, TicketNote,
+                        RequisitionLine, Rfq, RfqVendor, Selection, Sourcing, Task, Ticket, TicketLink, TicketNote,
                         TicketStatusHistory, Vendor)
 from app.tools.errors import PurchaseError
 from app.tools.ticket import CLOSED
@@ -159,7 +159,12 @@ async def rfq_view(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
     rows = (await session.execute(select(RfqVendor, Vendor).join(Vendor, Vendor.id == RfqVendor.vendor_id)
                                   .where(RfqVendor.rfq_id == rfq.id).order_by(Vendor.vendor_code))).all()
     quotes = await _quotes(session, [r.id for r, _ in rows])
+    selection = await session.scalar(select(Selection).where(Selection.rfq_id == rfq.id))
+    now = datetime.now(timezone.utc)
     return {"round": rfq.round, "status": rfq.status, "sent_at": _iso(rfq.sent_at), "due_at": _iso(rfq.due_at),
+            "closed_at": _iso(rfq.closed_at), "selection": await selection_view(session, selection),
+            "can_go_ahead": (rfq.status == "open" and now >= rfq.due_at
+                             and (selection is None or selection.status == "no_usable_quote")),
             "vendors_mapped": rfq.vendors_mapped, "vendors_asked": rfq.vendors_asked, "min_quotes": rfq.min_quotes,
             "below_minimum": rfq.vendors_asked < rfq.min_quotes,
             "received": sum(1 for r, _ in rows if r.status == "replied"),
@@ -168,6 +173,31 @@ async def rfq_view(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
                          "status": r.status, "reason": r.reason, "sent_at": _iso(r.sent_at),
                          "due_at": _iso(r.due_at), "replied_at": _iso(r.replied_at),
                          **quotes.get(r.id, {"quote": None, "earlier_replies": 0})} for r, v in rows]}
+
+
+async def selection_view(session: AsyncSession, s: Selection | None) -> dict | None:
+    """P2.3: the bot's recommendation and the agent's choice (finance view only; the requester never sees it)."""
+    if s is None:
+        return None
+
+    async def code(quote_id):
+        if quote_id is None:
+            return None
+        found = (await session.execute(select(Vendor.vendor_code).join(RfqVendor, RfqVendor.vendor_id == Vendor.id)
+                                       .join(Quote, Quote.rfq_vendor_id == RfqVendor.id)
+                                       .where(Quote.id == quote_id))).scalar()
+        return found
+
+    money = lambda v: str(v) if v is not None else None  # noqa: E731
+    return {"status": s.status, "trigger": s.trigger, "rule": s.rule, "meets_need_by": s.meets_need_by,
+            "candidates": s.inputs or [], "recommended_at": _iso(s.recommended_at),
+            "recommended_quote_id": str(s.recommended_quote_id) if s.recommended_quote_id else None,
+            "recommended_vendor_code": await code(s.recommended_quote_id),
+            "chosen_quote_id": str(s.chosen_quote_id) if s.chosen_quote_id else None,
+            "chosen_vendor_code": await code(s.chosen_quote_id), "chosen_by": s.chosen_by,
+            "chosen_at": _iso(s.chosen_at), "reason": s.reason, "amount_excl_gst": money(s.amount_excl_gst),
+            "amount_incl_gst": money(s.amount_incl_gst), "approved_amount": money(s.approved_amount),
+            "increase_pct": money(s.increase_pct), "quote_expires_at": _iso(s.quote_expires_at)}
 
 
 QUOTE_FIELD_ORDER = ("unit_price", "gst_percent", "total", "delivery_days", "validity_days", "payment_terms",

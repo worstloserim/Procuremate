@@ -10,11 +10,14 @@ P1.4:
   check_budget() stage 3: available = amount - spent - committed must cover the estimate.
 P2.2:
   check_quote()  stage 6: the plain-code checks after the model reads a vendor reply (see the function).
+P2.3:
+  recommend()    stage 7: the best usable quote by a fixed rule; needs_reapproval(): the 10% rule.
 Later batches add the 10% rule, quote scoring, three-way match and duplicate invoices.
 """
 import logging
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import select
@@ -234,6 +237,56 @@ def unconfirmed_fields(checks: dict[str, FieldCheck]) -> list[str]:
     """Values the vendor never wrote (A4 failed, e.g. a total the model calculated): the vendor is asked to confirm
     them in the same email as the missing fields (owner fix 1 after the P2.2 manual test)."""
     return [f for f in NUMBER_FIELDS if checks[f].check == REVIEW and checks[f].reason == NOT_IN_TEXT]
+
+
+# ---------------------------------------------------------------- stage 7: recommendation and the 10% rule (P2.3)
+@dataclass(frozen=True)
+class Recommendation:
+    pick: dict | None             # the recommended candidate, None when nothing is usable
+    meets_need_by: bool | None
+    rule: str | None              # the one-line reason
+    ranked: list[dict]            # every usable candidate, best first
+
+
+def _date_text(d) -> str:
+    return d.strftime("%d %b %Y")
+
+
+def recommend(candidates: list[dict], *, need_by, today) -> Recommendation:
+    """Plain rule (owner decision Q1, 28 Nov), no AI: among the usable quotes, the lowest amount EXCLUDING GST
+    (unit price x quantity, the same basis as the estimate, the budget and the 10% rule) among those that can
+    deliver by the need-by date (today + delivery days <= need-by). If none can, the lowest amount overall and the
+    flag. Ties: shorter delivery, then longer validity, then vendor code.
+    candidate: {quote_id, vendor_code, amount_excl_gst, delivery_days, validity_days, ...}."""
+    def key(c):
+        return (Decimal(c["amount_excl_gst"]), int(c["delivery_days"]), -int(c["validity_days"]), c["vendor_code"])
+
+    ranked = sorted(candidates, key=key)
+    if not ranked:
+        return Recommendation(None, None, None, [])
+    in_time = [c for c in ranked if (today + timedelta(days=int(c["delivery_days"]))) <= need_by]
+    if in_time:
+        pick = in_time[0]
+        rule = (f"Lowest amount {inr(Decimal(pick['amount_excl_gst']))} excl. GST of {len(in_time)} usable "
+                f"quote{'s' if len(in_time) != 1 else ''} that can deliver by {_date_text(need_by)}.")
+        return Recommendation(pick, True, rule, ranked)
+    pick = ranked[0]
+    rule = (f"No usable quote can deliver by {_date_text(need_by)}; lowest amount "
+            f"{inr(Decimal(pick['amount_excl_gst']))} excl. GST of {len(ranked)} usable "
+            f"quote{'s' if len(ranked) != 1 else ''}.")
+    return Recommendation(pick, False, rule, ranked)
+
+
+def increase_pct(amount: Decimal, approved: Decimal) -> Decimal:
+    """(amount - approved) / approved in percent, 2 decimals."""
+    if not approved:
+        return Decimal("0.00")
+    return ((amount - approved) * 100 / approved).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def needs_reapproval(amount: Decimal, approved: Decimal, pct: Decimal) -> bool:
+    """Section 4 stage 7 / 14: more than 10% above the approved amount (both excl. GST). Exactly 10% is fine."""
+    return amount > approved * (1 + pct / 100)
 
 
 # ---------------------------------------------------------------- money text

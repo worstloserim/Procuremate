@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
-  MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canReassign,
-  canSource, costText, defaultNoteType, noteHint, quoteCheckLabel, quoteCheckTone, quoteFlagText, quoteSourceLabel,
+  MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canFinalise,
+  canReassign, canSource, costText, defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel,
+  selectionLabel, selectionTone, quoteCheckTone, quoteFlagText, quoteSourceLabel,
   quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
   statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
 } from "../lib/p2p.js";
@@ -112,6 +113,10 @@ export default function P2PTickets({ user }) {
           <>
             <Summary t={detail} agents={agents} />
             {canSource(user.roles, detail) && <SourcingPanel t={detail} onSaved={changed} />}
+            {agent && detail.rfq && (
+              <SelectionBox key={detail.rfq.selection?.recommended_quote_id ?? "none"} t={detail} userId={user.id}
+                onSaved={changed} />
+            )}
             {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} onSaved={changed} />}
             <Notes t={detail} />
             <NoteForm key={detail.ticket_number} number={detail.ticket_number}
@@ -246,6 +251,98 @@ function RfqPanel({ t, onSaved }) {
       {rfq.vendors.filter((v) => v.quote && v.vendor_code === open).map((v) => (
         <QuoteDetail key={v.quote.quote_id} t={t} v={v} onSaved={onSaved} />
       ))}
+    </div>
+  );
+}
+
+/** Batch P2.3 (stage 7): the bot's recommendation (plain rule) and the agent's choice. Only the assigned agent
+ *  finalises, goes ahead with fewer quotes or checks the budget again; P2P checks the same rules again. */
+function SelectionBox({ t, userId, onSaved }) {
+  const rfq = t.rfq;
+  const s = rfq.selection;
+  const mine = isAssignedAgent(t, userId);
+  const [choice, setChoice] = useState(s?.recommended_quote_id ?? "");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const problem = finaliseProblem(choice, s?.recommended_quote_id, reason);
+
+  async function run(path, json) {
+    setBusy(true);
+    setError(null);
+    try {
+      await call("p2p", `/tickets/${t.ticket_number}/rfq/${path}`, { method: "POST", json });
+      await onSaved();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!s && !rfq.can_go_ahead) return null;
+  return (
+    <div className="card">
+      <h4>Finalise {s && <span className={`pill ${selectionTone(s.status)}`}>{selectionLabel(s.status)}</span>}</h4>
+      {!mine && <p className="muted small">Only the assigned finance agent finalises this ticket (reassign it first).</p>}
+      {s?.rule && <p className="small"><b>Recommendation:</b> {s.recommended_vendor_code}. {s.rule}</p>}
+      {s?.meets_need_by === false && <p className="error-text small">No quote can deliver by the need-by date.</p>}
+      {s?.candidates?.length > 0 && (
+        <table>
+          <thead>
+            <tr><th />{["Vendor", "Excl. GST", "Incl. GST", "Delivery", "Validity", "Payment terms"].map((h) => <th key={h}>{h}</th>)}</tr>
+          </thead>
+          <tbody>
+            {s.candidates.map((c) => (
+              <tr key={c.quote_id}>
+                <td>
+                  {canFinalise(t, userId) && (
+                    <input type="radio" name="choice" checked={choice === c.quote_id}
+                      onChange={() => setChoice(c.quote_id)} aria-label={`Choose ${c.vendor_code}`} />
+                  )}
+                </td>
+                <td>
+                  <b className="mono">{c.vendor_code}</b> {c.vendor_name}
+                  {c.quote_id === s.recommended_quote_id && <span className="pill info">Recommended</span>}
+                  {c.quote_id === s.chosen_quote_id && <span className="pill ok">Chosen</span>}
+                </td>
+                <td className="mono">{rupees(c.amount_excl_gst)}</td>
+                <td className="mono">{rupees(c.total_incl_gst)}</td>
+                <td>{c.delivery_days} days</td>
+                <td className="small">{c.validity_days} days, until {when(c.expires_at)}</td>
+                <td className="small">{c.payment_terms}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {canFinalise(t, userId) && (
+        <div className="row tight">
+          {choice !== s.recommended_quote_id && (
+            <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
+              placeholder="Reason for not taking the recommended quote" aria-label="Reason" />
+          )}
+          <button disabled={busy || Boolean(problem)}
+            onClick={() => run("finalise", { quote_id: choice, reason: reason.trim() || null })}>
+            {choice === s.recommended_quote_id ? "Finalise recommended" : "Finalise this quote"}
+          </button>
+        </div>
+      )}
+      {s?.chosen_quote_id && (
+        <p className="small">
+          Chosen: <b className="mono">{s.chosen_vendor_code}</b> · {rupees(s.amount_excl_gst)} excl. GST
+          ({rupees(s.amount_incl_gst)} incl.) · approved {rupees(s.approved_amount)}
+          {s.increase_pct != null && ` · ${s.increase_pct}%`} · quote valid until {when(s.quote_expires_at)}
+          {s.reason && <><br />Reason: {s.reason}</>}
+        </p>
+      )}
+      {mine && rfq.can_go_ahead && (
+        <button className="ghost" disabled={busy} onClick={() => run("go-ahead")}>Go ahead with the quotes received</button>
+      )}
+      {mine && s?.status === "on_hold_budget" && (
+        <button className="ghost" disabled={busy} onClick={() => run("budget-recheck")}>Check budget again</button>
+      )}
+      <ErrorNote error={error} />
     </div>
   );
 }

@@ -39,7 +39,7 @@ from app.tools import ticket as T
 
 log = logging.getLogger("p2p.rfq")
 
-KINDS = ("rfq_vendor_reminder", "rfq_agent_check")
+KINDS = ("rfq_vendor_reminder", "rfq_agent_check", "rfq_finalise_due")   # rfq_finalise_due: P2.3, 48 h
 NO_QUOTE_EMAIL = "no_quote_email"
 IST = timezone(timedelta(hours=5, minutes=30), "IST")   # times in emails are shown in Indian time
 NO_CITY = "Delivery location: shared with the purchase order"
@@ -194,6 +194,7 @@ async def send_rfqs(session: AsyncSession, identity: IdentityClient, ticket: Tic
         if settings.rfq_vendor_reminder_hours < quote_hours:
             await _schedule(session, rfq, ticket, "rfq_vendor_reminder", now + settings.rfq_vendor_reminder_hours * hour)
         await _schedule(session, rfq, ticket, "rfq_agent_check", due_at)
+        await _schedule(session, rfq, ticket, "rfq_finalise_due", now + settings.rfq_finalise_hours * hour)   # P2.3
 
     below = len(asked) < settings.min_quotes
     await T.add_note(session, ticket, "work", _work_note(asked, skipped, agent, below, due_at, settings, ticket),
@@ -291,6 +292,9 @@ async def run_one(session: AsyncSession, reminder_id: int, rfq_id: uuid.UUID | N
             await _agent_check(session, ticket, rfq, rows, waiting, line, item, agent)
         else:
             log.info("rfq_all_quotes_in", extra={"ticket": ticket.ticket_number})
+    elif reminder.kind == "rfq_finalise_due":     # P2.3: 48 hours -> the recommendation (stage 7)
+        from app.supervisor import finalise as FIN   # finalise imports this module
+        await FIN.on_48h(session, identity, rfq, ticket, now, settings)
     else:
         raise ValueError(f"unknown reminder kind {reminder.kind}")
     reminder.status, reminder.done_at = "done", now

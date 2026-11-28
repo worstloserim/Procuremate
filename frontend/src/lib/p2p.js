@@ -289,6 +289,57 @@ export function waitsForPo(ticket) {
   return ticket?.source === "non_catalogue" && ticket?.status === "in_progress" && !ticket?.rfq;
 }
 
+// ---------------------------------------------------------------- finalise, stage 7 (Batch P2.3)
+const SELECTION_LABELS = {
+  no_usable_quote: "No usable quote",
+  recommended: "Recommended, waiting for you",
+  on_hold_budget: "On hold: budget short",
+  awaiting_reapproval: "Waiting for the partner (round 2)",
+  ready_for_po: "Finalised, ready for the PO",
+  closed: "Closed",
+};
+
+export function selectionLabel(status) {
+  return SELECTION_LABELS[status] ?? status;
+}
+
+export function selectionTone(status) {
+  if (status === "ready_for_po") return "ok";
+  if (status === "closed" || status === "no_usable_quote") return "bad";
+  if (status === "recommended") return "info";
+  return "warn";
+}
+
+/** Stage 7 actions are for the ASSIGNED finance agent only (owner decision 28 Nov). */
+export function isAssignedAgent(ticket, userId) {
+  return Boolean(ticket?.assigned_agent_id) && ticket.assigned_agent_id === userId;
+}
+
+/** The agent can finalise while a recommendation is waiting. */
+export function canFinalise(ticket, userId) {
+  return isAssignedAgent(ticket, userId) && ticket?.rfq?.selection?.status === "recommended";
+}
+
+/** Problem with a finalise choice, or null: another quote than the recommended one needs a reason. */
+export function finaliseProblem(quoteId, recommendedId, reason) {
+  if (!quoteId) return "Choose a quote.";
+  if (quoteId !== recommendedId && !(reason ?? "").trim()) return "Give a reason for not taking the recommended quote.";
+  if ((reason ?? "").length > MAX_REASON) return `At most ${MAX_REASON} characters.`;
+  return null;
+}
+
+/** What the partner sees in round 2 (owner decision Q4). */
+export function round2Lines(r) {
+  if (!r) return [];
+  return [
+    `Second approval: approved before ${rupees(r.approved_amount)} excl. GST.`,
+    `Final quote ${rupees(r.amount_excl_gst)} excl. GST (${rupees(r.amount_incl_gst)} incl. GST), ${r.increase_pct}% more.`,
+    `Vendor ${r.vendor_code} ${r.vendor_name}; ${r.quotes_compared} usable quote${r.quotes_compared === 1 ? "" : "s"} compared.`,
+    r.followed_recommendation ? "The finance agent took the recommended quote."
+      : `Not the recommended quote (${r.recommended_vendor_code}). Reason: ${r.reason}`,
+  ];
+}
+
 // ---------------------------------------------------------------- Approvals tab (Batch P1.6)
 export const MAX_REASON = 500;   // same limit as P2P
 

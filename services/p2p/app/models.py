@@ -1,6 +1,6 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
 p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ,
-p0008 vendor quotes)."""
+p0008 vendor quotes, p0009 finalise)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -415,6 +415,7 @@ class Rfq(Base):
     vendors_asked: Mapped[int] = mapped_column(Integer)
     min_quotes: Mapped[int] = mapped_column(Integer)
     first_quote_noted_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))   # P2.2
+    closed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))              # P2.3
     created_at: Mapped[datetime] = _now()
 
 
@@ -454,6 +455,38 @@ class Quote(Base):
     missing_asked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     completed_by: Mapped[str | None] = mapped_column(Text)
     completed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+
+
+class Selection(Base):
+    """Stage 7 (p0009, P2.3): the bot's recommendation and the agent's choice for one RFQ.
+    status: no_usable_quote | recommended | on_hold_budget | awaiting_reapproval | ready_for_po | closed."""
+    __tablename__ = "selections"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    rfq_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("rfqs.id"), unique=True)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    status: Mapped[str] = mapped_column(Text)
+    trigger: Mapped[str] = mapped_column(Text)                # all_answered | go_ahead | timer_48h
+    recommended_quote_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("quotes.id"))
+    rule: Mapped[str | None] = mapped_column(Text)
+    meets_need_by: Mapped[bool | None] = mapped_column(Boolean)
+    inputs: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'"))
+    recommended_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    recommend_trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("decision_traces.id"))
+    chosen_quote_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("quotes.id"))
+    vendor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))
+    amount_excl_gst: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    amount_incl_gst: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    approved_amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    increase_pct: Mapped[Decimal | None] = mapped_column(Numeric(7, 2))
+    chosen_by: Mapped[str | None] = mapped_column(Text)
+    chosen_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    reason: Mapped[str | None] = mapped_column(Text)
+    finalise_trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("decision_traces.id"))
+    reapproval_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("partner_approvals.id"))
+    quote_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
 

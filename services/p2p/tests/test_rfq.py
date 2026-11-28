@@ -132,7 +132,8 @@ async def test_approval_sends_one_separate_rfq_per_vendor(session, identity, wor
     assert sum("approved" in n.body for n in customer) == 1        # one customer note for approval + RFQ
     work = (await notes(session, ticket, "work"))[-1].body
     assert "RFQ sent to 3 vendors" in work and "finance agent in CC" in work and "minimum" not in work
-    assert await due(session, rfq) == [("rfq_vendor_reminder", 18 * HOUR), ("rfq_agent_check", 24 * HOUR)]
+    assert await due(session, rfq) == [("rfq_vendor_reminder", 18 * HOUR), ("rfq_agent_check", 24 * HOUR),
+                                       ("rfq_finalise_due", 48 * HOUR)]          # P2.3: the 48 h recommendation
 
     event = (await events(session, "p2p.rfq_sent", ticket_number=ticket.ticket_number))[0]
     assert event["vendor_codes"] == [v.vendor_code for v in vendors] and event["below_minimum"] is False
@@ -161,7 +162,8 @@ async def test_time_scale_shortens_the_rfq_hours(session, identity, world, monke
     await give_emails(session, world.item)
     _, rfq = await raise_and_approve(session, identity, world)
     assert rfq.due_at - rfq.sent_at == timedelta(minutes=1)
-    assert [d for _, d in await due(session, rfq)] == [timedelta(seconds=45), timedelta(minutes=1)]
+    assert [d for _, d in await due(session, rfq)] == [timedelta(seconds=45), timedelta(minutes=1),
+                                                       timedelta(minutes=2)]
 
 
 @pytest.mark.asyncio
@@ -344,7 +346,7 @@ async def test_worker_18h_vendor_reminder_and_24h_agent_check(session, identity,
     assert {r.status for r in await rows(session, rfq)} == {"sent"}         # replies come in P2.2
     event = (await events(session, "p2p.rfq_agent_check_sent", ticket_number=ticket.ticket_number))[0]
     assert (event["received"], event["asked"]) == (0, 3)
-    assert await due(session, rfq) == []
+    assert await due(session, rfq) == [("rfq_finalise_due", 48 * HOUR)]       # P2.3
     assert await A.run_due(session, now=rfq.sent_at + 25 * HOUR, identity=identity) == 0
 
 

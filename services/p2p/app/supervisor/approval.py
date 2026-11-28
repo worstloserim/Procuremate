@@ -101,7 +101,7 @@ async def latest_approval(session: AsyncSession, ticket: Ticket, *, lock: bool =
 # ---------------------------------------------------------------- send (stage 5 start)
 def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, item: dict, project: Project,
                    task: Task, req: Requisition, amount: Decimal, amount_basis: str, self_approval: bool,
-                   wait_days: int) -> tuple[str, str]:
+                   wait_days: int, extra_lines: list[str] | None = None) -> tuple[str, str]:
     """Subject and body. The ticket number is in the subject so replies can be linked later (section 10)."""
     subject = f"Approval needed: {ticket.ticket_number} - {_qty(line.quantity)} {item['unit']} {item['item_name']}"
     label = "Final quoted cost" if amount_basis == "final_quote" else "Estimated cost"
@@ -118,6 +118,7 @@ def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, it
         f"{label}: {CHECK.inr(amount)} (prices exclude GST)",
         f"Project / task: {project.project_code} / {task.task_code}",
         f"Need by: {req.need_by.isoformat()}", "",
+        *([*extra_lines, ""] if extra_lines else []),     # P2.3: round 2 (final quote > 10% above the approval)
         "Please open FinanceFlow and approve or reject it in the Approvals tab. A rejection needs a reason, which "
         "is shared with the requester.",
         f"This is the only email for this request. Without a decision the ticket closes on day {wait_days}.",
@@ -127,7 +128,8 @@ def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, it
 
 async def send_approval(session: AsyncSession, identity: IdentityClient, ticket: Ticket, req: Requisition, *,
                         amount: Decimal | None = None, amount_basis: str = "estimate", round_no: int = 1,
-                        now: datetime | None = None, settings: Settings | None = None) -> PartnerApproval:
+                        now: datetime | None = None, settings: Settings | None = None,
+                        extra_lines: list[str] | None = None) -> PartnerApproval:
     """Send the approval request for this ticket (same round again = the saved approval, rule 12).
     The approver is req.partner_id, the project owner checked at the codes / confirm step. Identity is asked for
     the names and addresses (down -> IdentityUnavailable, nothing saved)."""
@@ -161,7 +163,7 @@ async def send_approval(session: AsyncSession, identity: IdentityClient, ticket:
 
     subject, body = approval_email(ticket=ticket, requester=requester, line=line, item=item, project=project,
                                    task=task, req=req, amount=amount, amount_basis=amount_basis,
-                                   self_approval=self_approval, wait_days=wait)
+                                   self_approval=self_approval, wait_days=wait, extra_lines=extra_lines)
     manager = _ref(requester.get("reporting_manager"))
     message = await MAIL.send(session, kind="approval_request", to=[_ref(partner) or {}], subject=subject,
                               body=body, cc=[manager] if manager else [], ticket=ticket)
@@ -207,7 +209,20 @@ async def list_for_partner(session: AsyncSession, partner_id: uuid.UUID, state: 
     else:
         query = query.where(PartnerApproval.status != "pending").order_by(PartnerApproval.decided_at.desc())
     rows = (await session.execute(query.limit(V.LIST_LIMIT))).all()
-    return [approval_view(row[-1], V._summary(*row[:-1])) for row in rows]
+    return [await _with_round2(session, row[-1], approval_view(row[-1], V._summary(*row[:-1]))) for row in rows]
+
+
+async def _with_round2(session: AsyncSession, a: PartnerApproval, view: dict) -> dict:
+    """P2.3 (owner decision Q4): a round-2 approval shows the amount approved before, the final quote with and
+    without GST, the increase, the vendor, and the agent's reason when it is not the recommended quote."""
+    from app.models import Selection
+    from app.supervisor import finalise as FIN
+    view["round2"] = None
+    if a.round > 1:
+        s = await session.scalar(select(Selection).where(Selection.reapproval_id == a.id))
+        if s is not None:
+            view["round2"] = await FIN.round2_view(session, s)
+    return view
 
 
 def _clean_reason(decision: str, reason: str | None) -> str | None:
@@ -304,9 +319,11 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
         customer = (f"You approved your request {ticket.ticket_number} for {what} (self-approval)"
                     if approval.self_approval else
                     f"Your request {ticket.ticket_number} for {what} is approved by {name}")
-        customer += await _next_step(session, identity, ticket, req, now)
+        customer += await _next_step(session, identity, ticket, req, now, approval)
         event = "p2p.approval_self_approved" if approval.self_approval else "p2p.approval_approved"
     else:
+        from app.supervisor import finalise as FIN   # P2.3: a rejected round 2 also closes the selection
+        await FIN.approval_closed(session, approval, ticket, now)
         await T.set_status(session, ticket, "closed", by=str(actor), by_type="person",
                            reason="rejected by the project owner")
         await T.add_note(session, ticket, "work", f"Request rejected by {name} in the Approvals tab. Reason: {reason}",
@@ -325,11 +342,16 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
 
 
 async def _next_step(session: AsyncSession, identity: IdentityClient, ticket: Ticket, req: Requisition,
-                     now: datetime) -> str:
+                     now: datetime, approval: PartnerApproval | None = None) -> str:
     """After approval (P2.1, owner decisions 27 Nov), in the same transaction. Returns the end of the ONE customer
     note: a catalogue request gets its RFQ now; a sourcing RT (P1.7: procurement already gave the vendor and the
-    cost) gets no RFQ and waits for the purchase order."""
+    cost) gets no RFQ and waits for the purchase order. P2.3 (A4): a round-2 approval of the final quote -> the
+    vendor is selected and the order is placed next (no new RFQ)."""
+    from app.supervisor import finalise as FIN  # finalise imports this module
     from app.supervisor import rfq as RFQ    # rfq imports this module
+
+    if approval is not None and approval.round > 1 and await FIN.reapproved(session, approval, ticket, req, now):
+        return ". A vendor is selected and the order is being placed; you will get an update."
 
     if req.source == "non_catalogue":
         await T.add_note(session, ticket, "work", "Sourcing request: vendor and cost already confirmed by procurement; "
@@ -346,7 +368,7 @@ async def _next_step(session: AsyncSession, identity: IdentityClient, ticket: Ti
 
 async def _view(session: AsyncSession, approval: PartnerApproval) -> dict:
     row = (await session.execute(V._base().where(Ticket.id == approval.ticket_id))).one()
-    return approval_view(approval, V._summary(*row))
+    return await _with_round2(session, approval, approval_view(approval, V._summary(*row)))
 
 
 async def cancel_ticket_reminders(session: AsyncSession, ticket: Ticket, now: datetime) -> int:
@@ -366,6 +388,7 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
                   limit: int = DUE_BATCH, identity: IdentityClient | None = None, quote_reader=None) -> int:
     """Run every due reminder; one commit per reminder, so one failure does not undo the others.
     Returns how many reminders did something (cancelled ones are not counted)."""
+    from app.supervisor import finalise as FIN        # P2.3: finalise imports this module
     from app.supervisor import quotes as QUOTES       # P2.2: quotes imports rfq, which imports this module
     from app.supervisor import rfq as RFQ             # rfq imports this module (day_length, _ref)
     from app.supervisor import sourcing as SOURCING   # sourcing imports this module (send_approval)
@@ -385,6 +408,8 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
                 ran += await SOURCING.run_one(session, reminder_id, sourcing_id, now, settings, identity)
             elif kind in RFQ.KINDS:                 # P2.1: RFQ 18 h vendor reminder and 24 h agent check
                 ran += await RFQ.run_one(session, reminder_id, rfq_id, now, settings, identity)
+            elif kind in FIN.KINDS:                 # P2.3: the chosen quote expires before the PO
+                ran += await FIN.run_one(session, reminder_id, rfq_id, now, settings, identity)
             elif kind in QUOTES.KINDS:              # P2.2: read one vendor reply (model call through Chat)
                 ran += await QUOTES.run_one(session, reminder_id, email_id, now, settings, reader=quote_reader,
                                             identity=identity)
@@ -425,8 +450,10 @@ async def _run_one(session: AsyncSession, reminder_id: int, approval_id: uuid.UU
                 approval_id=str(approval.id), day=reminder.seq)
         log.info("approval_reminder_sent", extra={"ticket": ticket.ticket_number, "day": reminder.seq})
     elif reminder.kind == "approval_expiry":
+        from app.supervisor import finalise as FIN   # P2.3: an expired round 2 also closes the selection
         approval.status, approval.decided_by, approval.decided_at = "expired", T.BOT, now
         await _cancel_reminders(session, approval, now)
+        await FIN.approval_closed(session, approval, ticket, now)
         trace = await record_trace(
             session, kind="partner_decision", trigger="approval_timer",
             context={"ticket": ticket.ticket_number, "sent_at": approval.sent_at.isoformat(), "wait_days": wait},

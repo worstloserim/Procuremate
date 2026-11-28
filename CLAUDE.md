@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 290, ff_auth 10, Docker files 50
-(`docker\tests`), frontend 55.
+Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 310, ff_auth 10, Docker files 50
+(`docker\tests`), frontend 59.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -369,7 +369,32 @@ Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 290, ff_a
   - Frontend: Mail simulator "Add a vendor reply" form (procurement now sees the page, form only), RFQ panel Quote
     column with fields, source, check, flags, Correct..., Download, Mark complete; helpers in lib/p2p.js.
 
+- Done in P2.3: finalise the quote, stage 7 (owner decisions 28 Nov; P2P_DESIGN.md section 4 stage 7).
+  - Migration p0009: selections (one per RFQ: recommendation, choice, amounts excl./incl. GST, approved amount,
+    increase %, reason, traces, reapproval_id, quote_expires_at; status no_usable_quote | recommended |
+    on_hold_budget | awaiting_reapproval | ready_for_po | closed), rfqs.closed_at, reminder kinds rfq_finalise_due
+    (48 h, also inserted for RFQs that were open) and quote_validity.
+  - `app/supervisor/finalise.py`: recommend (check.recommend: lowest amount EXCL. GST among usable quotes that can
+    deliver by need-by, else lowest with the flag; ties delivery, validity, vendor code), maybe_recommend_early
+    (every asked vendor complete or declined; called after a read and after Mark complete), go_ahead (from the 24 h
+    check), on_48h (no_reply + recommend), finalise (assigned agent only; reason when not the recommendation;
+    refused: not complete, superseded, expired), _advance (budget excl. GST -> on_hold_budget; 10% rule excl. GST,
+    exactly 10% ok -> send_approval round 2 amount_basis final_quote with extra_lines; else ready_for_po),
+    budget_recheck, reapproved / approval_closed (approval.py), run_one (quote_validity alert).
+  - approval.py: _next_step(approval) after a round-2 approval -> ready_for_po, no RFQ; reject / expiry close the
+    selection; Approvals tab "round2" details. rfq.py schedules rfq_finalise_due.
+  - APIs: POST /tickets/{n}/rfq/go-ahead | finalise {quote_id, reason} | budget-recheck. Ticket detail rfq.selection,
+    rfq.can_go_ahead. Events p2p.quote_recommended, no_usable_quote, vendor_no_reply, rfq_go_ahead, rfq_closed,
+    quote_finalised, final_budget_short, final_budget_recheck, reapproval_needed, ready_for_po, selection_closed,
+    quote_validity_expired. Traces quote_recommended, quote_finalised. Metric ff_p2p_finalise_events_total{event}.
+    Settings RFQ_FINALISE_HOURS=48, REAPPROVAL_PCT=10.
+  - Frontend: P2P tickets "Finalise" box (recommendation table, Finalise recommended / another with a reason, Go
+    ahead, Check budget again), Approvals tab round-2 lines; helpers in lib/p2p.js.
+
 ## P2P open items for later batches
+- P2.3 follow-ups: the automatic fresh RFQ when the chosen quote expires before the PO (section 6) comes with the
+  PO batch (P2.4; today the agent is alerted). Round-2 rejection: allow the agent to pick another quote instead of
+  closing the ticket (owner to decide later). The PO uses selections.chosen_quote_id / amount_excl_gst.
 - P2.2 follow-ups: real inbound mail (Graph) reuses `inbound.find_reference()` on the subject; an agent button
   "ask the vendor again" for missing fields after the one automatic email; OCR for scanned PDFs; quote validity
   expiry (section 6 "Quote expires before PO") comes with the 48 h finalise batch.
@@ -378,8 +403,8 @@ Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 290, ff_a
   - Write the email row as queued in the same transaction, and let the worker send it after commit (outbox
     pattern), with retry and a sent/failed status.
   - The simulator can keep writing directly until then.
-- RFQ follow-ups (P2.1): there is no agent button yet for "go ahead with fewer quotes" (the agent writes a work
-  note), and vendors added after the RFQ are not asked automatically. Both come with the quote batches.
+- RFQ follow-up (P2.1): vendors added after the RFQ are not asked automatically. ("Go ahead with fewer quotes" is
+  done in P2.3.)
 - Procurement team mailbox setting in Data admin > Mailbox: when set, procurement emails go there instead of to
   each procurement user (owner prefers this later). Only `sourcing.procurement_recipients()` changes.
 - Approval exception (owner decision Q4, 25 Nov): pause timers and re-send to the new owner when the data admin
