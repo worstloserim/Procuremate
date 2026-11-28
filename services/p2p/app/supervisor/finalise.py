@@ -11,7 +11,8 @@ owner decisions 28 Nov). Plain rules, no AI: the AI never selects (section 10).
   finalise()         ONLY the assigned agent: the recommended quote, or another one with a reason. Refused: not
                      complete, superseded, past its validity. The RFQ closes (later replies are refused). Then
                      _advance(): budget (stage 3, excl. GST: short -> on hold) -> 10% rule (excl. GST: more ->
-                     partner round 2 through approval.send_approval) -> ready for the PO (P2.4).
+                     partner round 2 through approval.send_approval) -> ready for the PO, and P2.4 raises the
+                     PO at once (purchase_order.raise_po, same transaction).
   budget_recheck()   the agent's "Check budget again" for a selection on hold.
   reapproved() / approval_closed()   approval.py calls these when round 2 is approved, rejected or expires.
   run_one()          quote_validity: the chosen quote expires before the PO -> agent email + work note (Q3).
@@ -46,7 +47,7 @@ log = logging.getLogger("p2p.finalise")
 
 KINDS = ("quote_validity",)            # rfq_finalise_due is an RFQ timer (rfq.KINDS)
 OPEN_RFQ_TIMERS = ("rfq_vendor_reminder", "rfq_agent_check", "rfq_finalise_due")
-WAITING_FOR_PO = ("on_hold_budget", "awaiting_reapproval", "ready_for_po")
+WAITING_FOR_PO = ("on_hold_budget", "awaiting_reapproval", "ready_for_po", "po_on_hold")
 MAX_REASON = 500
 
 
@@ -247,10 +248,10 @@ async def _close_all_declined(session: AsyncSession, rfq: Rfq, ticket: Ticket, s
     """P2.3a (owner decision 28 Nov): every asked vendor declined (none waiting, incomplete or to review) -> the
     ticket closes in the same transaction. The requester's note names no vendor; the agent gets an FYI email
     instead of the "no usable quote" one; every due timer of the ticket stops. (Later: send it to procurement.)
-    The selection keeps status no_usable_quote (the table allows "closed" only with a chosen quote; no migration):
-    the closed RFQ and ticket already stop Go ahead, the early recommendation and the timers."""
+    P2.4 (p0010): the selection is closed too (closed no longer needs a chosen quote), with p2p.selection_closed."""
     n = counts["asked"]
-    selection.status, rfq.status, rfq.closed_at = "no_usable_quote", "closed", now
+    selection.status, rfq.status, rfq.closed_at = "closed", "closed", now
+    await session.flush()
     cancelled = await APPROVAL.cancel_ticket_reminders(session, ticket, now)
     await T.set_status(session, ticket, "closed", by=T.BOT, by_type="bot", reason="all vendors declined",
                        on_behalf_of=ticket.requester_id)
@@ -270,6 +271,8 @@ async def _close_all_declined(session: AsyncSession, rfq: Rfq, ticket: Ticket, s
             trigger=trigger, reason="all_declined", ticket_closed=True, **counts)
     publish(session, "p2p.rfq_closed", ticket_number=ticket.ticket_number, rfq_id=str(rfq.id),
             cancelled_timers=cancelled, reason="all_declined")
+    publish(session, "p2p.selection_closed", ticket_number=ticket.ticket_number, approval_id=None,
+            reason="all_declined", cancelled_timers=cancelled)
     log.info("quote_all_declined", extra={"ticket": ticket.ticket_number, "vendors": n})
     await session.flush()
 
@@ -441,23 +444,7 @@ async def _advance(session: AsyncSession, identity: IdentityClient, s: Selection
     s.increase_pct = CHECK.increase_pct(s.amount_excl_gst, approved.amount, round_up=needs)
     budget = await CHECK.check_budget(session, project, s.amount_excl_gst)
     if not budget.ok:
-        first = s.status != "on_hold_budget"
-        s.status = "on_hold_budget"
-        await T.add_note(session, ticket, "work",
-                         f"Budget short for the final amount: project {project.project_code} has "
-                         f"{CHECK.inr(budget.available)} available, the quote needs {CHECK.inr(s.amount_excl_gst)} "
-                         f"(short by {CHECK.inr(budget.shortfall)}). The partner is told; press Check budget again "
-                         "once funds are arranged.", author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
-        if first:
-            await T.add_note(session, ticket, "customer",
-                             f"Your request {ticket.ticket_number} is on hold until the project budget is arranged. "
-                             "Finance support is on it; you will get an update.",
-                             author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
-        publish(session, "p2p.final_budget_short", ticket_number=ticket.ticket_number, project_code=project.project_code,
-                partner_id=str(req.partner_id), amount=str(s.amount_excl_gst), available=str(budget.available),
-                shortfall=str(budget.shortfall), first=first)
-        log.info("purchase_refused", extra={"reason": "budget_short"})
-        return "on_hold_budget"
+        return await hold_for_budget(session, s, ticket, req, project, budget)
 
     if needs:
         details = await reapproval_lines(session, s)
@@ -474,21 +461,51 @@ async def _advance(session: AsyncSession, identity: IdentityClient, s: Selection
                 increase_pct=str(s.increase_pct), limit_pct=str(settings.reapproval_pct))
         log.info("reapproval_needed", extra={"ticket": ticket.ticket_number})
         return "awaiting_reapproval"
-    await _ready(session, s, ticket, req, now, by_reapproval=False)
-    return "ready_for_po"
+    return await _ready(session, identity, s, ticket, req, now, settings, by_reapproval=False)
 
 
-async def _ready(session: AsyncSession, s: Selection, ticket: Ticket, req: Requisition, now: datetime, *,
-                 by_reapproval: bool) -> None:
+async def hold_for_budget(session: AsyncSession, s: Selection, ticket: Ticket, req: Requisition, project: Project,
+                          budget: CHECK.BudgetResult) -> str:
+    """Stage 3 again: the budget is short for the final amount (at finalise or, P2.4, when the PO is raised).
+    The agent presses "Check budget again" once funds are arranged; the requester is told once, without figures."""
+    first = s.status != "on_hold_budget"
+    s.status = "on_hold_budget"
+    await T.add_note(session, ticket, "work",
+                     f"Budget short for the final amount: project {project.project_code} has "
+                     f"{CHECK.inr(budget.available)} available, the quote needs {CHECK.inr(s.amount_excl_gst)} "
+                     f"(short by {CHECK.inr(budget.shortfall)}). The partner is told; press Check budget again "
+                     "once funds are arranged.", author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
+    if first:
+        await T.add_note(session, ticket, "customer",
+                         f"Your request {ticket.ticket_number} is on hold until the project budget is arranged. "
+                         "Finance support is on it; you will get an update.",
+                         author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
+    publish(session, "p2p.final_budget_short", ticket_number=ticket.ticket_number, project_code=project.project_code,
+            partner_id=str(req.partner_id), amount=str(s.amount_excl_gst), available=str(budget.available),
+            shortfall=str(budget.shortfall), first=first)
+    log.info("purchase_refused", extra={"reason": "budget_short"})
+    return "on_hold_budget"
+
+
+async def _ready(session: AsyncSession, identity: IdentityClient, s: Selection, ticket: Ticket, req: Requisition,
+                 now: datetime, settings: Settings, *, by_reapproval: bool) -> str:
+    """Ready for the PO, and (P2.4) the PO is raised at once in the same transaction. Returns po_raised,
+    po_on_hold or on_hold_budget. The requester gets the PO note; only when the PO waits for a person do they get
+    "a vendor is selected" (after round 2 the approval's own customer note says that)."""
+    from app.supervisor import purchase_order as PO    # purchase_order imports this module
+
     s.status, s.updated_at = "ready_for_po", now
-    if not by_reapproval:   # after round 2 the approval's own customer note says it (approval.decide)
+    publish(session, "p2p.ready_for_po", ticket_number=ticket.ticket_number, amount_excl_gst=str(s.amount_excl_gst),
+            increase_pct=str(s.increase_pct), by_reapproval=by_reapproval)
+    log.info("ready_for_po", extra={"ticket": ticket.ticket_number})
+    # after round 2 the approval's own customer note carries the PO line (approval._next_step), so one note
+    outcome = await PO.raise_po(session, identity, s, ticket, req, now, settings, customer_note=not by_reapproval)
+    if outcome == "po_on_hold" and not by_reapproval:
         await T.add_note(session, ticket, "customer",
                          f"A vendor is selected for your request {ticket.ticket_number} and the order is being "
                          "placed. You will get an update.",
                          author_id=T.BOT, author_type="bot", on_behalf_of=req.requester_id)
-    publish(session, "p2p.ready_for_po", ticket_number=ticket.ticket_number, amount_excl_gst=str(s.amount_excl_gst),
-            increase_pct=str(s.increase_pct), by_reapproval=by_reapproval)
-    log.info("ready_for_po", extra={"ticket": ticket.ticket_number})
+    return outcome
 
 
 async def reapproval_lines(session: AsyncSession, s: Selection) -> list[str]:
@@ -543,14 +560,14 @@ async def _for_approval(session: AsyncSession, approval: PartnerApproval) -> Sel
                                 .with_for_update().execution_options(populate_existing=True))
 
 
-async def reapproved(session: AsyncSession, approval: PartnerApproval, ticket: Ticket, req: Requisition,
-                     now: datetime) -> bool:
-    """A4: round 2 approved -> ready for the PO (no new RFQ). False when this approval is not a round 2."""
+async def reapproved(session: AsyncSession, identity: IdentityClient, approval: PartnerApproval, ticket: Ticket,
+                     req: Requisition, now: datetime) -> str | None:
+    """A4: round 2 approved -> ready for the PO (no new RFQ), and the PO is raised (P2.4). Returns the outcome
+    (po_raised | po_on_hold | on_hold_budget), or None when this approval is not a round 2."""
     s = await _for_approval(session, approval)
     if s is None:
-        return False
-    await _ready(session, s, ticket, req, now, by_reapproval=True)
-    return True
+        return None
+    return await _ready(session, identity, s, ticket, req, now, get_settings(), by_reapproval=True)
 
 
 async def approval_closed(session: AsyncSession, approval: PartnerApproval, ticket: Ticket, now: datetime) -> None:
@@ -584,7 +601,7 @@ async def run_one(session: AsyncSession, reminder_id: int, rfq_id: uuid.UUID | N
     vendor = await session.get(Vendor, s.vendor_id)
     text = (f"The chosen quote from {_vendor_text(vendor.vendor_code, vendor.name)} for {ticket.ticket_number} "
             f"expired on {RFQ.shown(s.quote_expires_at)} and no purchase order has been sent yet. Please ask the vendor "
-            "to confirm the price again before the order (automatic fresh quotes come with the purchase order batch).")
+            "to confirm the price again before the order (automatic fresh quotes come in a later batch, P2.5).")
     await T.add_note(session, ticket, "work", text, author_id=T.BOT, author_type="bot",
                      on_behalf_of=ticket.requester_id)
     agent = await RFQ._agent(identity or IdentityClient(), ticket)

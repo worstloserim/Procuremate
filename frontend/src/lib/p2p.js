@@ -284,6 +284,50 @@ export function vendorReplyProblem(form, file) {
   return null;
 }
 
+// ---------------------------------------------------------------- purchase order, stage 8 (Batch P2.4)
+/** "2026-12-05" -> "05 Dec 2026" (the date as the PO prints it). */
+export function poDate(iso) {
+  if (!iso) return "–";
+  const [y, m, d] = iso.split("-").map(Number);
+  const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1];
+  return `${String(d).padStart(2, "0")} ${month} ${y}`;
+}
+
+/** The PO panel's title pill: raised, on hold, or waiting (finance agents only; P2P sends po = null otherwise). */
+export function poStateLabel(po) {
+  if (!po) return null;
+  if (po.state === "raised") return "Raised and emailed to the vendor";
+  if (po.state === "on_hold") return `On hold: ${po.hold_label || "needs a person"}`;
+  return "Not raised yet";
+}
+
+export function poTone(po) {
+  return po?.state === "raised" ? "ok" : "warn";
+}
+
+/** "Raise PO again" only for the ASSIGNED agent (owner decision Q7), while the PO waits. */
+export function canRetryPo(ticket, userId) {
+  return isAssignedAgent(ticket, userId) && Boolean(ticket?.po?.can_retry) && ticket?.po?.state !== "raised";
+}
+
+/** The penalty line under the PO: "0.5% per day after 2 grace days, at most 10% (company default)". */
+export function penaltyText(penalty) {
+  if (!penalty) return "–";
+  const grace = Number(penalty.grace_days) ? ` after ${penalty.grace_days} grace day${penalty.grace_days === 1 ? "" : "s"}` : "";
+  const whose = penalty.source === "vendor" ? "vendor terms" : "company default";
+  return `${Number(penalty.pct_per_day)}% per day${grace}, at most ${Number(penalty.max_pct)}% (${whose})`;
+}
+
+/** The PDF download path in P2P (always a download: P2P sends Content-Disposition attachment). */
+export function poPdfPath(ticketNumber) {
+  return `/tickets/${encodeURIComponent(ticketNumber)}/po/pdf`;
+}
+
+/** "PO/2026-27/00001" -> "PO-2026-27-00001.pdf" (no slashes in a file name). */
+export function poFileName(poNumber) {
+  return `${String(poNumber || "purchase-order").replace(/[^A-Za-z0-9._-]+/g, "-")}.pdf`;
+}
+
 /** A sourcing RT after approval has no RFQ: procurement already gave the vendor and the cost (owner, 27 Nov). */
 export function waitsForPo(ticket) {
   return ticket?.source === "non_catalogue" && ticket?.status === "in_progress" && !ticket?.rfq;
@@ -296,6 +340,8 @@ const SELECTION_LABELS = {
   on_hold_budget: "On hold: budget short",
   awaiting_reapproval: "Waiting for the partner (round 2)",
   ready_for_po: "Finalised, ready for the PO",
+  po_on_hold: "Finalised, PO on hold",
+  po_raised: "PO raised",
   closed: "Closed",
 };
 
@@ -318,7 +364,7 @@ export function shouldReload(err) {
 }
 
 export function selectionTone(status) {
-  if (status === "ready_for_po") return "ok";
+  if (status === "ready_for_po" || status === "po_raised") return "ok";
   if (status === "closed" || status === "no_usable_quote") return "bad";
   if (status === "recommended") return "info";
   return "warn";

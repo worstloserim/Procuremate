@@ -15,10 +15,12 @@ from app.models import DecisionTrace, PartnerApproval, Reminder, Selection, Trac
 from app.settings import get_settings
 from app.supervisor import approval as A
 from app.supervisor import finalise as FIN
+from app.supervisor import purchase_order as PO
 from app.supervisor import quotes as Q
 from app.tickets import views as V
 from app.tools import check as CHECK
 from app.tools.errors import PurchaseError
+from tests.po_data import set_default_terms, set_po_company
 from tests.purchase_data import events, make_agent, make_world, only_these_agents
 from tests.quote_data import DECLINED, FakeChat, declined_text, now_plus, reader, reply
 from tests.test_rfq import give_emails, mails, notes, only_these_reminders, raise_and_approve, rows
@@ -28,6 +30,9 @@ HOUR = timedelta(hours=1)
 
 async def build(session, identity, tmp_path, monkeypatch, *, need_by_days: int = 20):
     monkeypatch.setattr(Q, "get_store", lambda: LocalFolderStore(tmp_path))
+    monkeypatch.setattr(PO, "get_store", lambda: LocalFolderStore(tmp_path))   # P2.4: the PO PDF
+    await set_po_company(session)                                               # P2.4: the PO can be raised
+    await set_default_terms(session)
     await only_these_agents(session)
     await only_these_reminders(session)
     w = await make_world(session, identity)
@@ -179,7 +184,9 @@ async def test_all_declined_closes_the_ticket(session, identity, fw):
     await session.refresh(w.ticket)
     await session.refresh(w.rfq)
     s = await selection(session, w)
-    assert s.status == "no_usable_quote" and s.recommended_quote_id is None     # table: closed needs a choice
+    assert s.status == "closed" and s.chosen_quote_id is None                  # P2.4 (p0010): closed, no choice
+    assert (await events(session, "p2p.selection_closed", ticket_number=w.ticket.ticket_number))[0]["reason"] == \
+        "all_declined"
     assert w.ticket.status == "closed" and w.rfq.status == "closed" and w.rfq.closed_at is not None
     customer = (await notes(session, w.ticket, "customer"))[-1].body
     assert customer == (f"Vendors could not supply the item for your request {w.ticket.ticket_number}, so the request "
@@ -291,9 +298,9 @@ async def test_finalise_the_recommended_quote_within_ten_percent(session, identi
     w = fw
     _, best = await recommended_world(session, identity, w)
     done = await FIN.finalise(session, identity, w.agent, w.ticket.ticket_number, best, None)
-    assert done["action"] == "ready_for_po" and done["ticket_status"] == "in_progress"
+    assert done["action"] == "po_raised" and done["ticket_status"] == "in_progress"   # P2.4: PO at once
     s = await selection(session, w)
-    assert (s.status, s.amount_excl_gst, s.amount_incl_gst) == ("ready_for_po", Decimal("150000.00"),
+    assert (s.status, s.amount_excl_gst, s.amount_incl_gst) == ("po_raised", Decimal("150000.00"),
                                                                Decimal("177000.00"))
     assert s.approved_amount == Decimal("160000.00") and s.increase_pct == Decimal("-6.25")
     assert w.rfq.status == "closed" and w.rfq.closed_at is not None
@@ -301,10 +308,12 @@ async def test_finalise_the_recommended_quote_within_ten_percent(session, identi
     assert trace.kind == "quote_finalised" and trace.decided_by == str(w.agent)
     assert trace.resolution["followed_recommendation"] is True
     customer = (await notes(session, w.ticket, "customer"))[-1].body
-    assert customer.startswith("A vendor is selected for your request") and "order is being placed" in customer
+    assert customer == (f"The purchase order for your request {w.ticket.ticket_number} has been raised; please wait "
+                        "for delivery.")                             # P2.4: one note, not also "vendor selected"
+    assert not any("A vendor is selected" in n.body for n in await notes(session, w.ticket, "customer"))
     assert not any(v.vendor_code in customer or v.name in customer for v in w.vendors) and "1,50,000" not in customer
     timers = (await session.scalars(select(Reminder).where(Reminder.rfq_id == w.rfq.id, Reminder.status == "due"))).all()
-    assert [t.kind for t in timers] == ["quote_validity"]           # 18 h / 24 h / 48 h timers stopped
+    assert timers == []                     # 18 h / 24 h / 48 h stopped at finalise, quote_validity at the PO
     stopped = (await session.scalars(select(Reminder.kind).where(Reminder.rfq_id == w.rfq.id,
                                                                  Reminder.status == "cancelled"))).all()
     assert set(FIN.OPEN_RFQ_TIMERS) <= set(stopped)                 # P2.3a 7d: each one cancelled, not run
@@ -328,7 +337,7 @@ async def test_another_quote_needs_a_reason(session, identity, fw):
     trace = await session.get(DecisionTrace, s.finalise_trace_id)
     assert trace.resolution["followed_recommendation"] is False and "9876543210" not in trace.resolution["reason"]
     assert trace.proposal["quote_id"] == str(best)
-    assert "Not the recommended quote" in (await notes(session, w.ticket, "work"))[-1].body
+    assert any("Not the recommended quote" in n.body for n in await notes(session, w.ticket, "work"))
 
 
 @pytest.mark.asyncio
@@ -365,7 +374,7 @@ async def test_exactly_ten_percent_more_needs_no_new_approval(session, identity,
     for v in w.vendors[1:]:
         await answer(session, identity, w, v)
     done = await FIN.finalise(session, identity, w.agent, w.ticket.ticket_number, q, None)
-    assert done["action"] == "ready_for_po" and done["increase_pct"] == "10.00"
+    assert done["action"] == "po_raised" and done["increase_pct"] == "10.00"
 
 
 @pytest.mark.asyncio
@@ -375,7 +384,7 @@ async def test_gst_is_not_counted_in_the_ten_percent_rule(session, identity, fw)
     for v in w.vendors[1:]:
         await answer(session, identity, w, v)
     assert (await FIN.finalise(session, identity, w.agent, w.ticket.ticket_number, q, None))["action"] == \
-        "ready_for_po"
+        "po_raised"
 
 
 async def round2(session, identity, w):
@@ -409,10 +418,11 @@ async def test_more_than_ten_percent_goes_to_the_partner_again_and_approval_read
 
     await A.decide(session, identity, w.partner, w.ticket.ticket_number, A.APPROVE)
     s = await selection(session, w)
-    assert s.status == "ready_for_po" and w.ticket.status == "in_progress"
-    assert (await notes(session, w.ticket, "work"))[-1].body.startswith("Second approval (round 2) given by ")
-    assert (await notes(session, w.ticket, "customer"))[-1].body.endswith(
-        ". A vendor is selected and the order is being placed; you will get an update.")
+    assert s.status == "po_raised" and w.ticket.status == "in_progress"     # P2.4: the PO follows round 2
+    assert any(n.body.startswith("Second approval (round 2) given by ") for n in await notes(session, w.ticket, "work"))
+    customer = (await notes(session, w.ticket, "customer"))[-1].body      # one note for approval and PO
+    assert " is approved by " in customer and customer.endswith(
+        ". The purchase order has been raised; please wait for delivery.")
     assert len(await mails(session, w.ticket, "rfq")) == 3                     # no new RFQ (A4)
     assert (await events(session, "p2p.ready_for_po", ticket_number=w.ticket.ticket_number))[0]["by_reapproval"]
 
@@ -466,7 +476,7 @@ async def test_budget_short_holds_then_check_again(session, identity, fw):
     assert again["action"] == "on_hold_budget"
     assert sum("on hold until" in n.body for n in await notes(session, w.ticket, "customer")) == 1   # once
     w.budget.amount = Decimal("1000000")
-    assert (await FIN.budget_recheck(session, identity, w.agent, w.ticket.ticket_number))["action"] == "ready_for_po"
+    assert (await FIN.budget_recheck(session, identity, w.agent, w.ticket.ticket_number))["action"] == "po_raised"
     with pytest.raises(PurchaseError) as error:
         await FIN.budget_recheck(session, identity, w.agent, w.ticket.ticket_number)
     assert error.value.code == "not_on_hold"
@@ -479,8 +489,10 @@ async def test_chosen_quote_expiring_before_the_po_alerts_the_agent(session, ide
     q = await answer(session, identity, w, w.vendors[0], 78000, validity=3)
     for v in w.vendors[1:]:
         await answer(session, identity, w, v)
+    w.vendors[0].quote_email = None                                  # P2.4: so the PO waits (po_on_hold)
     await FIN.finalise(session, identity, w.agent, w.ticket.ticket_number, q, None)
     s = await selection(session, w)
+    assert s.status == "po_on_hold" and s.po_hold_reason == "no_quote_email"
     assert await A.run_due(session, now=s.quote_expires_at - HOUR, identity=identity) == 0
     assert await A.run_due(session, now=s.quote_expires_at + HOUR, identity=identity) == 1
     alert = await mails(session, w.ticket, "quote_validity_expired")

@@ -8,6 +8,8 @@ Roles (deny by default):
 P2.2 (finance agents): POST /tickets/{number}/quotes/{quote_id}/fields/{field} (correct a value with a reason),
 POST /tickets/{number}/quotes/{quote_id}/complete, GET /tickets/{number}/attachments/{id} (quote PDF download).
 P2.3 (the ASSIGNED finance agent): POST /tickets/{number}/rfq/go-ahead | finalise | budget-recheck.
+P2.4 (finance agents): the "po" panel in GET /tickets/{number}, GET /tickets/{number}/po/pdf (download only) and
+POST /tickets/{number}/po/retry ("Raise PO again", the assigned agent only).
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
@@ -27,6 +29,7 @@ from app.core.wiring import get_store
 from app.db import get_session
 from app.models import EmailAttachment, EmailMessage, FinanceAgent, Requisition, Ticket
 from app.supervisor import finalise as FIN
+from app.supervisor import purchase_order as PO
 from app.supervisor import quotes as QUOTES
 from app.supervisor import sourcing as SOURCING
 from app.tickets import views as V
@@ -123,7 +126,10 @@ async def reassign_choices(user: UserPrincipal = Depends(agent_only),
 async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
                         session: AsyncSession = Depends(get_session),
                         identity: IdentityClient = Depends(get_identity)) -> dict:
-    detail = await V.ticket_detail(session, await _visible(session, user, number))
+    ticket = await _visible(session, user, number)
+    detail = await V.ticket_detail(session, ticket)
+    # P2.4: the PO panel is for finance agents only (procurement and the requester never get it)
+    detail["po"] = await PO.po_view(session, ticket) if _is_agent(user) else None
     names = await agent_names(identity) if detail["assigned_agent_id"] else {}
     return _with_agent_name(detail, names)
 
@@ -263,6 +269,32 @@ async def rfq_budget_recheck(number: str, user: UserPrincipal = Depends(agent_on
                              session: AsyncSession = Depends(get_session),
                              identity: IdentityClient = Depends(get_identity)) -> dict:
     return await commit_or_keep(session, FIN.budget_recheck(session, identity, user.user_id, number))
+
+
+# ---------------------------------------------------------------- P2.4: purchase order (finance agents)
+@router.post("/{number}/po/retry")
+async def po_retry(number: str, user: UserPrincipal = Depends(agent_only),
+                   session: AsyncSession = Depends(get_session),
+                   identity: IdentityClient = Depends(get_identity)) -> dict:
+    """"Raise PO again" (owner decision Q7): the ASSIGNED agent, after fixing what held the PO. Every check runs
+    again, the budget lock included."""
+    return await commit_or_keep(session, PO.retry(session, identity, user.user_id, number))
+
+
+@router.get("/{number}/po/pdf")
+async def po_pdf(number: str, user: UserPrincipal = Depends(agent_only),
+                 session: AsyncSession = Depends(get_session)) -> Response:
+    """The PO PDF, finance agents only, always as a download (attachment, nosniff, no-store). Read only."""
+    ticket = await V.get_ticket(session, number)
+    po = await PO.get_po(session, ticket)
+    if po is None:
+        raise PurchaseError(404, "po_not_found", f"{ticket.ticket_number} has no purchase order yet.")
+    data = await get_store().get(po.pdf_storage_key)
+    log.info("po_pdf_downloaded", extra={"ticket": ticket.ticket_number, "size": len(data)})
+    name = f"{po.po_number.replace('/', '-')}.pdf"
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"',
+                             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
 
 @router.get("/{number}/attachments/{attachment_id}")

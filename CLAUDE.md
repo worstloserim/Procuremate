@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 316, ff_auth 10, Docker files 50
-(`docker\tests`), frontend 62.
+Tests today: Identity 89, Knowledge 34, Chat 342, Human Support 6, P2P 337, ff_auth 10, Docker files 50
+(`docker\tests`), frontend 65.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -412,14 +412,46 @@ Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 316, ff_a
   - Frontend: a 409 or 404 on a ticket action reloads the ticket and shows the reason on top (shouldReload;
     P2PTickets `failed()`); 400/403/422 stay next to the form with the typed values.
 
+- Done in P2.4: purchase order, stage 8 part 1 (owner decisions 28 Nov; P2P_DESIGN.md section 4 stage 8).
+  - Migration p0010 (upgrade only): purchase_orders (one per ticket; copies of company, vendor, delivery address,
+    penalty terms; PDF key and sha256), po_lines, po_counters (gapless counter per printed prefix); selections
+    statuses po_on_hold (+ po_hold_reason) and po_raised; 'closed' allowed without a chosen quote, and the
+    all-declined path now closes the selection with p2p.selection_closed (old rows unchanged).
+  - `app/supervisor/purchase_order.py` raise_po(): called by finalise._ready() in the same transaction (finalise,
+    round-2 approval, Check budget again). Holds (po_on_hold, work note + one agent email): quote_expired,
+    vendor_inactive, no_quote_email, company_details_missing, penalty_terms_missing. Budget row locked, checked
+    again, committed += amount excl. GST (short -> on_hold_budget). Number from `fields.po_prefix()` +
+    po_counters (FOR UPDATE; with {FY} restarts on 1 April; PO date in IST). Deliver by = PO date + quoted delivery
+    days (Q2), need-by printed as Requested by; penalty from the day after Deliver by + grace days (Q3), vendor
+    override else default. PO total (unit x qty + GST) vs quote total > ₹1 -> work note only. Email kind po_sent to
+    the vendor's quote email, agent in CC, PDF attached (MAIL.send(attachments=) writes email_attachments rows;
+    p2p.email_sent carries attachment_sha256), reference "PO… / RT…" in the subject. Customer note "The purchase
+    order for your request RT… has been raised; please wait for delivery." (after round 2 it is part of the
+    approval note). quote_validity timer cancelled. Ticket stays in_progress (Q6). No decision trace.
+  - retry() = POST /tickets/{n}/po/retry "Raise PO again" (assigned agent only, every check again, also for
+    selections that were ready_for_po before P2.4). GET /tickets/{n}/po/pdf (finance agents, attachment, nosniff,
+    no-store). Ticket detail "po" for finance agents only. Events p2p.po_raised, p2p.po_on_hold, p2p.po_retry.
+    Metric ff_p2p_po_events_total{event}.
+  - PDF: `app/documents/po_pdf.py` render_po_pdf(PoDocument) (owner decision Q1: no new library; small writer,
+    Helvetica, "INR" instead of ₹, swap for fpdf2 later behind this one function).
+  - Frontend: PO panel in P2P tickets (number, date, vendor, amounts, dates, penalty, Download PDF, Raise PO
+    again); helpers in lib/p2p.js. My requests shows only the note.
+  - Chat: fix A (project and task in the first message are checked right after the estimate, never asked again;
+    P2P's "Please give the project code..." line is dropped whenever the codes are already known) and fix B
+    (`hinglish.go_ahead()`: "send for approval", "bhej do", "send it", send typos only right before an approval
+    word; unclear or negated words still ask; valid codes -> ticket raised in the same reply; invalid codes or
+    budget hold -> "Nothing was sent for approval."; catalogue requests only).
+
 ## P2P open items for later batches
 - Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).
-- P2.4: at PO creation, re-check the budget and commit it in the same transaction with the project row locked,
-  counting all POs of the project. Finalised-but-not-ordered tickets can together exceed the budget (seen 28 Nov:
-  3 ready tickets ₹5,12,002 vs PRJ-101 budget ₹5,00,000).
-- P2.3 follow-ups: the automatic fresh RFQ when the chosen quote expires before the PO (section 6) comes with the
-  PO batch (P2.4; today the agent is alerted). Round-2 rejection: allow the agent to pick another quote instead of
-  closing the ticket (owner to decide later). The PO uses selections.chosen_quote_id / amount_excl_gst.
+- P2.5 (stage 8 part 2): read the vendor's delivery-date reply (reference "PO… / RT…" in the subject), the
+  expected-date customer note to the requester, the PO reminders (2 working days, vendor then agent), and the
+  automatic fresh RFQ when the chosen quote expires before the PO (section 6; P2.4 holds with quote_expired).
+- P2.5: POs for sourcing RTs (non_catalogue, approved, "waits for the purchase order"): after procurement's
+  "Vendor found", send a normal RFQ to that vendor so GST %, payment terms and validity come through the quote flow.
+- PO amendments (po_versions) come later; one PO per ticket today.
+- P2.3 follow-ups: round-2 rejection: allow the agent to pick another quote instead of closing the ticket (owner
+  to decide later).
 - P2.2 follow-ups: real inbound mail (Graph) reuses `inbound.find_reference()` on the subject; an agent button
   "ask the vendor again" for missing fields after the one automatic email; OCR for scanned PDFs; quote validity
   expiry (section 6 "Quote expires before PO") comes with the 48 h finalise batch.
@@ -441,8 +473,7 @@ Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 316, ff_a
   support notice for on_hold_budget are recorded ('queued') but not sent yet. Mail is now database-backed
   (P1.6); a later batch sends the queued customer notes through the Mail tool.
 - (Done in P1.6: the owner is re-checked through Identity at approval time; exception route as above.)
-- Phase 2 decides whether the PO sequence restarts each financial year (relevant when the
-  format uses {FY}). Each PO must also store a copy of its penalty terms and company details,
-  so later edits do not change old POs.
+- (Done in P2.4: the PO counter restarts each financial year with {FY}; each PO stores a copy of its penalty
+  terms and company details.)
 - (Done in P1.4: assignment re-checks the finance_support_agent role through Identity and skips
   agents that fail.)

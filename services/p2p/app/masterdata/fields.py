@@ -187,6 +187,13 @@ def po_number(fmt: str, seq: int, on: date) -> str:
     return PO_TOKEN_RE.sub(part, fmt)
 
 
+def po_prefix(fmt: str, on: date) -> str:
+    """The PO number of this date WITHOUT its sequence: the key of the gapless counter (P2.4, po_counters).
+    PO/{FY}/{SEQ:5} -> 'PO/2026-27/', so the count restarts when the financial year changes on 1 April;
+    a format without year parts never restarts."""
+    return PO_TOKEN_RE.sub(lambda m: "" if m.group(1) == "SEQ" else po_number(m.group(0), 0, on), fmt)
+
+
 def user_id(value) -> uuid.UUID:
     try:
         return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value).strip())

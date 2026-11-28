@@ -1,6 +1,6 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
 p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ,
-p0008 vendor quotes, p0009 finalise)."""
+p0008 vendor quotes, p0009 finalise, p0010 purchase orders)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -487,8 +487,73 @@ class Selection(Base):
     finalise_trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("decision_traces.id"))
     reapproval_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("partner_approvals.id"))
     quote_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    po_hold_reason: Mapped[str | None] = mapped_column(Text)     # P2.4: why the PO waits (status po_on_hold)
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
+
+
+# ---------------------------------------------------------------- purchase order (section 4 stage 8; p0010, P2.4)
+class PoCounter(Base):
+    """The gapless PO counter: one row per printed prefix ('PO/2026-27/'), locked in the PO's transaction."""
+    __tablename__ = "po_counters"
+
+    prefix: Mapped[str] = mapped_column(Text, primary_key=True)
+    last_seq: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = _now()
+
+
+class PurchaseOrder(Base):
+    """One PO per RT ticket. company / vendor / delivery_address / penalty_* are COPIES taken when it was raised."""
+    __tablename__ = "purchase_orders"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    po_number: Mapped[str] = mapped_column(Text, unique=True)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"), unique=True)
+    selection_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("selections.id"), unique=True)
+    requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id"))
+    vendor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))
+    quote_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("quotes.id"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'sent'"))
+    po_date: Mapped[date] = mapped_column(Date)
+    amount_excl_gst: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    gst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    total_incl_gst: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    quote_total: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    delivery_days: Mapped[int] = mapped_column(Integer)
+    deliver_by: Mapped[date] = mapped_column(Date)
+    requested_by: Mapped[date] = mapped_column(Date)
+    payment_terms: Mapped[str] = mapped_column(Text)
+    penalty_pct_per_day: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    max_penalty_pct: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    grace_days: Mapped[int] = mapped_column(Integer)
+    penalty_source: Mapped[str] = mapped_column(Text)              # vendor | default
+    company: Mapped[dict] = mapped_column(JSONB)
+    vendor: Mapped[dict] = mapped_column(JSONB)
+    delivery_address: Mapped[str] = mapped_column(Text)
+    pdf_storage_key: Mapped[str] = mapped_column(Text)
+    pdf_sha256: Mapped[str] = mapped_column(Text)
+    pdf_size_bytes: Mapped[int] = mapped_column(Integer)
+    email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))
+    raised_by: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+
+
+class PoLine(Base):
+    __tablename__ = "po_lines"
+
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"), primary_key=True)
+    line_no: Mapped[int] = mapped_column(Integer, primary_key=True)
+    item_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("items.id"))
+    item_code: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str] = mapped_column(Text)
+    quantity: Mapped[Decimal] = mapped_column(Numeric(12, 3))
+    unit: Mapped[str] = mapped_column(Text)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    gst_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    amount_excl_gst: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    gst_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    total_incl_gst: Mapped[Decimal] = mapped_column(Numeric(14, 2))
 
 
 class QuoteField(Base):

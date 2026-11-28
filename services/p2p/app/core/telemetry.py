@@ -132,6 +132,8 @@ _FINALISE_LOG_EVENTS = {"quote_recommended": "recommended", "quote_no_usable": "
                         "quote_finalised": "finalised", "reapproval_needed": "reapproval",
                         "ready_for_po": "ready_for_po", "quote_validity_expired": "quote_expired",
                         "quote_all_declined": "all_declined"}           # P2.3a: every vendor declined, closed
+P2P_PO = _metric(Counter, "ff_p2p_po_events_total", "Purchase order events: raised, on_hold (P2.4)", ["event"])
+_PO_LOG_EVENTS = {"po_raised": "raised", "po_on_hold": "on_hold"}
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -189,6 +191,8 @@ def _record_metrics(record: logging.LogRecord) -> None:
         P2P_QUOTES.labels(_QUOTE_LOG_EVENTS[event]).inc()
     elif event in _FINALISE_LOG_EVENTS:
         P2P_FINALISE.labels(_FINALISE_LOG_EVENTS[event]).inc()
+    elif event in _PO_LOG_EVENTS:
+        P2P_PO.labels(_PO_LOG_EVENTS[event]).inc()
     elif event == "quote_read":
         status = str(get("status") or "?")
         P2P_QUOTES.labels(f"read_{status}" if status in _QUOTE_STATUSES else "read_other").inc()
@@ -273,6 +277,8 @@ def _start_at_zero() -> None:
         P2P_QUOTES.labels(event)
     for event in _FINALISE_LOG_EVENTS.values():
         P2P_FINALISE.labels(event)
+    for event in _PO_LOG_EVENTS.values():
+        P2P_PO.labels(event)
 
 
 def install_logging_extras() -> None:

@@ -111,7 +111,9 @@ async def test_codes_given_during_confirm_date_are_still_checked():
     assert "2026-11-24 may be too soon" in noted["answer"] and noted["answer"] != WARNING
     assert [a["label"] for a in noted["actions"]] == DATE_BUTTONS
     result = await chat.say("keep")
-    assert result["answer"].startswith(ESTIMATE_TEXT) and "Task code T99" in result["answer"]
+    # P2.4 fix A: codes already given -> P2P's "Please give the project code..." line is not repeated
+    assert result["answer"].startswith(ESTIMATE_TEXT.split(" Please give")[0]) and "Task code T99" in result["answer"]
+    assert "Please give the project code and task code" not in result["answer"]
     assert [name for name, _ in p2p.calls][-2:] == ["estimate", "codes"]       # estimate first, then the codes
     assert chat.step["step"] == "need_codes"
 

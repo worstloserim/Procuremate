@@ -60,7 +60,8 @@ async def test_later_date_at_need_confirm_keeps_the_codes_and_checks_them_again(
     assert asked["answer"] == "Please tell me the new need-by date."
     assert chat.step["pending_codes"] == CODES
     result = await chat.say("2 Dec")
-    assert result["answer"].startswith(ESTIMATE_TEXT) and result["answer"].endswith(APPROVER_TEXT)
+    assert result["answer"].startswith(ESTIMATE_TEXT.split(" Please give")[0])   # P2.4 fix A: not asked again
+    assert result["answer"].endswith(APPROVER_TEXT) and "Please give the project code" not in result["answer"]
     assert [name for name, _ in p2p.calls][-2:] == ["estimate", "codes"]
     assert p2p.calls[-1][1] == CODES and chat.step["step"] == "need_confirm"
 
@@ -70,7 +71,7 @@ async def test_a_new_hinglish_date_at_need_confirm_is_used_directly():
     chat, _, p2p = await at_step("need_confirm")
     result = await chat.say("28 tarik tk chahiye")
     assert estimates(p2p)[-1]["need_by"] == "2026-11-28"
-    assert result["answer"].startswith(ESTIMATE_TEXT) and APPROVER_TEXT in result["answer"]
+    assert result["answer"].startswith(ESTIMATE_TEXT.split(" Please give")[0]) and APPROVER_TEXT in result["answer"]
     assert chat.step["step"] == "need_confirm"
 
 

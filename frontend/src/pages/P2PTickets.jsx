@@ -3,7 +3,7 @@ import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
   MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canFinalise,
-  canReassign, canSource, costText, defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel,
+  canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, poPdfPath, poStateLabel, poTone, costText, defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel,
   selectionLabel, selectionTone, quoteCheckTone, quoteFlagText, quoteSourceLabel,
   quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
   shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
@@ -131,6 +131,7 @@ export default function P2PTickets({ user }) {
               <SelectionBox key={detail.rfq.selection?.recommended_quote_id ?? "none"} t={detail} userId={user.id}
                 agents={agents} onSaved={changed} failed={failed} />
             )}
+            {agent && detail.po && <PoPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />}
             {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} onSaved={changed} failed={failed} />}
             <Notes t={detail} />
             <NoteForm key={detail.ticket_number} number={detail.ticket_number}
@@ -210,6 +211,82 @@ function Notes({ t }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+/** Batch P2.4 (stage 8): the purchase order, finance agents only (P2P sends po only to them). Raised: number,
+ *  date, vendor, amounts, dates, penalty and the PDF (always a download). On hold: why, and "Raise PO again" for
+ *  the assigned agent, which runs every check again in P2P (the budget lock included). */
+function PoPanel({ t, userId, onSaved, failed }) {
+  const po = t.po;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  async function retry() {
+    setBusy(true);
+    setError(null);
+    try {
+      await call("p2p", `/tickets/${t.ticket_number}/po/retry`, { method: "POST" });
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function download() {
+    setError(null);
+    try {
+      const response = await call("p2p", poPdfPath(t.ticket_number), { raw: true });
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = poFileName(po.po_number);
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h4>Purchase order <span className={`pill ${poTone(po)}`}>{poStateLabel(po)}</span></h4>
+      {po.state === "raised" ? (
+        <>
+          <dl className="facts">
+            <dt>PO number</dt><dd className="mono">{po.po_number} · {poDate(po.po_date)}</dd>
+            <dt>Vendor</dt><dd><b className="mono">{po.vendor_code}</b> {po.vendor_name}</dd>
+            <dt>Amount</dt>
+            <dd>
+              {rupees(po.amount_excl_gst)} excl. GST + GST {rupees(po.gst_amount)} = <b>{rupees(po.total_incl_gst)}</b>
+              {po.quote_total && po.quote_total !== po.total_incl_gst && (
+                <span className="muted small"> (vendor quoted {rupees(po.quote_total)})</span>
+              )}
+            </dd>
+            <dt>Deliver by</dt>
+            <dd>{poDate(po.deliver_by)} ({po.delivery_days} days after the PO) · requested by {poDate(po.requested_by)}</dd>
+            <dt>Payment terms</dt><dd>{po.payment_terms}</dd>
+            <dt>Late penalty</dt><dd>{penaltyText(po.penalty)}</dd>
+          </dl>
+          <button className="ghost small" onClick={download}>Download PDF</button>
+        </>
+      ) : (
+        <p className="small">
+          {po.state === "on_hold"
+            ? "The purchase order waits for a person. Fix the cause (see the latest work note), then raise it again."
+            : "The purchase order has not been raised yet."}
+        </p>
+      )}
+      {canRetryPo(t, userId) && (
+        <button disabled={busy} onClick={retry}>Raise PO again</button>
+      )}
+      {po.state !== "raised" && !isAssignedAgent(t, userId) && (
+        <p className="muted small">Only the assigned finance agent can raise it again (reassign the ticket first).</p>
+      )}
+      <ErrorNote error={error} />
     </div>
   );
 }

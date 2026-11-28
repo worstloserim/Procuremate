@@ -9,6 +9,7 @@ import {
   rfqHeader, rfqReference, rfqStatusLabel, rfqTone, rupees, statusLabel, ticketQuery, ticketTone, vendorFoundProblem,
   vendorReplyProblem, waitProblem, waitsForPo, canFinalise, finaliseProblem, isAssignedAgent, round2Lines,
   selectionLabel, selectionTone, shouldReload, showFewerVendors,
+  canRetryPo, penaltyText, poDate, poFileName, poPdfPath, poStateLabel, poTone,
 } from "../src/lib/p2p.js";
 import { actionsFor, messageToItem } from "../src/lib/format.js";
 import { screensFor } from "../src/lib/roles.js";
@@ -330,4 +331,37 @@ test("only 409 and 404 reload the ticket", () => {
   assert.ok(shouldReload({ status: 409 }) && shouldReload({ status: 404 }));
   for (const status of [422, 403, 401, 500, 400]) assert.ok(!shouldReload({ status }), String(status));
   assert.ok(!shouldReload(null));
+});
+
+// ---------------------------------------------------------------- Batch P2.4: purchase order panel
+test("PO panel labels: raised, on hold, waiting; new selection statuses", () => {
+  assert.equal(poStateLabel(null), null);
+  assert.equal(poStateLabel({ state: "raised" }), "Raised and emailed to the vendor");
+  assert.equal(poStateLabel({ state: "on_hold", hold_label: "Company details are missing" }),
+    "On hold: Company details are missing");
+  assert.equal(poStateLabel({ state: "waiting" }), "Not raised yet");
+  assert.equal(poTone({ state: "raised" }), "ok");
+  assert.equal(poTone({ state: "on_hold" }), "warn");
+  assert.equal(selectionLabel("po_raised"), "PO raised");
+  assert.equal(selectionLabel("po_on_hold"), "Finalised, PO on hold");
+  assert.equal(selectionTone("po_raised"), "ok");
+});
+
+test("Raise PO again only for the assigned agent while the PO waits", () => {
+  const held = { assigned_agent_id: "a1", po: { state: "on_hold", can_retry: true } };
+  assert.equal(canRetryPo(held, "a1"), true);
+  assert.equal(canRetryPo(held, "a2"), false);
+  assert.equal(canRetryPo({ ...held, po: { state: "raised", can_retry: false } }, "a1"), false);
+  assert.equal(canRetryPo({ ...held, po: null }, "a1"), false);
+});
+
+test("PO dates, penalty line, PDF path and file name", () => {
+  assert.equal(poDate("2026-12-05"), "05 Dec 2026");
+  assert.equal(poDate(null), "–");
+  assert.equal(penaltyText({ pct_per_day: "0.50", max_pct: "10.00", grace_days: 2, source: "default" }),
+    "0.5% per day after 2 grace days, at most 10% (company default)");
+  assert.equal(penaltyText({ pct_per_day: "1.00", max_pct: "5.00", grace_days: 0, source: "vendor" }),
+    "1% per day, at most 5% (vendor terms)");
+  assert.equal(poPdfPath("RT0000012"), "/tickets/RT0000012/po/pdf");
+  assert.equal(poFileName("PO/2026-27/00001"), "PO-2026-27-00001.pdf");
 });

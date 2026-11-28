@@ -42,7 +42,7 @@ async def test_finalise_routes(api, session, identity, tmp_path, monkeypatch):  
 
     r = await api("employee", "partner", user_id=w.partner).post(f"/approvals/{number}/approve")
     assert r.status_code == 200 and r.json()["ticket_status"] == "in_progress"
-    assert (await session.scalar(select(Selection).where(Selection.rfq_id == w.rfq.id))).status == "ready_for_po"
+    assert (await session.scalar(select(Selection).where(Selection.rfq_id == w.rfq.id))).status == "po_raised"
 
     r = await api("finance_support_agent", user_id=w.agent).post(f"/tickets/{number}/rfq/budget-recheck")
     assert r.status_code == 409 and r.json()["code"] == "not_on_hold"

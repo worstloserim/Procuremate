@@ -360,7 +360,11 @@ async def _next_step(session: AsyncSession, identity: IdentityClient, ticket: Ti
     from app.supervisor import finalise as FIN  # finalise imports this module
     from app.supervisor import rfq as RFQ    # rfq imports this module
 
-    if approval is not None and approval.round > 1 and await FIN.reapproved(session, approval, ticket, req, now):
+    outcome = (await FIN.reapproved(session, identity, approval, ticket, req, now)
+               if approval is not None and approval.round > 1 else None)
+    if outcome == "po_raised":           # P2.4: one note for the approval and the PO
+        return ". The purchase order has been raised; please wait for delivery."
+    if outcome is not None:
         return ". A vendor is selected and the order is being placed; you will get an update."
 
     if req.source == "non_catalogue":

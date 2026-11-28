@@ -50,6 +50,8 @@ RAISED = "raised"
 MAX_ADDRESS = 300            # same field rule as P2P stage 1
 RAISED_ADDRESS = "Your request {ticket} is already raised; finance support will update the address on the ticket."
 CONFIRM_REPLY = "Yes, send the approval request"
+GO_AHEAD = "go_ahead_now"      # P2.4 fix B: set for one message only (purchase() removes it from the saved step)
+NOTHING_SENT = "Nothing was sent for approval."
 KEEP_DATE_PREFIX = "Keep the date"
 LATER_REPLY = "I will choose a later date"
 DATE_PLAIN = "Please type a new date (for example 2 Dec) or say keep."
@@ -174,12 +176,27 @@ class RequestAgent:
     async def purchase(self, principal: UserPrincipal, message: str, open_step: dict | None,
                        today: date | None = None, *, history: list[dict] | None = None,
                        summary: str | None = None) -> dict:
+        result = await self._purchase(principal, message, open_step, today, history=history, summary=summary)
+        nxt = result.get("p2p_next")
+        if isinstance(nxt, dict):
+            nxt.pop(GO_AHEAD, None)     # P2.4 fix B: the go-ahead counts for THIS message only, never later
+        return result
+
+    async def _purchase(self, principal: UserPrincipal, message: str, open_step: dict | None,
+                        today: date | None = None, *, history: list[dict] | None = None,
+                        summary: str | None = None) -> dict:
         today = today or _today()
         if self.p2p is None:
             return _reply(UNAVAILABLE, None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
         draft = dict(open_step or {})
+        draft.pop(GO_AHEAD, None)
         draft.setdefault("request_id", f"chat-{uuid.uuid4()}")
         step = draft.get("step")
+        # P2.4 fix B: "...then send for approval" / "bhej do" in the same message as valid codes raises the
+        # ticket at once (catalogue requests only: a typo must never start procurement).
+        if (step in (None, "need_details", "need_codes", "need_confirm") and draft.get("source") != "non_catalogue"
+                and hinglish.go_ahead(message)):
+            draft[GO_AHEAD] = True
         if step == "confirm_cost":                          # P1.7: buttons under a status answer
             return await self._confirm_cost_reply(principal, draft, message)
         if step == "offer_sourcing":                        # P1.7: ask procurement / describe again
@@ -595,6 +612,10 @@ class RequestAgent:
         problems += [problem] if problem else []
         draft.update({k: v for k, v in (("quantity", quantity), ("need_by", need_by),
                                         ("delivery_location", facts.delivery_location)) if v})
+        if facts.project_code or facts.task_code:        # P2.4 fix A: codes in the item message are not asked again;
+            pending = draft.get("pending_codes") or {}   # _estimate checks them right after the estimate
+            draft["pending_codes"] = {"project_code": facts.project_code or pending.get("project_code"),
+                                      "task_code": facts.task_code or pending.get("task_code")}
 
         if facts.item and not draft.get("item_code"):    # catalogue match: the item must exist (section 9)
             items = await self.p2p.search_items(token, facts.item[:100]) if len(facts.item) >= 2 else []
@@ -657,7 +678,10 @@ class RequestAgent:
         text = answer["text"] + f"\n\nDelivery to: {answer.get('delivery_location')}. Need by: {answer['need_by']}."
         pending = draft.pop("pending_codes", None)
         if pending and (pending.get("project_code") or pending.get("task_code")):
-            # codes given while the date was open (bug E2): checked now, right after the estimate (stage order kept)
+            # codes given earlier (with the item, P2.4 fix A, or while the date was open, bug E2): checked now,
+            # right after the estimate (stage order kept); P2P's "Please give the project code..." is not repeated
+            answer_text = answer["text"].split(" Please give the project code")[0]
+            text = answer_text + f"\n\nDelivery to: {answer.get('delivery_location')}. Need by: {answer['need_by']}."
             codes = await self._at_codes(principal, draft, p2p_extract.PurchaseFacts(**pending))
             return {**codes, "answer": f"{text}\n\n{codes['answer']}"}
         return _reply(text, draft, [CANCEL])
@@ -885,6 +909,8 @@ class RequestAgent:
         if not (project and task):
             missing = " and ".join(n for v, n in ((project, "project code"), (task, "task code")) if not v)
             return _reply(f"Please give the {missing}.", draft, [CANCEL])
+        go = bool(draft.pop(GO_AHEAD, None))            # P2.4 fix B: the same message said "send for approval"
+        not_sent = f" {NOTHING_SENT}" if go else ""
         try:
             answer = await self.p2p.codes(principal.token, draft["requisition_id"], project, task)
         except P2PRefused as error:
@@ -892,13 +918,24 @@ class RequestAgent:
                 which = error.details.get("which")
                 draft.update(wrong_code=which or True, **{f"{which}_code": None} if which in ("project", "task")
                              else {})
-                return _reply(error.message + " Please give the correct code. If you are sure it is right, "
-                                              "say so and I can connect you with finance support.", draft, [CANCEL])
+                return _reply(error.message + not_sent + " Please give the correct code. If you are sure it is "
+                                              "right, say so and I can connect you with finance support.",
+                              draft, [CANCEL])
             return self._refused(error)
         draft["wrong_code"] = None
         if answer.get("status") == "on_hold_budget":  # stage 3: no figures for the requester; codes again later
-            return _reply(answer["text"] + " You can give the codes again once funds are arranged.", draft, [CANCEL])
+            return _reply(answer["text"] + not_sent + " You can give the codes again once funds are arranged.",
+                          draft, [CANCEL])
         draft["step"] = "need_confirm"
+        if go and draft.get("source") != "non_catalogue":
+            # the codes are valid and the requester already said yes: raise the ticket now and say what was done
+            log.info("p2p_go_ahead_in_message")
+            raised = await self._at_confirm(principal, draft, p2p_extract.PurchaseFacts(intent="confirm"))
+            valid = answer["text"].replace(" Shall I send the approval request?", "")
+            if (raised.get("p2p_next") or {}).get("step") == RAISED:
+                return {**raised, "answer": f"{valid}\n\nYou asked me to send it for approval, so I did: "
+                                            f"{raised['answer']}"}
+            return {**raised, "answer": f"{valid}\n\n{raised['answer']} {NOTHING_SENT}"}   # e.g. budget short
         return _reply(answer["text"], draft, self._confirm_actions(draft))
 
     # ------------------------------------------------------------ stage 4: raise the RT ticket

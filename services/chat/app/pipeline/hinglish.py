@@ -188,3 +188,45 @@ def asks_delivery_time(text: str) -> bool:
     """'kya mera order aa jayga', 'kab tak aayega', 'how long will it take'; P1.6: 'kya mujhe vo iss friday tak
     mil skte h', '30 tk mil jyga?', 'can I get it by 5 Dec?', 'will it arrive by Friday?'."""
     return bool(DELIVERY_QUESTION.search(text))
+
+
+# ---------------------------------------------------------------- P2.4 fix B: a go-ahead in the same message
+# "if the project code is correct then send for approval", "bhej do", "send it": the requester already said yes.
+# Plain code, no model (a money step must give the same answer every time).
+GO_PHRASES = re.compile(
+    r"\b(go\s+ahead|bhej\s*do|bhej\s*dijiye|bhej\s*dena|bhejdo|bhejo|send\s+it(?!\s+to\b)|send\s+karo|"
+    r"send\s+kar\s*do|raise\s+it|proceed)\b", re.IGNORECASE)
+SEND_WORDS = {"send", "sent", "submit", "forward", "raise", "bhej", "bhejo", "bhejna", "bhejiye"}
+# Owner addition 1 (28 Nov): a typo of "send" counts ONLY right before an approval word ("end for approval");
+# "end this chat" never raises a ticket.
+SEND_TYPOS = {"end", "sned", "snd", "semd", "sendd", "sen", "sedn", "seend"}
+APPROVAL_WORDS = ("approval", "approve")
+FILLER_BETWEEN = {"for", "it", "the", "to", "ke", "liye", "ki", "this", "my", "request", "partner"}
+# Unclear words never count as a yes; a negation never does either. "na" is NOT a negation here ("bhej do na").
+UNCLEAR = re.compile(r"\b(maybe|may\s+be|perhaps|shayad|dekhte|dekhenge|dekhta|soch\w*|not\s+sure|later|baad\s+m\w*|"
+                     r"wait|ruk\w*|if\s+possible)\b|\?", re.IGNORECASE)
+GO_NEGATION = re.compile(r"\b(nahi|nahin|not|don'?t|do\s+not|mat|never|no)\b", re.IGNORECASE)
+
+
+def _approval_like(word: str) -> bool:
+    """'approval', 'aproval', 'approvel', 'approve' (typos allowed); 'approach' is not."""
+    from difflib import SequenceMatcher
+    if len(word) < 6:
+        return False
+    return any(SequenceMatcher(None, word, target).ratio() >= 0.8 for target in APPROVAL_WORDS)
+
+
+def go_ahead(text: str) -> bool:
+    """True when the message itself says to send the request for approval (P2.4 fix B)."""
+    if UNCLEAR.search(text) or GO_NEGATION.search(text):
+        return False
+    if GO_PHRASES.search(text):
+        return True
+    words = re.findall(r"[a-z']+", text.casefold())
+    for i, word in enumerate(words):
+        if word not in SEND_WORDS and word not in SEND_TYPOS:
+            continue
+        nxt = [w for w in words[i + 1:i + 5] if w not in FILLER_BETWEEN][:1]   # the next real word
+        if nxt and _approval_like(nxt[0]):
+            return True
+    return False
