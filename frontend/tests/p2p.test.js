@@ -8,7 +8,7 @@ import {
   quoteCheckTone, quoteFlagText, quoteSourceLabel, quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem,
   rfqHeader, rfqReference, rfqStatusLabel, rfqTone, rupees, statusLabel, ticketQuery, ticketTone, vendorFoundProblem,
   vendorReplyProblem, waitProblem, waitsForPo, canFinalise, finaliseProblem, isAssignedAgent, round2Lines,
-  selectionLabel, selectionTone,
+  selectionLabel, selectionTone, shouldReload, showFewerVendors,
 } from "../src/lib/p2p.js";
 import { actionsFor, messageToItem } from "../src/lib/format.js";
 import { screensFor } from "../src/lib/roles.js";
@@ -302,10 +302,32 @@ test("another quote than the recommendation needs a reason", () => {
 
 test("round 2 lines for the partner", () => {
   const lines = round2Lines({ approved_amount: "160000.00", amount_excl_gst: "176002.00", amount_incl_gst: "207682.36",
-    increase_pct: "10.00", vendor_code: "V1", vendor_name: "Acme", quotes_compared: 2,
+    increase_pct: "10.01", vendor_code: "V1", vendor_name: "Acme", quotes_compared: 2,
     followed_recommendation: false, recommended_vendor_code: "V2", reason: "warranty" });
   assert.equal(lines[0], "Second approval: approved before ₹1,60,000 excl. GST.");
-  assert.match(lines[1], /₹1,76,002 excl\. GST .*10\.00% more/);
+  assert.match(lines[1], /₹1,76,002 excl\. GST .*10\.01% more/);
   assert.equal(lines[3], "Not the recommended quote (V2). Reason: warranty");
   assert.deepEqual(round2Lines(null), []);
+});
+
+// ---------------------------------------------------------------- P2.3a fixes (28 Nov)
+test("a recommendation waits for the assigned agent by name", () => {
+  assert.equal(selectionLabel("recommended"), "Recommended, waiting for you");
+  assert.equal(selectionLabel("recommended", "you"), "Recommended, waiting for you");
+  assert.equal(selectionLabel("recommended", "Asha Rao"), "Recommended, waiting for Asha Rao");
+  assert.equal(selectionLabel("on_hold_budget", "Asha Rao"), "On hold: budget short");
+});
+
+test("the fewer-vendors line goes away once the RFQ or the ticket is closed", () => {
+  const rfq = { below_minimum: true, status: "open" };
+  assert.ok(showFewerVendors(rfq, { status: "in_progress" }));
+  assert.ok(!showFewerVendors({ ...rfq, status: "closed" }, { status: "in_progress" }));
+  assert.ok(!showFewerVendors(rfq, { status: "closed" }) && !showFewerVendors(rfq, { status: "cancelled" }));
+  assert.ok(!showFewerVendors({ ...rfq, below_minimum: false }, { status: "in_progress" }));
+});
+
+test("only 409 and 404 reload the ticket", () => {
+  assert.ok(shouldReload({ status: 409 }) && shouldReload({ status: 404 }));
+  for (const status of [422, 403, 401, 500, 400]) assert.ok(!shouldReload({ status }), String(status));
+  assert.ok(!shouldReload(null));
 });

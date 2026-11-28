@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 310, ff_auth 10, Docker files 50
-(`docker\tests`), frontend 59.
+Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 316, ff_auth 10, Docker files 50
+(`docker\tests`), frontend 62.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -391,7 +391,32 @@ Tests today: Identity 89, Knowledge 34, Chat 323, Human Support 6, P2P 310, ff_a
   - Frontend: P2P tickets "Finalise" box (recommendation table, Finalise recommended / another with a reason, Go
     ahead, Check budget again), Approvals tab round-2 lines; helpers in lib/p2p.js.
 
+- Done in P2.3a: fixes from the P2.3 manual test (owner decisions 28 Nov; no migration, no new API).
+  - Finalise box: "Recommended, waiting for <assigned agent name>" for other agents (selectionLabel(status, who)).
+    The RFQ panel's "Fewer than 3 vendors asked" line is hidden once the RFQ or the ticket is closed (showFewerVendors).
+  - Increase %: check.increase_pct(..., round_up=needs) rounds UP when round 2 is needed (10.00125 -> 10.01); the
+    rule (needs_reapproval) stays on exact values. One stored value feeds the Finalise box, Approvals tab and email.
+    _advance() sets approved_amount / increase_pct before the budget check, so on hold shows "approved ₹...".
+  - Round 2 wording: subject "Second approval needed: RT... - final price above the approved estimate"
+    (approval_email(round_no=)), work notes "Second approval (round 2) given / rejected by <name>", requester
+    reminder and expiry notes about "the final price" (no amounts).
+  - All vendors declined (asked > 0, all declined): finalise._close_all_declined() closes the ticket and the RFQ in
+    the same transaction, cancels every due reminder of the ticket, writes the work note, the customer note (no vendor
+    names) and an FYI email rfq_all_declined (instead of rfq_no_usable_quote); events p2p.no_usable_quote
+    (ticket_closed true), p2p.rfq_closed, p2p.ticket_status_changed; metric label all_declined. The selection keeps
+    status no_usable_quote (the selections CHECK allows 'closed' only with a chosen quote; no migration).
+  - Timers: on_48h() does nothing once any selection exists (no second no-usable email); approval_closed() (round-2
+    reject / expiry) cancels every due reminder of the ticket (quote_validity included). Tests for the vendor
+    reminder skipping replied/declined vendors, RFQ timers cancelled at finalise, go ahead after a reviewed quote is
+    corrected and marked complete, and round-1 reject / expiry leaving no due reminder (no code change needed).
+  - Frontend: a 409 or 404 on a ticket action reloads the ticket and shows the reason on top (shouldReload;
+    P2PTickets `failed()`); 400/403/422 stay next to the form with the typed values.
+
 ## P2P open items for later batches
+- Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).
+- P2.4: at PO creation, re-check the budget and commit it in the same transaction with the project row locked,
+  counting all POs of the project. Finalised-but-not-ordered tickets can together exceed the budget (seen 28 Nov:
+  3 ready tickets ₹5,12,002 vs PRJ-101 budget ₹5,00,000).
 - P2.3 follow-ups: the automatic fresh RFQ when the chosen quote expires before the PO (section 6) comes with the
   PO batch (P2.4; today the agent is alerted). Round-2 rejection: allow the agent to pick another quote instead of
   closing the ticket (owner to decide later). The PO uses selections.chosen_quote_id / amount_excl_gst.

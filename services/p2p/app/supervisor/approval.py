@@ -101,9 +101,13 @@ async def latest_approval(session: AsyncSession, ticket: Ticket, *, lock: bool =
 # ---------------------------------------------------------------- send (stage 5 start)
 def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, item: dict, project: Project,
                    task: Task, req: Requisition, amount: Decimal, amount_basis: str, self_approval: bool,
-                   wait_days: int, extra_lines: list[str] | None = None) -> tuple[str, str]:
-    """Subject and body. The ticket number is in the subject so replies can be linked later (section 10)."""
-    subject = f"Approval needed: {ticket.ticket_number} - {_qty(line.quantity)} {item['unit']} {item['item_name']}"
+                   wait_days: int, extra_lines: list[str] | None = None, round_no: int = 1) -> tuple[str, str]:
+    """Subject and body. The ticket number is in the subject so replies can be linked later (section 10).
+    P2.3a: round 2 (final quote above the approval) has its own subject."""
+    if round_no > 1:
+        subject = f"Second approval needed: {ticket.ticket_number} - final price above the approved estimate"
+    else:
+        subject = f"Approval needed: {ticket.ticket_number} - {_qty(line.quantity)} {item['unit']} {item['item_name']}"
     label = "Final quoted cost" if amount_basis == "final_quote" else "Estimated cost"
     who = ("You raised this request on your own project, so you approve it yourself (self-approval, marked in "
            "the audit trail)." if self_approval else
@@ -163,7 +167,8 @@ async def send_approval(session: AsyncSession, identity: IdentityClient, ticket:
 
     subject, body = approval_email(ticket=ticket, requester=requester, line=line, item=item, project=project,
                                    task=task, req=req, amount=amount, amount_basis=amount_basis,
-                                   self_approval=self_approval, wait_days=wait, extra_lines=extra_lines)
+                                   self_approval=self_approval, wait_days=wait, extra_lines=extra_lines,
+                                   round_no=round_no)
     manager = _ref(requester.get("reporting_manager"))
     message = await MAIL.send(session, kind="approval_request", to=[_ref(partner) or {}], subject=subject,
                               body=body, cc=[manager] if manager else [], ticket=ticket)
@@ -314,8 +319,12 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
     if decision == APPROVE:
         how = "self-approved by the project owner" if approval.self_approval else "approved by the project owner"
         await T.set_status(session, ticket, "in_progress", by=str(actor), by_type="person", reason=how)
-        await T.add_note(session, ticket, "work", f"Request {how} ({name}) in the Approvals tab.",
-                         author_id=str(actor), author_type="person")
+        if approval.round > 1:          # P2.3a wording for the second approval
+            work = f"Second approval (round 2) given by {name}" + (" (self-approval)." if approval.self_approval
+                                                                    else ".")
+        else:
+            work = f"Request {how} ({name}) in the Approvals tab."
+        await T.add_note(session, ticket, "work", work, author_id=str(actor), author_type="person")
         customer = (f"You approved your request {ticket.ticket_number} for {what} (self-approval)"
                     if approval.self_approval else
                     f"Your request {ticket.ticket_number} for {what} is approved by {name}")
@@ -326,8 +335,9 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
         await FIN.approval_closed(session, approval, ticket, now)
         await T.set_status(session, ticket, "closed", by=str(actor), by_type="person",
                            reason="rejected by the project owner")
-        await T.add_note(session, ticket, "work", f"Request rejected by {name} in the Approvals tab. Reason: {reason}",
-                         author_id=str(actor), author_type="person")
+        work = (f"Second approval (round 2) rejected by {name}. Reason: {reason}" if approval.round > 1 else
+                f"Request rejected by {name} in the Approvals tab. Reason: {reason}")
+        await T.add_note(session, ticket, "work", work, author_id=str(actor), author_type="person")
         customer = (f"Your request {ticket.ticket_number} for {what} was not approved by {name}. "
                     f"Reason: {sentence(reason)} The ticket is closed.")
         event = "p2p.approval_rejected"
@@ -441,10 +451,13 @@ async def _run_one(session: AsyncSession, reminder_id: int, approval_id: uuid.UU
         return 0
 
     wait = settings.approval_wait_days
+    round2 = approval.round > 1         # P2.3a: round 2 is about the final price (no amounts for the requester)
     if reminder.kind == "approval_reminder":
-        await T.add_note(session, ticket, "customer",
-                         f"{ticket.ticket_number}: Your partner has not approved yet; please ask them to approve, "
-                         f"otherwise this ticket closes on day {wait}.",
+        text = (f"{ticket.ticket_number}: Your partner has not approved the final price yet; please ask them to "
+                f"approve it, otherwise this ticket closes on day {wait}." if round2 else
+                f"{ticket.ticket_number}: Your partner has not approved yet; please ask them to approve, "
+                f"otherwise this ticket closes on day {wait}.")
+        await T.add_note(session, ticket, "customer", text,
                          author_id=T.BOT, author_type="bot", on_behalf_of=ticket.requester_id)
         publish(session, "p2p.approval_reminder_sent", ticket_number=ticket.ticket_number,
                 approval_id=str(approval.id), day=reminder.seq)
@@ -465,8 +478,9 @@ async def _run_one(session: AsyncSession, reminder_id: int, approval_id: uuid.UU
                            reason=f"no partner approval in {wait} days", on_behalf_of=ticket.requester_id)
         await T.add_note(session, ticket, "work", f"No partner decision in {wait} days; the ticket is closed "
                                                   "without approval.", author_id=T.BOT, author_type="bot")
+        what = "the final price" if round2 else "it"
         await T.add_note(session, ticket, "customer",
-                         f"Your request {ticket.ticket_number} is closed because the partner did not approve it "
+                         f"Your request {ticket.ticket_number} is closed because the partner did not approve {what} "
                          f"within {wait} days. You can raise a new request in the chat.",
                          author_id=T.BOT, author_type="bot", on_behalf_of=ticket.requester_id)
         publish(session, "p2p.approval_expired", ticket_number=ticket.ticket_number, approval_id=str(approval.id),

@@ -6,7 +6,7 @@ import {
   canReassign, canSource, costText, defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel,
   selectionLabel, selectionTone, quoteCheckTone, quoteFlagText, quoteSourceLabel,
   quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
-  statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
+  shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 
@@ -59,8 +59,22 @@ export default function P2PTickets({ user }) {
   }
 
   async function changed() {
+    setError(null);
     await Promise.all([loadDetail(selected), loadList()]);
   }
+
+  /** P2.3a: an action answered 409/404 (the screen was old): load the ticket again and show the reason on top
+   *  (a box keyed by the recommendation may remount, so its own error line would be lost). */
+  async function stale(err) {
+    await Promise.all([loadDetail(selected), loadList()]);
+    setError(err);
+  }
+
+  /** Each form's catch: an old screen reloads, other errors stay next to the form (typed values kept). */
+  const failed = (setLocal) => async (err) => {
+    if (shouldReload(err)) await stale(err);
+    else setLocal(err);
+  };
 
   const set = (key) => (e) => setFilters({ ...filters, [key]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
 
@@ -112,18 +126,18 @@ export default function P2PTickets({ user }) {
         {detail && (
           <>
             <Summary t={detail} agents={agents} />
-            {canSource(user.roles, detail) && <SourcingPanel t={detail} onSaved={changed} />}
+            {canSource(user.roles, detail) && <SourcingPanel t={detail} onSaved={changed} failed={failed} />}
             {agent && detail.rfq && (
               <SelectionBox key={detail.rfq.selection?.recommended_quote_id ?? "none"} t={detail} userId={user.id}
-                onSaved={changed} />
+                agents={agents} onSaved={changed} failed={failed} />
             )}
-            {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} onSaved={changed} />}
+            {agent && (detail.rfq || waitsForPo(detail)) && <RfqPanel t={detail} onSaved={changed} failed={failed} />}
             <Notes t={detail} />
             <NoteForm key={detail.ticket_number} number={detail.ticket_number}
               customer={canCustomerNote(user.roles, detail)} initialType={defaultNoteType(user.roles, detail)}
-              hint={noteHint(user.roles, detail)} onSaved={changed} />
+              hint={noteHint(user.roles, detail)} onSaved={changed} failed={failed} />
             {agent && detail.ticket_type === "rt" && detail.status !== "closed" && detail.status !== "cancelled" && (
-              <Reassign t={detail} agents={agents} onSaved={changed} />
+              <Reassign t={detail} agents={agents} onSaved={changed} failed={failed} />
             )}
             <History t={detail} />
           </>
@@ -202,7 +216,7 @@ function Notes({ t }) {
 
 /** Batch P2.1: each vendor asked for a quote, with status, sent and due time (finance agents only).
  *  P2.2: and its quote (open a row to see the fields). */
-function RfqPanel({ t, onSaved }) {
+function RfqPanel({ t, onSaved, failed }) {
   const [open, setOpen] = useState(null);   // vendor code of the open quote
   if (!t.rfq) {
     return (
@@ -219,7 +233,7 @@ function RfqPanel({ t, onSaved }) {
       <h4>RFQ</h4>
       <p className="small">
         {rfqHeader(rfq)} · sent {when(rfq.sent_at)} · quotes due {when(rfq.due_at)}
-        {rfq.below_minimum && (
+        {showFewerVendors(rfq, t) && (
           <><br /><span className="error-text">Fewer than {rfq.min_quotes} vendors asked: add vendors in Data admin,
             or go ahead with fewer quotes (add a work note).</span></>
         )}
@@ -249,7 +263,7 @@ function RfqPanel({ t, onSaved }) {
         </table>
       )}
       {rfq.vendors.filter((v) => v.quote && v.vendor_code === open).map((v) => (
-        <QuoteDetail key={v.quote.quote_id} t={t} v={v} onSaved={onSaved} />
+        <QuoteDetail key={v.quote.quote_id} t={t} v={v} onSaved={onSaved} failed={failed} />
       ))}
     </div>
   );
@@ -257,10 +271,11 @@ function RfqPanel({ t, onSaved }) {
 
 /** Batch P2.3 (stage 7): the bot's recommendation (plain rule) and the agent's choice. Only the assigned agent
  *  finalises, goes ahead with fewer quotes or checks the budget again; P2P checks the same rules again. */
-function SelectionBox({ t, userId, onSaved }) {
+function SelectionBox({ t, userId, agents, onSaved, failed }) {
   const rfq = t.rfq;
   const s = rfq.selection;
   const mine = isAssignedAgent(t, userId);
+  const waitingFor = mine ? "you" : agentName(t.assigned_agent_id, agents, t.assigned_agent_name);
   const [choice, setChoice] = useState(s?.recommended_quote_id ?? "");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -274,7 +289,7 @@ function SelectionBox({ t, userId, onSaved }) {
       await call("p2p", `/tickets/${t.ticket_number}/rfq/${path}`, { method: "POST", json });
       await onSaved();
     } catch (err) {
-      setError(err);
+      await failed(setError)(err);
     } finally {
       setBusy(false);
     }
@@ -283,7 +298,7 @@ function SelectionBox({ t, userId, onSaved }) {
   if (!s && !rfq.can_go_ahead) return null;
   return (
     <div className="card">
-      <h4>Finalise {s && <span className={`pill ${selectionTone(s.status)}`}>{selectionLabel(s.status)}</span>}</h4>
+      <h4>Finalise {s && <span className={`pill ${selectionTone(s.status)}`}>{selectionLabel(s.status, waitingFor)}</span>}</h4>
       {!mine && <p className="muted small">Only the assigned finance agent finalises this ticket (reassign it first).</p>}
       {s?.rule && <p className="small"><b>Recommendation:</b> {s.recommended_vendor_code}. {s.rule}</p>}
       {s?.meets_need_by === false && <p className="error-text small">No quote can deliver by the need-by date.</p>}
@@ -349,7 +364,7 @@ function SelectionBox({ t, userId, onSaved }) {
 
 /** Batch P2.2: one vendor's current quote. Each value shows where it came from and the bot's check; the agent
  *  corrects a value with a reason (audited) and marks the quote complete. Vendor text never runs as instructions. */
-function QuoteDetail({ t, v, onSaved }) {
+function QuoteDetail({ t, v, onSaved, failed }) {
   const quote = v.quote;
   const editable = canEditQuote(quote);
   const [edit, setEdit] = useState(null);       // field name
@@ -368,7 +383,7 @@ function QuoteDetail({ t, v, onSaved }) {
       setEdit(null);
       await onSaved();
     } catch (err) {
-      setError(err);
+      await failed(setError)(err);
     } finally {
       setBusy(false);
     }
@@ -462,7 +477,7 @@ function QuoteDetail({ t, v, onSaved }) {
   );
 }
 
-function NoteForm({ number, customer, initialType = "work", hint, onSaved }) {
+function NoteForm({ number, customer, initialType = "work", hint, onSaved, failed }) {
   const [type, setType] = useState(customer ? initialType : "work");
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
@@ -481,7 +496,7 @@ function NoteForm({ number, customer, initialType = "work", hint, onSaved }) {
       setDone(type === "customer" ? "Customer note added; it is emailed to the requester." : "Work note added.");
       await onSaved();
     } catch (err) {
-      setError(err);
+      await failed(setError)(err);
     } finally {
       setBusy(false);
     }
@@ -510,7 +525,7 @@ function NoteForm({ number, customer, initialType = "work", hint, onSaved }) {
   );
 }
 
-function Reassign({ t, agents, onSaved }) {
+function Reassign({ t, agents, onSaved, failed }) {
   const [to, setTo] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -532,7 +547,7 @@ function Reassign({ t, agents, onSaved }) {
       setReason("");
       await onSaved();
     } catch (err) {
-      setError(err);
+      await failed(setError)(err);
     } finally {
       setBusy(false);
     }
@@ -564,7 +579,7 @@ function Reassign({ t, agents, onSaved }) {
 /** P1.7: procurement sources an item that is not in the catalogue (owner decisions 25 and 26 Nov).
  *  Updates are plain notes (the form below); only these actions change the ticket: wait, not available,
  *  vendor found. */
-function SourcingPanel({ t, onSaved }) {
+function SourcingPanel({ t, onSaved, failed }) {
   const [vendors, setVendors] = useState([]);
   const [open, setOpen] = useState(null);           // which action's form is shown
   const [days, setDays] = useState("7");
@@ -589,7 +604,7 @@ function SourcingPanel({ t, onSaved }) {
       setDone(message);
       await onSaved();
     } catch (err) {
-      setError(err);
+      await failed(setError)(err);
     } finally {
       setBusy(false);
     }

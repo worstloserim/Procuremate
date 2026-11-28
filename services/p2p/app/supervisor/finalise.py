@@ -186,6 +186,9 @@ async def recommend(session: AsyncSession, identity: IdentityClient, rfq: Rfq, t
     if result.pick is None:
         selection.status = "no_usable_quote"
         reason = "all_declined" if counts["asked"] and counts["declined"] == counts["asked"] else "none_usable"
+        if reason == "all_declined":
+            await _close_all_declined(session, rfq, ticket, selection, agent, counts, trigger, now)
+            return selection
         text = (f"No usable quote for {ticket.ticket_number} ({what}): {summary}. Please complete a quote on the "
                 "ticket (correct the fields, Mark complete) and press Go ahead, or add vendors in Data admin.")
         await T.add_note(session, ticket, "work", text, author_id=T.BOT, author_type="bot",
@@ -239,6 +242,38 @@ async def recommend(session: AsyncSession, identity: IdentityClient, rfq: Rfq, t
     return selection
 
 
+async def _close_all_declined(session: AsyncSession, rfq: Rfq, ticket: Ticket, selection: Selection,
+                              agent: dict | None, counts: dict, trigger: str, now: datetime) -> None:
+    """P2.3a (owner decision 28 Nov): every asked vendor declined (none waiting, incomplete or to review) -> the
+    ticket closes in the same transaction. The requester's note names no vendor; the agent gets an FYI email
+    instead of the "no usable quote" one; every due timer of the ticket stops. (Later: send it to procurement.)
+    The selection keeps status no_usable_quote (the table allows "closed" only with a chosen quote; no migration):
+    the closed RFQ and ticket already stop Go ahead, the early recommendation and the timers."""
+    n = counts["asked"]
+    selection.status, rfq.status, rfq.closed_at = "no_usable_quote", "closed", now
+    cancelled = await APPROVAL.cancel_ticket_reminders(session, ticket, now)
+    await T.set_status(session, ticket, "closed", by=T.BOT, by_type="bot", reason="all vendors declined",
+                       on_behalf_of=ticket.requester_id)
+    work = f"All {n} vendors declined; the ticket is closed."
+    await T.add_note(session, ticket, "work", work, author_id=T.BOT, author_type="bot",
+                     on_behalf_of=ticket.requester_id)
+    await T.add_note(session, ticket, "customer",
+                     f"Vendors could not supply the item for your request {ticket.ticket_number}, so the request is "
+                     "closed. You can raise a new request for a different item, or ask finance support for help.",
+                     author_id=T.BOT, author_type="bot", on_behalf_of=ticket.requester_id)
+    if agent:
+        await MAIL.send(session, kind="rfq_all_declined", to=[agent],
+                        subject=f"RFQ {ticket.ticket_number}: all vendors declined; ticket closed",
+                        body=f"For your information: {work} The requester is told and can raise a new request.",
+                        ticket=ticket)
+    publish(session, "p2p.no_usable_quote", ticket_number=ticket.ticket_number, rfq_id=str(rfq.id),
+            trigger=trigger, reason="all_declined", ticket_closed=True, **counts)
+    publish(session, "p2p.rfq_closed", ticket_number=ticket.ticket_number, rfq_id=str(rfq.id),
+            cancelled_timers=cancelled, reason="all_declined")
+    log.info("quote_all_declined", extra={"ticket": ticket.ticket_number, "vendors": n})
+    await session.flush()
+
+
 async def maybe_recommend_early(session: AsyncSession, identity: IdentityClient | None, rfq: Rfq, ticket: Ticket,
                                 now: datetime, settings: Settings | None = None) -> Selection | None:
     """Q2: called after a reply is read, a quote marked complete or a vendor declined. The caller holds the rfq
@@ -287,8 +322,11 @@ async def on_48h(session: AsyncSession, identity: IdentityClient, rfq: Rfq, tick
                  settings: Settings) -> None:
     """rfq.run_one, kind rfq_finalise_due (the caller holds rfq, reminder and ticket locks)."""
     selection = await get_selection(session, rfq)
-    if selection is not None and selection.status != "no_usable_quote":
-        return                                          # recommended earlier: nothing to do
+    if selection is not None:
+        # recommended earlier, or "no usable quote" was already told (P2.3a, 7b): no second email. The agent goes
+        # on with Go ahead, or a Mark complete brings the early recommendation.
+        log.info("rfq_48h_skipped", extra={"ticket": ticket.ticket_number, "selection_status": selection.status})
+        return
     await recommend(session, identity, rfq, ticket, trigger="timer_48h", now=now, settings=settings)
 
 
@@ -395,7 +433,12 @@ async def _approved(session: AsyncSession, ticket: Ticket) -> PartnerApproval:
 
 async def _advance(session: AsyncSession, identity: IdentityClient, s: Selection, ticket: Ticket, req: Requisition,
                    project: Project, now: datetime, settings: Settings) -> str:
-    """Stage 3 again (budget, excl. GST: A3), then the 10% rule, then ready for the PO."""
+    """Stage 3 again (budget, excl. GST: A3), then the 10% rule, then ready for the PO.
+    P2.3a: the approved amount and the increase are set first, so a selection on hold shows them too."""
+    approved = await _approved(session, ticket)
+    needs = CHECK.needs_reapproval(s.amount_excl_gst, approved.amount, settings.reapproval_pct)   # exact values
+    s.approved_amount = approved.amount
+    s.increase_pct = CHECK.increase_pct(s.amount_excl_gst, approved.amount, round_up=needs)
     budget = await CHECK.check_budget(session, project, s.amount_excl_gst)
     if not budget.ok:
         first = s.status != "on_hold_budget"
@@ -416,10 +459,7 @@ async def _advance(session: AsyncSession, identity: IdentityClient, s: Selection
         log.info("purchase_refused", extra={"reason": "budget_short"})
         return "on_hold_budget"
 
-    approved = await _approved(session, ticket)
-    s.approved_amount = approved.amount
-    s.increase_pct = CHECK.increase_pct(s.amount_excl_gst, approved.amount)
-    if CHECK.needs_reapproval(s.amount_excl_gst, approved.amount, settings.reapproval_pct):
+    if needs:
         details = await reapproval_lines(session, s)
         approval = await APPROVAL.send_approval(session, identity, ticket, req, amount=s.amount_excl_gst,
                                                 amount_basis="final_quote", round_no=approved.round + 1, now=now,
@@ -519,10 +559,9 @@ async def approval_closed(session: AsyncSession, approval: PartnerApproval, tick
     if s is None:
         return
     s.status, s.updated_at = "closed", now
-    await session.execute(update(Reminder).where(Reminder.rfq_id == s.rfq_id, Reminder.kind == "quote_validity",
-                                                 Reminder.status == "due").values(status="cancelled", done_at=now))
+    cancelled = await APPROVAL.cancel_ticket_reminders(session, ticket, now)   # P2.3a (7c): every timer, not one
     publish(session, "p2p.selection_closed", ticket_number=ticket.ticket_number, approval_id=str(approval.id),
-            reason=approval.status)
+            reason=approval.status, cancelled_timers=cancelled)
 
 
 # ---------------------------------------------------------------- the chosen quote expires before the PO (Q3)

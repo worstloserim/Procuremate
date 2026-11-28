@@ -299,8 +299,22 @@ const SELECTION_LABELS = {
   closed: "Closed",
 };
 
-export function selectionLabel(status) {
+/** P2.3a: a recommendation waits for the ASSIGNED agent: "you" for them, their name for everyone else. */
+export function selectionLabel(status, waitingFor = "you") {
+  if (status === "recommended") return `Recommended, waiting for ${waitingFor || "the assigned agent"}`;
   return SELECTION_LABELS[status] ?? status;
+}
+
+/** P2.3a: the red "fewer than 3 vendors asked" line only while the RFQ and the ticket are still open. */
+export function showFewerVendors(rfq, ticket) {
+  if (!rfq?.below_minimum || rfq.status === "closed") return false;
+  return ticket?.status !== "closed" && ticket?.status !== "cancelled";
+}
+
+/** P2.3a (owner 28 Nov): 409 (already recommended, RFQ closed, quote expired…) and 404 mean the screen is old,
+ *  so the ticket is loaded again. 400, 403 and 422 stay next to the form with what the user typed. */
+export function shouldReload(err) {
+  return err?.status === 409 || err?.status === 404;
 }
 
 export function selectionTone(status) {

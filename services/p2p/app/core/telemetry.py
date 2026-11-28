@@ -126,11 +126,12 @@ _QUOTE_LOG_EVENTS = {"vendor_reply_received": "received", "vendor_reply_refused"
                      "quote_field_corrected": "corrected", "quote_marked_complete": "marked_complete"}
 _QUOTE_STATUSES = ("complete", "incomplete", "declined", "needs_review")
 P2P_FINALISE = _metric(Counter, "ff_p2p_finalise_events_total",
-                       "Stage 7 events: recommended, no_usable, finalised, reapproval, ready_for_po, quote_expired "
-                       "(P2.3)", ["event"])
+                       "Stage 7 events: recommended, no_usable, finalised, reapproval, ready_for_po, quote_expired, "
+                       "all_declined (P2.3)", ["event"])
 _FINALISE_LOG_EVENTS = {"quote_recommended": "recommended", "quote_no_usable": "no_usable",
                         "quote_finalised": "finalised", "reapproval_needed": "reapproval",
-                        "ready_for_po": "ready_for_po", "quote_validity_expired": "quote_expired"}
+                        "ready_for_po": "ready_for_po", "quote_validity_expired": "quote_expired",
+                        "quote_all_declined": "all_declined"}           # P2.3a: every vendor declined, closed
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",

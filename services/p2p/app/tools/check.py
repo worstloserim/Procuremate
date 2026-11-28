@@ -18,7 +18,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -277,11 +277,14 @@ def recommend(candidates: list[dict], *, need_by, today) -> Recommendation:
     return Recommendation(pick, False, rule, ranked)
 
 
-def increase_pct(amount: Decimal, approved: Decimal) -> Decimal:
-    """(amount - approved) / approved in percent, 2 decimals."""
+def increase_pct(amount: Decimal, approved: Decimal, *, round_up: bool = False) -> Decimal:
+    """(amount - approved) / approved in percent, 2 decimals, for display only (the 10% rule uses exact values).
+    P2.3a (owner 28 Nov): when round 2 is needed (round_up=True) the shown value rounds UP, so it never reads as
+    equal to the limit: 10.00125% -> 10.01%. Otherwise half-up (exactly 10% stays 10.00)."""
     if not approved:
         return Decimal("0.00")
-    return ((amount - approved) * 100 / approved).quantize(CENT, rounding=ROUND_HALF_UP)
+    rounding = ROUND_CEILING if round_up else ROUND_HALF_UP
+    return ((amount - approved) * 100 / approved).quantize(CENT, rounding=rounding)
 
 
 def needs_reapproval(amount: Decimal, approved: Decimal, pct: Decimal) -> bool:

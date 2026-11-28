@@ -286,6 +286,30 @@ async def test_a_decision_stops_the_timers(session, identity, world):
     assert ticket.status == "in_progress"
 
 
+async def due_of_ticket(session, ticket) -> list[Reminder]:
+    return list((await session.scalars(select(Reminder).where(Reminder.ticket_id == ticket.id,
+                                                              Reminder.status == "due"))).all())
+
+
+@pytest.mark.asyncio
+async def test_round_one_reject_leaves_no_due_reminder(session, identity, world):
+    """P2.3a (owner 28 Nov): a closed ticket keeps no timer."""
+    w = world
+    ticket, _ = await raise_ticket(session, identity, w)
+    assert await due_of_ticket(session, ticket)
+    await A.decide(session, identity, w.partner, ticket.ticket_number, A.REJECT, "not needed")
+    assert ticket.status == "closed" and await due_of_ticket(session, ticket) == []
+
+
+@pytest.mark.asyncio
+async def test_round_one_expiry_leaves_no_due_reminder(session, identity, world):
+    w = world
+    ticket, approval = await raise_ticket(session, identity, w)
+    await A.run_due(session, now=approval.expires_at + timedelta(seconds=1))
+    await session.refresh(ticket)
+    assert ticket.status == "closed" and await due_of_ticket(session, ticket) == []
+
+
 @pytest.mark.asyncio
 async def test_a_ticket_closed_another_way_cancels_its_reminders(session, identity, world):
     w = world
