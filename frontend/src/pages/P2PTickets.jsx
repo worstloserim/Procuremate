@@ -16,6 +16,7 @@ import {
   matchWaitingText, reasonProblem, todayIst, exceptionDifferences, linkLabel, splitInvoices,
   PAYMENTS_DUE, adjustmentLabel, adjustmentProblem, amountDiffers, payableLines, paymentDueText, paymentProblem,
   paymentStateLabel, paymentTone, ratingText, canReassignTicket, reassignHint, prefilledAmount,
+  decisionLines, lastPaidText, mismatchWarning, vendorHistoryText,
 } from "../lib/p2p.js";
 import { moneyValue } from "../lib/money.js";
 import ErrorNote from "../components/ErrorNote.jsx";
@@ -184,6 +185,7 @@ export default function P2PTickets({ user, ticket = null, go }) {
             {agent && canReassignTicket(detail) && (
               <Reassign t={detail} agents={agents} onSaved={changed} failed={failed} />
             )}
+            {agent && detail.decisions && <DecisionHistory t={detail} />}
             <History t={detail} />
           </>
         )}
@@ -213,7 +215,9 @@ function Summary({ t, agents }) {
             <dd>{sourcingSummary(t.sourcing, when)}</dd>
           </>
         ) : (
-          <><dt>Estimate</dt><dd>{t.no_vendor ? "No vendor on record" : `${rupees(t.estimate_total)} (GST extra)`}</dd></>
+          <><dt>Estimate</dt><dd>{t.no_vendor ? "No vendor on record" : `${rupees(t.estimate_total)} (GST extra)`}
+            {lastPaidText(t.context?.last_paid) && <div className="muted small">{lastPaidText(t.context.last_paid)}</div>}
+          </dd></>
         )}
         <dt>Need by</dt><dd>{t.need_by} · deliver to {t.delivery_location}</dd>
         <dt>Assigned to</dt><dd>{agentName(t.assigned_agent_id, agents, t.assigned_agent_name)}</dd>
@@ -364,6 +368,9 @@ function DeliveryPanel({ t, userId, onSaved, failed }) {
           : d.awaiting_confirmation && (
             <span className={`pill ${d.unconfirmed_after_alert ? "bad" : "warn"}`}>Waiting for the requester</span>)}
       </h4>
+      {mismatchWarning(t.context?.vendor_warning) && (
+        <p className="muted small">{mismatchWarning(t.context.vendor_warning)}</p>
+      )}
       <dl className="facts">
         <dt>Requester</dt>
         <dd>
@@ -1134,6 +1141,9 @@ function SelectionBox({ t, userId, agents, onSaved, failed }) {
                   <b className="mono">{c.vendor_code}</b> {c.vendor_name}
                   {c.quote_id === s.recommended_quote_id && <span className="pill info">Recommended</span>}
                   {c.quote_id === s.chosen_quote_id && <span className="pill ok">Chosen</span>}
+                  {vendorHistoryText(t.context?.vendors?.[c.vendor_code]) && (
+                    <div className="muted small">{vendorHistoryText(t.context.vendors[c.vendor_code])}</div>
+                  )}
                 </td>
                 <td className="mono">{rupees(c.amount_excl_gst)}</td>
                 <td className="mono">{rupees(c.total_incl_gst)}</td>
@@ -1502,6 +1512,28 @@ function SourcingPanel({ t, onSaved, failed }) {
       {done && <p className="note">{done}</p>}
       <ErrorNote error={error} />
     </div>
+  );
+}
+
+/** P4.2: the decision traces of this request and its linked tickets (finance agents only; read only). */
+function DecisionHistory({ t }) {
+  const rows = decisionLines(t.decisions);
+  if (!rows.length) return null;
+  return (
+    <details className="card">
+      <summary><b>Decision history</b> <span className="muted small">({rows.length}) · who decided what, and why</span></summary>
+      <table>
+        <tbody>
+          {rows.map((d, i) => (
+            <tr key={i}>
+              <td className="small">{when(d.at)}</td>
+              <td className="small">{d.who}</td>
+              <td className="small">{d.what}{d.reason && <div className="muted">{d.reason}</div>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </details>
   );
 }
 

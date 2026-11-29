@@ -17,3 +17,5 @@ scrape_configs:
     static_configs: [{ targets: ["127.0.0.1:8004"] }]
   - job_name: p2p
     static_configs: [{ targets: ["127.0.0.1:8005"] }]
+  - job_name: p2p_worker       # P4.2: the worker's own /metrics (P2P_WORKER_METRICS_PORT)
+    static_configs: [{ targets: ["127.0.0.1:9105"] }]

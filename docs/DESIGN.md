@@ -370,12 +370,19 @@ One command runs all jobs: `.\scripts\run_retention.ps1` with `-DryRun` (count o
 | `ff_llm_cost_inr_total{model}`, `ff_llm_cost_saved_inr_total{model}` | Cost of model calls; cost not spent thanks to cache hits |
 | `ff_llm_tokens_saved_total{role}` | Generate tokens saved by cache hits, per role group |
 | `ff_llm_usage_missing_total{model}` | Successful calls that returned no usage |
+| `ff_llm_usage_cost_inr_total{service,step,model}` | P4.2: cost per step (from the same `llm_usage` line; the per-model metric stays) |
+| `ff_llm_fallbacks_total{tier,model}`, `ff_llm_all_failed_total{tier}` | P4.2: an answer from a later model in the chain; no model answered |
+| `ff_llm_guard_blocks_total{step}` | P4.2: requests stopped by the input guard (no model called) |
+| `ff_p2p_*_events_total{event}` and the P2P gauges | P2P counters from log events; gauges (open tickets, overdue timers, holds, reviews, exceptions, payments due, amount paid, budgets) from the P2P read-only collector (P2P_DESIGN.md section 11) |
+| `ff_p2p_worker_last_tick_timestamp_seconds`, `ff_p2p_worker_tick_seconds` | P4.2: the P2P worker's heartbeat, served by the worker itself (job `p2p_worker`) |
 
 These metrics are made from the log events the code already writes, so business code has no metric calls.
 
-**Prometheus** (port 9090, config in `monitoring/prometheus.yml`) reads all four services every 5 seconds. Alert rules (`monitoring/alert_rules.yml`): service down, server errors, LLM fallback used, document processing failed, slow chat answers, support request waiting 15 minutes. Alerts are visible in Prometheus; sending them by email or chat comes later.
+**Prometheus** (port 9090, config in `monitoring/prometheus.yml`) reads every service (and, from P4.2, the P2P worker) every 5 seconds. Alert rules (`monitoring/alert_rules.yml`): service down, server errors, LLM fallback used, document processing failed, slow chat answers, support request waiting 15 minutes. Alerts are visible in Prometheus; sending them by email or chat comes later.
 
 **Grafana** (port 3000) dashboard `monitoring/grafana/financeflow-dashboard.json`: services, chat pipeline, LLM, knowledge, human support, and "Tokens and cost (today)": tokens by step, tokens saved, cost vs saved cost, cache hit %, tokens per answer, calls without usage. Grafana's numbers come from Prometheus `increase()` and can be a few percent off; the exact numbers are `GET /admin/usage`.
+
+**ProcureMate dashboards (P4.2)**, provisioned from files in Docker (`monitoring/grafana/provisioning/`, folder ProcureMate, datasource uid `prometheus`, no edits in the UI, anonymous access off, admin password from the root `.env`): `monitoring/grafana/dashboards/procuremate/` Service health (up, requests, 4xx/5xx, p95 per service, P2P worker heartbeat age, collector status), LLM tokens and cost (per day by tier, model and step; cost per day and for the period; p95 model time; fallbacks, failures, guard blocks), P2P operations and P2P budgets. Prometheus also scrapes `p2p_worker` (port 9105, Docker network only). Redis and PostgreSQL have no exporter yet. Prometheus and Grafana have healthchecks; `scripts\docker_smoke.ps1` checks Grafana `/api/health` and that every Prometheus target is up (it reads no `.env` file).
 
 ---
 

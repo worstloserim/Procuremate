@@ -102,7 +102,7 @@ class LLMClient:
             return
         result = self._guard.check(user_input, max_chars)
         if not result.passed:
-            log.warning("llm_input_blocked", extra={"reason": result.reason_code})
+            log.warning("llm_input_blocked", extra={"reason": result.reason_code, "step": usage.current_step()})
             raise InputBlocked(result.reason_code)
 
     # ---------- 2. PII masking ----------
@@ -150,7 +150,7 @@ class LLMClient:
         # Light-tier requests (contextualize, classify, purchase extraction) give each Groq attempt at most
         # GROQ_LIGHT_TIMEOUT_S, then the fallback runs; heavy-tier requests keep the client's GROQ_TIMEOUT_S.
         limit = self._settings.groq_light_timeout_s if tier == "light" else None
-        for provider, model in self._chain(tier):           # 3 fallback
+        for attempt, (provider, model) in enumerate(self._chain(tier), start=1):   # 3 fallback
             start = time.perf_counter()
             try:                                            # 4 model call
                 if provider == "groq":
@@ -173,6 +173,9 @@ class LLMClient:
             log.info("llm_call", extra={"provider": provider, "model": model, "latency_ms": latency,
                                         "input_tokens": used.prompt_tokens,
                                         "output_tokens": used.completion_tokens})
+            if attempt > 1:     # P4.2: a model later in the chain answered (ff_llm_fallbacks_total)
+                log.info("llm_fallback_used", extra={"tier": tier, "model": model, "attempt": attempt})
             return LLMResult(text.strip(), f"{provider}:{model}", used.prompt_tokens, used.completion_tokens,
                              latency, used.total_tokens, usage.cost_inr(provider, model, used))
+        log.warning("llm_all_failed", extra={"tier": tier})   # P4.2: ff_llm_all_failed_total
         raise AllModelsFailed()

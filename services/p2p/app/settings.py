@@ -122,6 +122,16 @@ class Settings(BaseSettings):
                                 "protonmail.com,proton.me,zohomail.com,zohomail.in,gmx.com,mail.com")
     # The worker touches this file every loop; the Docker healthcheck reads its age.
     p2p_heartbeat_file: Path = PROJECT_ROOT / "logs" / "p2p_worker.heartbeat"
+    # Grafana (P4.2): the worker serves its own /metrics (its counters and the tick heartbeat) on this address. In
+    # Docker the host is 0.0.0.0 (compose environment); the port is never published. 0 = off.
+    p2p_worker_metrics_host: str = "127.0.0.1"
+    p2p_worker_metrics_port: int = Field(default=9105, ge=0, le=65535)
+    # The read-only gauge collector in the P2P API (app/core/collector.py): refresh every N seconds; a due timer
+    # older than the grace is "overdue"; at most N projects get their own budget label (the rest: "other").
+    p2p_metrics_collector: bool = True
+    p2p_metrics_refresh_seconds: int = Field(default=60, ge=5)
+    p2p_metrics_overdue_grace_seconds: int = Field(default=600, ge=0)
+    p2p_metrics_max_projects: int = Field(default=50, ge=1)
 
     outbox_purge_days: int = 7
 

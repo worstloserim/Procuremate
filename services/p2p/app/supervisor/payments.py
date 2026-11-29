@@ -33,6 +33,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.identity import IdentityClient
+from app.context import builder as CONTEXT
 from app.context.traces import record_trace
 from app.events.publisher import publish
 from app.masterdata import fields as F
@@ -645,17 +646,10 @@ async def rate_vendor(session: AsyncSession, vendor: Vendor, *, reason: str, ft:
     value changes. The vendor row is locked so two payments never write the same change twice."""
     vendor = await session.scalar(select(Vendor).where(Vendor.id == vendor.id).with_for_update()
                                   .execution_options(populate_existing=True))
-    rows = (await session.execute(select(Payment.rt_ticket_id, Payment.days_late)
-                                  .where(Payment.vendor_id == vendor.id, Payment.status == "recorded"))).all()
-    rts = [r for r, _ in rows]
-    orders, on_time = len(rows), sum(1 for _, d in rows if d == 0)
-    first_pass = 0
-    for rt_id in rts:
-        first = await session.scalar(select(MatchResult.passed).where(MatchResult.ticket_id == rt_id)
-                                     .order_by(MatchResult.created_at).limit(1))
-        first_pass += 1 if first else 0
-    exceptions = (await session.scalar(select(func.count(ExceptionCase.id))
-                                       .where(ExceptionCase.rt_ticket_id.in_(rts)))) if rts else 0
+    await session.flush()     # the payment just recorded / reversed must be in the counts
+    # P4.2: the same inputs the context builder shows ("4 paid orders, 3 on time ..."), so they always agree
+    counts = (await CONTEXT.rating_inputs(session, [vendor.id]))[vendor.id]
+    orders, on_time, first_pass, exceptions = counts.orders, counts.on_time, counts.first_pass, counts.exceptions
     new = CHECK.vendor_rating(orders, on_time, first_pass, exceptions, w_on_time=settings.rating_w_on_time,
                               w_first_pass=settings.rating_w_first_pass, w_exceptions=settings.rating_w_exceptions)
     old = vendor.rating

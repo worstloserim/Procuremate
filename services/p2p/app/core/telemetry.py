@@ -12,7 +12,7 @@ import logging
 import re
 import time
 
-from prometheus_client import REGISTRY, Counter, Histogram
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 
 
 def _metric(cls, name: str, doc: str, labels=(), **kwargs):
@@ -174,6 +174,14 @@ _PAYMENT_LOG_EVENTS = {"payment_recorded": "recorded", "penalty_calculated": "pe
                        "ft_cancelled": "ft_cancelled"}
 
 
+# P4.2: the P2P worker's heartbeat for Grafana (served by the worker's own /metrics, app/worker.py)
+WORKER_LAST_TICK = _metric(Gauge, "ff_p2p_worker_last_tick_timestamp_seconds",
+                           "Unix time of the P2P worker's last finished tick")
+WORKER_TICK_SECONDS = _metric(Histogram, "ff_p2p_worker_tick_seconds", "Time of one P2P worker tick",
+                              buckets=(0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60))
+_WORKER_TICK_EVENTS = ("timers_run", "no timers")
+
+
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
                       "human_reply_delivered": "delivered"}
 
@@ -252,6 +260,9 @@ def _record_metrics(record: logging.LogRecord) -> None:
         P2P_DELIVERY.labels(outcome if outcome in _DELIVERY_OUTCOMES else "other").inc()
         if get("by_type") == "agent":
             P2P_DELIVERY.labels("recorded_by_agent").inc()
+    elif event in _WORKER_TICK_EVENTS:
+        WORKER_LAST_TICK.set(record.created)
+        WORKER_TICK_SECONDS.observe((get("ms") or 0) / 1000)
     elif event == "approval_decided":
         decision = str(get("decision") or "?")
         P2P_APPROVALS.labels("self_approved" if decision == "approved" and get("self_approval") else decision).inc()

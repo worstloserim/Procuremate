@@ -60,7 +60,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "up{job=~\"identity|knowledge|chat|human_support\"}",
+          "expr": "up{job=~\"identity|knowledge|chat|human_support|p2p|p2p_worker\"}",
           "legendFormat": "{{job}}"
         }
       ],

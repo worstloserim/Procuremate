@@ -1003,6 +1003,48 @@ export function canReassignTicket(ticket) {
   return ticket.ticket_type === "rt" && !["closed", "cancelled"].includes(ticket.status);
 }
 
+// ---------------------------------------------------------------- context builder (Batch P4.2, finance agents only)
+// P2P sends `context` and `decisions` on GET /tickets/{n} to finance agents only (null for procurement). Advice
+// and evidence only: nothing here chooses, approves, matches or pays.
+
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** Finalise box line under a quote: "Vendor history: 4 paid orders, 3 on time, 1 exception, rating 4.2 / 5". */
+export function vendorHistoryText(history) {
+  if (!history) return null;
+  if (!history.paid_orders) return "Vendor history: no paid orders yet";
+  const parts = [plural(history.paid_orders, "paid order"), `${history.on_time} on time`,
+    `${history.first_match_passed} matched first time`, plural(history.exceptions, "exception")];
+  if (history.mismatches_6m) parts.push(`${plural(history.mismatches_6m, "mismatch", "mismatches")} in 6 months`);
+  return `Vendor history: ${parts.join(", ")}, rating ${ratingText(history.rating)}`;
+}
+
+/** Delivery and invoice panel, grey: the PO vendor had failed matches on other requests in the last 6 months. */
+export function mismatchWarning(warning) {
+  if (!warning?.mismatches_6m) return null;
+  const last = warning.last_mismatch_at ? ` (last on ${poDate(warning.last_mismatch_at.slice(0, 10))})` : "";
+  return `Vendor ${warning.vendor_code} had ${plural(warning.mismatches_6m, "mismatch", "mismatches")} on other `
+    + `requests in the last ${warning.months ?? 6} months${last}. Check this invoice carefully; this is advice only.`;
+}
+
+/** Next to the estimate: "Last paid price: ₹75,000 per unit (V0003, paid 20 Nov 2026). For information; ..." */
+export function lastPaidText(lastPaid) {
+  if (!lastPaid?.length) return null;
+  const [p] = lastPaid;
+  const more = lastPaid.length > 1
+    ? ` Earlier: ${lastPaid.slice(1).map((x) => `${rupees(x.unit_price)} (${x.vendor_code})`).join(", ")}.` : "";
+  return `Last paid price: ${rupees(p.unit_price)} per unit excl. GST (${p.vendor_code}, paid ${poDate(p.paid_on)}).`
+    + `${more} For information; the estimate is unchanged.`;
+}
+
+/** Decision history rows: when, who, what, reason (newest first, as P2P sends them). */
+export function decisionLines(decisions) {
+  return (decisions || []).map((d) => ({
+    at: d.at, who: d.who || (d.by_type === "bot" ? "Bot" : "A person"), what: d.what,
+    reason: d.reason ? `Reason: ${d.reason}` : null,
+  }));
+}
+
 /** The line under the Reassign title: an FT on its own takes its open EX with it. */
 export function reassignHint(ticket) {
   return ticket?.ticket_type === "finance_tracking"

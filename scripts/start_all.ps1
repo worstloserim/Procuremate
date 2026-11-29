@@ -7,7 +7,8 @@ $services = @(
     @{ name = "chat";      port = 8003 },
     @{ name = "human_support"; port = 8004 },
     @{ name = "p2p";       port = 8005 },
-    # P2P worker: no port; runs inside services\p2p (timers, docs/P2P_DESIGN.md section 11)
+    # P2P worker: no API port; runs inside services\p2p (timers, docs/P2P_DESIGN.md section 11).
+    # P4.2: it serves its metrics for Prometheus on 127.0.0.1:9105 (P2P_WORKER_METRICS_PORT).
     @{ name = "p2p_worker"; folder = "p2p"; run = "python -m app.worker" }
 )
 foreach ($s in $services) {

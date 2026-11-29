@@ -11,6 +11,7 @@ from ff_observability.observability import setup_observability
 
 from app.api import approvals, internal, mail, master_data, partner, tickets
 from app.api.errors import add_error_handlers
+from app.core.collector import P2PCollector, register, unregister
 from app.core.telemetry import install_telemetry
 from app.db import engine, ping_database
 from app.settings import get_settings
@@ -26,7 +27,15 @@ async def check_database() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("p2p_starting", extra={"mail_mode": settings.mail_mode, "time_scale": settings.time_scale})
+    collector = None
+    if settings.p2p_metrics_collector:      # P4.2: read-only gauges; only the advisory-lock holder exports them
+        collector = P2PCollector(engine, settings)
+        register(collector)
+        await collector.start()
     yield
+    if collector is not None:
+        await collector.stop()
+        unregister()
     await engine.dispose()
     log.info("p2p_stopped")
 

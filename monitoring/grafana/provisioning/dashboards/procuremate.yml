@@ -1,0 +1,13 @@
+# Grafana in Docker (P4.2): the four ProcureMate dashboards in monitoring/grafana/dashboards/procuremate/
+# (mounted by docker-compose.yml). A separate path, so the FinanceFlow provider (which scans its folder) never loads
+# them twice. Changes are made in the JSON files in the repo, never in the UI.
+apiVersion: 1
+providers:
+  - name: ProcureMate
+    folder: ProcureMate
+    folderUid: procuremate
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/procuremate-dashboards

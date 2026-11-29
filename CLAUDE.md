@@ -103,9 +103,10 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [ ] 9. Hardening (evaluation set, thresholds, traces, load test, security review, separate DB user for Human Support)
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
+- [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 489, ff_auth 10, Docker files 51
-(`docker\tests`), frontend 135.
+Tests today: Identity 89, Knowledge 34, Chat 350, Human Support 6, P2P 507, ff_auth 10, Docker files 70
+(`docker\tests`), frontend 139.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -494,6 +495,12 @@ Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 489, ff_a
     and price as history; Vendor found again replaces them.
 
 ## P2P open items for later batches
+- C1 cleanup batch, SECURITY FIX (owner decision 29 Nov): GET /tickets/{n} returns "rfq" (vendor ratings, quote
+  prices) to procurement readers on sourcing RTs; only the frontend hides it. Make it finance-agent only in the API.
+- P4.2 follow-ups: Redis and PostgreSQL exporters (new images; Grafana has text panels today); the context builder
+  feeding AI steps (middleware step 3, e.g. the quote reason "this vendor delivered late twice"; needs a prompt change
+  and an owner decision); exact per-day paid amounts (today: today / 7d / 30d gauges); delivery and deduction traces;
+  trace outcomes (on time?) are never filled in yet; alert rules on the new metrics (worker heartbeat, overdue timers).
 - P4.1 follow-ups: TDS rates per vendor (section 14; today the agent enters TDS as a deduction); real bank / ERP
   link (the bot never pays). (Done 29 Nov: an FT of a closed RT can be reassigned, see the P4.1 section.)
 - Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).
@@ -799,3 +806,71 @@ Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 489, ff_a
   - It is used by Record payment, Add deduction, Waive penalty and Data admin > Budget.
   - The Record payment amount follows the net payable until the agent types in it (`prefilledAmount`).
   - Tests: `frontend/tests/p4_1b.test.js`.
+
+## P4.2: Grafana dashboards and the context builder (owner decisions 29 Nov; P2P_DESIGN.md sections 10, 11)
+- No migration, no new library, no .env change, no LLM call, no prompt change.
+- Owner decisions:
+  1. New LLM counters; old metrics unchanged.
+  2. Budgets labelled by project, capped at 50 (the rest "other").
+  3. No agent label: assigned / unassigned only.
+  4. Last paid price for finance agents only; the chat estimate is unchanged.
+  5. Provisioning stays in `monitoring/grafana/`.
+  6. docker_smoke reads no .env file.
+  7. Exactly one collector process.
+- Metrics (all from log events or the collector; names checked by `docker/tests/test_monitoring_files.py`):
+  - Chat and Knowledge `telemetry.py` (still identical files):
+    - `ff_llm_usage_cost_inr_total{service,step,model}` from the `llm_usage` line.
+    - `ff_llm_fallbacks_total{tier,model}` and `ff_llm_all_failed_total{tier}` from new provider events
+      `llm_fallback_used` and `llm_all_failed`.
+    - `ff_llm_guard_blocks_total{step}` from `llm_input_blocked`, which now carries `step` (`usage.current_step()`);
+      llm_json_blocked is not counted again.
+    - `_USAGE_STEPS` starts purchase and p2p_* at 0.
+  - P2P worker:
+    - Serves its own /metrics (`start_metrics_server`, prometheus_client, P2P_WORKER_METRICS_HOST/PORT, default
+      127.0.0.1:9105; Docker: 0.0.0.0 via compose environment, `expose` only, never published).
+    - The tick log line sets `ff_p2p_worker_last_tick_timestamp_seconds` and `ff_p2p_worker_tick_seconds`. The API
+      process exports that gauge at 0, so queries filter `job="p2p_worker"`.
+    - Prometheus job `p2p_worker` in both prometheus files.
+  - P2P collector (`app/core/collector.py`, read only):
+    - Started in main.py lifespan (P2P_METRICS_COLLECTOR=true). It refreshes every P2P_METRICS_REFRESH_SECONDS=60 in a
+      READ ONLY transaction into an in-memory snapshot; /metrics never queries.
+    - Leader = holder of the session advisory lock LOCK_KEY on one dedicated connection. A standby exports nothing
+      and retries every interval. Log `p2p_metrics_collector_started {mode, pid}`.
+    - A failure keeps the old snapshot, sets `ff_p2p_collector_ok 0` and logs `p2p_metrics_refresh_failed`.
+    - Gauges: ff_p2p_open_tickets{type,status,assigned}, reminders_overdue{kind} (P2P_METRICS_OVERDUE_GRACE_SECONDS
+      600), quotes_needs_review, invoices_needs_review, po_on_hold{reason}, open_exceptions{kind},
+      payments_due{state} (payments.state_of), amount_paid_inr{window today|7d|30d}, budget_inr{project,kind}
+      (P2P_METRICS_MAX_PROJECTS 50), budget_projects, collector_ok, collector_last_success_timestamp_seconds.
+    - Label names allow-list `LABEL_NAMES`. Unknown values never become labels.
+- Grafana:
+  - Provider `provisioning/dashboards/procuremate.yml`: folder ProcureMate, path /var/lib/grafana/procuremate-dashboards
+    (separate from the FinanceFlow path, which is scanned recursively).
+  - Four JSON files in `monitoring/grafana/dashboards/procuremate/`: service-health, llm-tokens-cost, p2p-operations,
+    p2p-budgets. Saffron colours; per-day bars = increase over 24 h.
+  - The panels use the `${datasource}` variable like the FinanceFlow dashboard. A fixed datasource uid failed on the
+    existing grafana_data volume ("data source not found") and would need a datasource delete, so it was dropped.
+  - Compose: GF_AUTH_ANONYMOUS_ENABLED false, GF_USERS_DEFAULT_THEME light, wget healthchecks for prometheus (/-/ready)
+    and grafana (/api/health); grafana waits for prometheus healthy.
+  - The FinanceFlow "Service up" panel includes p2p and p2p_worker.
+  - docker_smoke section 6 (full profile only): Grafana /api/health database ok, every Prometheus target up.
+  - The dashboards are checked by the owner after login.
+- Context builder (`app/context/builder.py`, finance agents only, read only, no outbox event):
+  - rating_inputs() is shared with `payments.rate_vendor`.
+  - vendor_history() and mismatches(): failed matches in 6 months, the ticket's own excluded.
+  - last_paid_prices(): PO line unit price of orders with a recorded payment; catalogue items only.
+  - decision_history(): traces of the RT family (PT/FT/EX), max 50; names via Identity agents/partners/procurement,
+    fail-soft; `what_text()` fixed sentences without UTR.
+  - ticket_context() feeds GET /tickets/{n} "context" (RT) and "decisions" (RT, FT); procurement gets null.
+- Frontend (P2P tickets):
+  - Vendor history line under each Finalise candidate.
+  - Grey past-mismatch warning in Delivery and invoice.
+  - Last paid price under the estimate.
+  - Collapsed "Decision history".
+  - Helpers vendorHistoryText / mismatchWarning / lastPaidText / decisionLines; tests `frontend/tests/p4_2.test.js`.
+- Tests:
+  - P2P: `test_metrics_collector.py` (own lock key; differences against a first snapshot), `test_context_builder.py`,
+    `test_context_api.py`.
+  - Chat: `test_llm_metrics_p42.py`.
+  - Docker: `docker/tests/test_monitoring_files.py`.
+- docker_up -Profile full still fails on the MinIO image (open decision). P4.2 ran core, then `docker compose
+  --profile full up -d --no-build prometheus grafana`.

@@ -67,6 +67,11 @@ def step(name: str):
         _step.reset(token)
 
 
+def current_step() -> str:
+    """The step named by step() (P4.2: the guard-block metric uses it)."""
+    return _step.get()
+
+
 def cost_inr(provider: str, model: str, usage: Usage) -> float | None:
     """(prompt - cached) * input + cached * cached_input + completion * output, prices per 1M tokens.
     Local Ollama models cost 0. No usage numbers, or no price for the model -> None (never a guess)."""

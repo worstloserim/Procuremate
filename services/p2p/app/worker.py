@@ -34,6 +34,22 @@ def heartbeat_is_fresh(path: Path, interval_seconds: int, now: float | None = No
     return age < 2 * interval_seconds
 
 
+def start_metrics_server(settings: Settings):
+    """P4.2: the worker's own /metrics (its ff_p2p_* counters and ff_p2p_worker_last_tick_timestamp_seconds) for
+    Prometheus job p2p_worker. Port 0 = off. Returns the server (or None); a busy port is logged, never fatal."""
+    if not settings.p2p_worker_metrics_port:
+        return None
+    from prometheus_client import start_http_server
+    try:
+        server, _thread = start_http_server(settings.p2p_worker_metrics_port, addr=settings.p2p_worker_metrics_host)
+    except OSError as exc:
+        log.warning("p2p_worker_metrics_unavailable", extra={"error_type": type(exc).__name__,
+                                                             "port": settings.p2p_worker_metrics_port})
+        return None
+    log.info("p2p_worker_metrics_started", extra={"port": server.server_port})
+    return server
+
+
 async def run_due_timers(settings: Settings) -> int:
     """The supervisor's due timers (P1.6: partner approval day 1 and 2 notes, day 3 close). Imported here so
     --check-health stays light (no database engine)."""
@@ -84,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:
     from app.core.telemetry import install_logging_extras
     setup_logging("p2p_worker", settings.log_level)
     install_logging_extras()   # secret masking on the worker's log lines too
+    if not args.once:
+        start_metrics_server(settings)
     if args.once:
         asyncio.run(run_once(settings))
         return 0

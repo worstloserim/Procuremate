@@ -26,6 +26,8 @@ P4.1 (payment and close; the FT's ASSIGNED agent only, never the RT's requester)
   GET /tickets?payments_due=true (open FTs ready for payment, soonest due first);
   POST /tickets/{FT}/payment/waive | deductions | adjustments/{id}/withdraw (amount and/or reason),
   POST /tickets/{FT}/payment (record), POST /tickets/{FT}/payment/reverse (reason).
+P4.2 (finance agents only, read only): GET /tickets/{number} gains "context" (RT: vendor history, past-mismatch
+  warning, last paid prices) and "decisions" (RT and FT: the decision traces). Procurement gets null for both.
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
@@ -40,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.master_data import get_identity
 from app.clients.identity import IdentityClient, IdentityUnavailable
+from app.context import builder as CONTEXT
 from app.core.auth import auth
 from app.core.wiring import get_store
 from app.db import get_session
@@ -178,6 +181,10 @@ async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
         detail["finance"].update(await PAYMENTS.panel(session, ticket, user.user_id))
     # an open RT, or an open FT of a closed / cancelled RT (owner decision 29 Nov): the Reassign box is shown
     detail["reassignable"] = agent and await T.reassignable(session, ticket)
+    # P4.2 context builder (finance agents only; advice only, read only): vendor history for the Finalise box, a
+    # past-mismatch warning for the Delivery panel, the last paid price, and the decision history (RT and FT).
+    detail["context"], detail["decisions"] = (await CONTEXT.ticket_context(session, ticket, detail, identity)
+                                              if agent else (None, None))
     names = await agent_names(identity) if detail["assigned_agent_id"] else {}
     return _with_agent_name(detail, names)
 

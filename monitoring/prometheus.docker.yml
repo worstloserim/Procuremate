@@ -18,3 +18,5 @@ scrape_configs:
     static_configs: [{ targets: ["human_support:8004"] }]
   - job_name: p2p
     static_configs: [{ targets: ["p2p:8005"] }]
+  - job_name: p2p_worker       # P4.2: the worker's own /metrics, inside the Docker network only (no host port)
+    static_configs: [{ targets: ["p2p_worker:9105"] }]

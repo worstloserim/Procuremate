@@ -514,6 +514,19 @@ P2P database: decision_traces and trace_links
 • Used for: better estimates from real past prices, the quote advisor's reason ("this vendor delivered late twice"), warnings on invoices from vendors with past mismatches, and the auditor's view of why each decision was made.
 • Limit: past decisions are advice and evidence only. They never approve, select, match or pay on their own.
 • When: traces are recorded from Phase 1; the context builder feeds past decisions to agents from Phase 3.
+Context builder (built in P4.2, owner decisions 29 Nov)
+What is built: plain code in the P2P service (app/context/builder.py). It reads past P2P data and gives short facts to FINANCE AGENTS only, on the ticket page (GET /tickets/{number}: "context" and "decisions"). It writes nothing, so there is no outbox event, and it calls no model.
+• Vendor history, under each quote in the Finalise box: paid orders, on time (0 penalty days), first three-way match passed, exceptions, the current rating, and failed matches in the last 6 months. The vendor rating (P4.1) is computed from the same inputs (one function, rating_inputs), so the two always agree.
+• Past mismatches, on the Delivery and invoice panel: a grey warning when the PO's vendor had failed matches on OTHER requests in the last 6 months (the request's own result is already in its Match panel).
+• Last paid price, next to the stage 1 estimate on the RT: the unit price excluding GST of the latest 3 paid orders of the same catalogue item (from the PO lines of orders with a recorded payment). It is information only: the estimate formula (latest vendor prices × quantity) is unchanged, and the requester's chat reply is unchanged.
+• Decision history, on RT and FT tickets: the decision traces of the request and every linked ticket (PT, FT, EX), newest first, at most 50: when, who (names from Identity, fail-soft), what (a fixed plain sentence per kind; no UTR, email or address) and the reason (stored masked).
+• Who sees it: finance agents. Procurement, the requester (My requests), the partner (Approvals) and Chat get none of it.
+Limits:
+• Advice and evidence only: it never approves, selects, matches or pays, and it never changes a score, an estimate or a recommendation.
+• It does not feed AI steps yet. Middleware step 3 (context into the model call) is not built: that needs a prompt change and an owner decision.
+• Prices only for catalogue items (an item that is not in the catalogue has no item id to compare). The mismatch window is fixed at 6 months.
+• Only decisions that write a trace are shown. Deductions, withdrawals and delivery answers write no trace today (they are in the ticket's notes and status history), and trace outcomes are not filled in yet.
+• Within one transaction several traces share the same time, so their order among themselves is not meaningful.
 Middleware
 Every model call from either agent passes through the same middleware chain inside the existing provider, so safety, retries and token tracking are written once and apply everywhere.
 Order
@@ -559,7 +572,7 @@ Projects, tasks, budgets, requests, approvals, RT tickets and notes, RFQ, quotes
 Mail worker (new)
 Sends and reads the shared Outlook mailbox through Microsoft Graph; sends every customer note email. For local demos a mail simulator (a local inbox page) replaces Outlook, switched by a setting. Owner decision, 25 Nov: the simulator writes every email to the email_messages table in the same transaction as the change, and a read-only Mail simulator page shows these emails to finance agents, the data admin, the finance admin and the auditor
 Monitoring
-New ff_p2p_* metrics: open tickets by status and agent, overdue reminders, match exceptions
+New ff_p2p_* metrics: open tickets by type, status and assigned / unassigned (owner decision 29 Nov, P4.2: no agent label), overdue reminders, match exceptions. Counters come from log events; database numbers (open tickets, overdue timers, holds, reviews, open exceptions, payments due, amount paid, budgets per project, at most 50 projects plus "other") come from a read-only collector in the P2P API that reads every 60 seconds; only one process (the holder of a PostgreSQL advisory lock) exports them. The P2P worker serves its own metrics (its counters and the tick heartbeat) on port 9105 inside the Docker network
 Audit service (planned in FinanceFlow)
 Reads P2P outbox events into an insert-only audit table; read-only audit page for the auditor role
 Main tables in ff_p2p_db
@@ -602,7 +615,7 @@ Uploaded policy documents, vendor quote and invoice PDFs (stored with their hash
 Prometheus
 Scrapes every service, including P2P and the workers
 Grafana
-Existing dashboard plus P2P and token-cost panels
+Existing dashboard plus P2P and token-cost panels. P4.2: four provisioned dashboards in the folder ProcureMate (Service health, LLM tokens and cost, P2P operations, P2P budgets), files in monitoring/grafana/dashboards/procuremate/; anonymous access off
 Services
 Identity, Knowledge, Chat, Human Support, P2P, P2P worker, mail worker, Audit (when built)
 12. Security and governance

@@ -1,7 +1,8 @@
 # Quick check that the Docker setup works. Run after docker_up.ps1, from the project folder:
 #   .\scripts\docker_smoke.ps1
 # Checks: container health, each service on its own port, the nginx gateway (React app, /api routes,
-# internal endpoints blocked), Redis, and Ollama on the Windows host as seen from inside a container.
+# internal endpoints blocked), Redis, Ollama on the Windows host as seen from inside a container, and (full
+# profile) Grafana /api/health and every Prometheus target up.
 # Read-only: it creates nothing and needs no password.
 . (Join-Path $PSScriptRoot "docker_common.ps1")
 Add-Type -AssemblyName System.Net.Http
@@ -121,6 +122,34 @@ if ($LASTEXITCODE -eq 0) {
     Write-Host "        OLLAMA_HOST=0.0.0.0 (Windows Settings > Environment Variables), quit Ollama from the" -ForegroundColor Yellow
     Write-Host "        tray and start it again, then run this check again." -ForegroundColor Yellow
     $script:failed++
+}
+
+# ---------- 6. Monitoring (full profile only; P4.2) ----------
+# Reads no .env file and logs in nowhere (owner decision 29 Nov): Grafana's /api/health needs no login, Prometheus'
+# targets API has none. The dashboards are checked by the owner after logging in to Grafana.
+Write-Host "`n6. Monitoring (Prometheus and Grafana)" -ForegroundColor Cyan
+$promPort = (Compose port prometheus 9090 2>$null | Select-Object -First 1)
+$grafPort = (Compose port grafana 3000 2>$null | Select-Object -First 1)
+if (-not $promPort -and -not $grafPort) {
+    Write-Host "  monitoring skipped (core profile; start with  .\scripts\docker_up.ps1 -Profile full)" -ForegroundColor Yellow
+} else {
+    if ($grafPort) {
+        $graf = "http://" + ($grafPort -replace "^0\.0\.0\.0", "127.0.0.1")
+        $h = Expect "Grafana /api/health" GET "$graf/api/health" 200
+        if ($h.body -match '"database":\s*"ok"') { Ok "Grafana database ok" }
+        else { Bad "Grafana /api/health does not say database ok"; $script:failed++ }
+    } else { Bad "grafana has no published port"; $script:failed++ }
+    if ($promPort) {
+        $prom = "http://" + ($promPort -replace "^0\.0\.0\.0", "127.0.0.1")
+        $t = Expect "Prometheus /api/v1/targets" GET "$prom/api/v1/targets?state=active" 200
+        try { $targets = ($t.body | ConvertFrom-Json).data.activeTargets } catch { $targets = @() }
+        if (-not $targets) { Bad "Prometheus has no active targets"; $script:failed++ }
+        foreach ($target in $targets) {
+            $job = $target.labels.job
+            if ($target.health -eq "up") { Ok "Prometheus target $job is up" }
+            else { Bad "Prometheus target $job is $($target.health): $($target.lastError)"; $script:failed++ }
+        }
+    } else { Bad "prometheus has no published port"; $script:failed++ }
 }
 
 $client.Dispose()

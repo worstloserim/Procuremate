@@ -103,6 +103,16 @@ COST_INR = _metric(Counter, "ff_llm_cost_inr_total", "Cost of model calls in INR
 USAGE_MISSING = _metric(Counter, "ff_llm_usage_missing_total", "Successful calls that returned no usage", ["model"])
 TOKENS_SAVED = _metric(Counter, "ff_llm_tokens_saved_total", "Generate tokens saved by answer cache hits", ["role"])
 COST_SAVED = _metric(Counter, "ff_llm_cost_saved_inr_total", "Generate cost saved by answer cache hits", ["model"])
+# P4.2 (Grafana "LLM tokens and cost"): cost per step, fallbacks, all models failed, guard blocks. The metrics above
+# stay as they were.
+USAGE_COST = _metric(Counter, "ff_llm_usage_cost_inr_total", "Cost of model calls in INR by service, step and model",
+                     ["service", "step", "model"])
+FALLBACKS = _metric(Counter, "ff_llm_fallbacks_total", "Answers that came from a model later in the fallback chain",
+                    ["tier", "model"])
+ALL_FAILED = _metric(Counter, "ff_llm_all_failed_total", "Requests where every model in the chain failed", ["tier"])
+GUARD_BLOCKS = _metric(Counter, "ff_llm_guard_blocks_total", "Model requests stopped by the input guard (no model "
+                       "was called)", ["step"])
+_TIERS = ("light", "heavy")
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -149,6 +159,7 @@ def _record_metrics(record: logging.LogRecord) -> None:
                 USAGE_TOKENS.labels(get("service", "?"), get("step", "?"), model, kind).inc(get(f"{kind}_tokens"))
         if get("cost_inr"):
             COST_INR.labels(model).inc(get("cost_inr"))
+            USAGE_COST.labels(get("service", "?"), get("step", "?"), model).inc(get("cost_inr"))
         if get("usage_missing"):
             USAGE_MISSING.labels(model).inc()
     elif event == "llm_tokens_saved":
@@ -156,6 +167,14 @@ def _record_metrics(record: logging.LogRecord) -> None:
             TOKENS_SAVED.labels(get("role", "-")).inc(get("tokens_saved"))
         if get("cost_saved_inr"):
             COST_SAVED.labels(get("model", "?")).inc(get("cost_saved_inr"))
+    elif event == "llm_fallback_used":
+        tier = str(get("tier") or "?")
+        FALLBACKS.labels(tier if tier in _TIERS else "other", get("model", "?")).inc()
+    elif event == "llm_all_failed":
+        tier = str(get("tier") or "?")
+        ALL_FAILED.labels(tier if tier in _TIERS else "other").inc()
+    elif event == "llm_input_blocked":   # every guard block passes the provider (P2P's llm_json_blocked too)
+        GUARD_BLOCKS.labels(str(get("step") or "unknown")).inc()
 
 
 class LogMetricsHandler(logging.Handler):
@@ -224,7 +243,8 @@ def _start_at_zero() -> None:
 
 # Steps that call a model, per service (the token series start at 0 so Grafana sees the first call)
 _USAGE_STEPS = {
-    "chat": {"chat": ("contextualize", "classify", "generate", "summarize"),
+    "chat": {"chat": ("contextualize", "classify", "generate", "summarize", "purchase", "p2p_quote_read",
+                      "p2p_po_date_read", "p2p_invoice_read"),
              "embed": ("memory_embed", "summary_embed")},
     "knowledge": {"chat": (), "embed": ("embed_query", "embed_document", "health_check")},
 }
@@ -247,6 +267,14 @@ def _usage_at_zero() -> None:
         for model in chat_models:
             for kind in ("prompt", "completion"):
                 USAGE_TOKENS.labels(s.service_name, step, model, kind)
+            USAGE_COST.labels(s.service_name, step, model)
+    if s.service_name == "chat":
+        for tier in _TIERS:
+            ALL_FAILED.labels(tier)
+            for model in chat_models:
+                FALLBACKS.labels(tier, model)
+        for step in steps["chat"]:
+            GUARD_BLOCKS.labels(step)
     for step in steps["embed"]:
         if embed_model:
             USAGE_TOKENS.labels(s.service_name, step, embed_model, "prompt")
