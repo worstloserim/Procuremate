@@ -17,6 +17,7 @@ import Documents from "./pages/Documents.jsx";
 import Users from "./pages/Users.jsx";
 import Retention from "./pages/Retention.jsx";
 import Usage from "./pages/Usage.jsx";
+import Audit from "./pages/Audit.jsx";
 import Account from "./pages/Account.jsx";
 import DataAdmin from "./pages/DataAdmin.jsx";
 import MyProjects from "./pages/MyProjects.jsx";
@@ -27,7 +28,7 @@ import MailSimulator from "./pages/MailSimulator.jsx";
 
 const PAGES = {
   home: Home, chat: Chat, myrequests: MyRequests, desk: SupportDesk, p2ptickets: P2PTickets, documents: Documents,
-  users: Users, retention: Retention, usage: Usage, dataadmin: DataAdmin, myprojects: MyProjects, account: Account,
+  users: Users, retention: Retention, usage: Usage, audit: Audit, dataadmin: DataAdmin, myprojects: MyProjects, account: Account,
   approvals: Approvals, mailsim: MailSimulator,
 };
 

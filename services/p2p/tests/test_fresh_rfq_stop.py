@@ -123,3 +123,43 @@ async def test_the_panel_state_follows_the_steps(session, identity, tmp_path, mo
     await FRESH.stop(session, identity, w.agent, w.ticket.ticket_number, "x", "extend_quote",
                      datetime.now(timezone.utc))
     assert await FRESH.state(session, w.ticket) == {"round": 2, "can_stop": False, "awaiting_extension": True}
+
+
+@pytest.mark.asyncio
+async def test_a_vendor_reply_after_the_stop_is_refused_cleanly(session, identity, tmp_path, monkeypatch):
+    """Owner check (after C1): a reply "RT… / V…" to the stopped fresh RFQ is a clean 4xx, never a 500."""
+    import httpx
+    from app.api.mail import get_quote_reader
+    from app.api.master_data import get_identity
+    from app.core.auth import auth
+    from app.db import get_session
+    from app.main import app
+    from tests.test_purchase_api import principal
+
+    w = await fresh_world(session, identity, tmp_path, monkeypatch)
+    await FRESH.stop(session, identity, w.agent, w.ticket.ticket_number, "Vendor will hold the price",
+                     "extend_quote", datetime.now(timezone.utc))
+    asked = (await session.scalars(select(RfqVendor).where(RfqVendor.rfq_id == w.fresh.id))).all()
+    vendor = next(v for v in w.vendors if v.id == asked[0].vendor_id)
+    reference, sender = f"{w.ticket.ticket_number} / {vendor.vendor_code}", vendor.quote_email
+    before = len(await events(session, "p2p.vendor_reply_refused"))
+
+    async def same_session():
+        yield session
+
+    async def no_read(*args, **kwargs):
+        return None
+
+    app.dependency_overrides.update({get_session: same_session, get_identity: lambda: identity,
+                                     get_quote_reader: lambda: no_read,
+                                     auth.current_user: lambda: principal(w.agent, "finance_support_agent")})
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            r = await client.post("/mail/simulator/vendor-replies",
+                                  data={"reference": reference, "from_address": sender,
+                                        "text": "Unit price 70000, GST 18%, delivery 7 days, valid 15 days."})
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 409, r.text                                      # a clean refusal, never a 500
+    assert r.json()["code"] == "closed_reference" and "closed" in r.json()["message"]
+    assert len(await events(session, "p2p.vendor_reply_refused")) == before + 1

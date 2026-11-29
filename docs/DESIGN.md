@@ -428,7 +428,7 @@ Details and commands: `README.md`, section "Run with Docker". The native scripts
 
 | Item | Note |
 | --- | --- |
-| Audit service | Insert-only audit records, readable only by `auditor`, fed by the outbox events |
+| Audit service | Insert-only audit records, readable only by `auditor`, fed by the outbox events. Until it exists (C2, 29 Nov) the auditor searches P2P's own outbox through P2P `GET /audit/events` (P2P_DESIGN section 13), and no P2P outbox purge may be added |
 | RabbitMQ | Container runs in the Docker `full` profile. Still to build: sending outbox events between services, replacing Chat reading replies from Human Support, document processing as a separate worker |
 | Object storage (MinIO) | Adapter built (`STORAGE_BACKEND=s3`); the default stays the local folder. Open: MinIO no longer publishes free Docker images, so the image to use must be chosen |
 | Nginx gateway | Built for Docker (routing, SSE, internal endpoints blocked). Still to do: rate limits and load balancing across copies |

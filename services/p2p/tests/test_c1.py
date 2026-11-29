@@ -22,10 +22,10 @@ async def test_procurement_never_gets_the_rfq_view_of_a_sourcing_rt(api, session
     buyer = await api("procurement").get(f"/tickets/{number}")
     assert buyer.status_code == 200
     detail = buyer.json()
-    assert detail["rfq"] is None                                                 # no ratings, no quote prices
-    assert detail["sourcing"] is not None                                        # its own panel stays
-    for key in ("po", "delivery", "match", "finance", "context", "decisions"):
-        assert detail[key] is None, key
+    assert detail.get("sourcing")                                                # its own panel stays
+    # finance-agent-only data: None or absent (no ratings, quote prices, PO, invoices, payments, history)
+    for key in ("rfq", "po", "match", "finance", "delivery", "decisions", "context"):
+        assert detail.get(key) is None, key
 
 
 @pytest.mark.asyncio

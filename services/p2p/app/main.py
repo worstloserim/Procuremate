@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from ff_auth import add_auth_error_handler
 from ff_observability.observability import setup_observability
 
-from app.api import approvals, internal, mail, master_data, partner, tickets
+from app.api import approvals, audit, internal, mail, master_data, partner, tickets
 from app.api.errors import add_error_handlers
 from app.core.collector import P2PCollector, register, unregister
 from app.core.telemetry import install_telemetry
@@ -51,3 +51,4 @@ app.include_router(internal.router)   # P1.4: Chat service only (X-Service-Key +
 app.include_router(tickets.router)    # P1.4: finance agents and procurement
 app.include_router(approvals.router)  # P1.6: Approvals tab (partners)
 app.include_router(mail.router)       # P1.6: read-only Mail simulator page (admins)
+app.include_router(audit.router)      # C2: read-only audit trail (auditor only)

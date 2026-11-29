@@ -507,6 +507,8 @@ Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 517, ff_a
 - P2.3 follow-ups: round-2 rejection: allow the agent to pick another quote instead of closing the ticket (owner
   to decide later).
 - Mail simulator: dismiss is for received emails with no ticket (C1); a "link to ticket" button is still open.
+- Audit trail (C2): search a person by name or email (today a user id only; needs an Identity lookup); Chat,
+  Identity and Human Support events are not in the search; the Audit service itself is still planned.
 - P2.2 follow-ups: real inbound mail (Graph) reuses `inbound.find_reference()` on the subject; an agent button
   "ask the vendor again" for missing fields after the one automatic email; OCR for scanned PDFs; quote validity
   expiry (section 6 "Quote expires before PO") comes with the 48 h finalise batch.
@@ -928,3 +930,24 @@ Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 517, ff_a
       docker_smoke treats pg-monitor-init like migrate (one-off; exit 0 = ok).
 - Line endings: the working copy is CRLF except the `eol=lf` files (compose, prometheus.docker.yml) and the
   Grafana JSONs (LF, checked by docker	ests).
+
+## C2: auditor page (owner decisions 29 Nov, option A; P2P_DESIGN.md section 13)
+- No migration, no new library, no index. P2P events only.
+- `app/audit/search.py`:
+  - Filters (ticket via `normalise_number` + `builder._family`, po, vendor, project, person, date_from, date_to,
+    event_type) are combined with AND.
+  - `masked()` masks again on output: keys with email, address, phone, mobile, account or ifsc -> "[hidden]"; pan
+    and gstin -> mask_id; other strings -> mask_text plus 9-18-digit runs.
+  - `search()` (before_id cursor, PAGE_SIZE 100, MAX_PAGE 200); `csv_text()` (CSV_LIMIT 10,000).
+  - `safe_cell()` puts an apostrophe before =, +, -, @, tab or CR.
+- `app/api/audit.py`:
+  - GET /audit/events (+ names of the user ids, `people_names`, fail-soft) and GET /audit/events.csv
+    (attachment, no-store, nosniff);
+  - `auth.require_role("auditor")` only;
+  - log `audit_search {filters (names), rows, export}`; no writes, no outbox event.
+- Rule in the design: no P2P outbox purge before the Audit service exists.
+- Frontend: `pages/Audit.jsx` + `lib/audit.js` (screen `audit`, #/audit, Admin section, auditor only): filters,
+  table, a row expands to the masked payload, Load more, Export CSV. No edit buttons.
+- Tests: `services/p2p/tests/test_audit.py` (roles, filters, family and project, masking, paging, names, CSV
+  formula and limit, no writes, log names only), `frontend/tests/c2.test.js`. The two owner checks after C1 are in
+  `test_c1.py` (procurement detail) and `test_fresh_rfq_stop.py` (a reply after the stop -> 409 closed_reference).

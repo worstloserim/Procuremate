@@ -24,7 +24,7 @@ test("menu follows the roles", () => {
   assert.deepEqual(ids(["finance_support_agent"]), ["chat", "myrequests", "desk", "p2ptickets", "mailsim", "account"]);
   assert.deepEqual(ids(["knowledge_admin"]), ["chat", "myrequests", "documents", "account"]);
   assert.deepEqual(ids(["finance_admin"]), ["chat", "myrequests", "users", "retention", "usage", "mailsim", "account"]);
-  assert.deepEqual(ids(["auditor"]), ["chat", "myrequests", "retention", "mailsim", "account"]);
+  assert.deepEqual(ids(["auditor"]), ["chat", "myrequests", "retention", "audit", "mailsim", "account"]);
 });
 
 test("the P2P roles get their pages: Data admin for data_admin and procurement, My projects for partners", () => {

@@ -9,7 +9,7 @@ import { ticketNumber } from "./search.js";
 export const SLUGS = {
   home: "home", chat: "chat", myrequests: "my-requests", desk: "support-desk", p2ptickets: "p2p-tickets",
   approvals: "approvals", myprojects: "my-projects", mailsim: "mail", dataadmin: "data-admin", users: "users",
-  documents: "documents", retention: "retention", usage: "usage", account: "profile",
+  documents: "documents", retention: "retention", usage: "usage", audit: "audit", account: "profile",
 };
 const BY_SLUG = Object.fromEntries(Object.entries(SLUGS).map(([id, slug]) => [slug, id]));
 
