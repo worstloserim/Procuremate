@@ -249,9 +249,11 @@ async def test_close_as_resolved_closes_the_ex_and_the_rt(session, identity, tmp
     assert [n.body for n in await notes(session, rt, "customer")][-1] == f"Your request {rt.ticket_number} is now closed."
     ft = await session.get(Ticket, ex.ft_ticket_id)
     due = (await invoices(session, w))[0].due_date
-    assert [n.body for n in await notes(session, ft, "work")][-1] == (
+    ft_notes = [n.body for n in await notes(session, ft, "work")]
+    assert ft_notes[-2] == (
         f"Match not passed; closed by agent decision: credit note CN-7 received for 10,000. Ready for payment on "
         f"{due:%d %b %Y}.")                                                       # owner change 2
+    assert ft_notes[-1].startswith("Payable for ") and "Match not passed" in ft_notes[-1]   # P4.1 schedule()
     assert await session.scalar(select(func.count()).select_from(Reminder).where(
         Reminder.ticket_id == rt.id, Reminder.status == "due")) == 0           # owner change 4
     [e] = await events(session, "p2p.exception_resolved", ticket_number=w.ex_ticket.ticket_number)
@@ -284,7 +286,11 @@ async def test_reassigning_the_rt_moves_its_ft_and_ex(session, identity, tmp_pat
     assert (await session.get(Ticket, w.ex.ex_ticket_id)).assigned_agent_id == other
     with pytest.raises(PurchaseError) as error:
         await T.reassign(session, identity, ft, w.agent, actor=other, reason="x")
-    assert error.value.code == "not_assignable"
+    assert error.value.code == "follows_rt"            # the RT is open: the FT follows it (owner, 29 Nov)
+    with pytest.raises(PurchaseError) as error:
+        await T.reassign(session, identity, await session.get(Ticket, w.ex.ex_ticket_id), w.agent, actor=other,
+                         reason="x")
+    assert error.value.code == "not_assignable"        # an EX is never reassigned alone
 
 
 @pytest.mark.asyncio

@@ -334,6 +334,8 @@ async def decide(session: AsyncSession, identity: IdentityClient, actor: uuid.UU
         customer = (f"You approved your request {ticket.ticket_number} for {what} (self-approval)"
                     if approval.self_approval else
                     f"Your request {ticket.ticket_number} for {what} is approved by {name}")
+        from app.supervisor import match as MATCH    # P4.1 (design stage 5): the FT opens at the approval
+        await MATCH.ensure_ft(session, ticket, opened_by="approval")
         customer += await _next_step(session, identity, ticket, req, now, approval)
         event = "p2p.approval_self_approved" if approval.self_approval else "p2p.approval_approved"
     else:
@@ -444,6 +446,7 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
     from app.supervisor import delivery as DELIVERY       # P3.1: the requester's delivery confirmation timers
     from app.supervisor import invoices as INVOICES       # P3.1: read the vendor's invoice
     from app.supervisor import match as MATCH             # P3.2: the p0013 catch-up of the three-way match
+    from app.supervisor import payments as PAYMENTS       # P4.1: payment reminder and overdue alert
 
     due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id,
                                         Reminder.rfq_id, Reminder.email_id, Reminder.po_id)
@@ -454,7 +457,9 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
     for reminder_id, kind, approval_id, sourcing_id, rfq_id, email_id, po_id in due:
         set_request_id(new_request_id())           # rule 9: every worker action has a request id
         try:
-            if kind in INVOICES.KINDS:
+            if kind in PAYMENTS.KINDS:
+                ran += await PAYMENTS.run_one(session, reminder_id, now, settings, identity)
+            elif kind in INVOICES.KINDS:
                 ran += await INVOICES.run_one(session, reminder_id, now, settings, identity, reader=invoice_reader)
             elif kind in MATCH.KINDS:
                 ran += await MATCH.run_one(session, reminder_id, now, settings, identity)

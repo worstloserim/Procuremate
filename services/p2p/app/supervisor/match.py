@@ -17,7 +17,8 @@ Batch P3.2, owner decisions 28/29 Nov). Plain rules, no AI: the comparison is ch
                 (less received than ordered) > mismatch. A later failure while the EX is open updates that EX and its
                 kind (owner change 3; the earlier kind is kept in the note and the event). The vendor gets a FIXED
                 template email (agent in CC, reference "PO… / RT…", no bank details); the RT stays Pending.
-The FT ticket is opened the first time the match runs for an RT (Phase 4 will also open it at approval).
+The FT ticket opens at the partner's approval (P4.1); the match opens it for RTs approved before P4.1. When the
+match passes, payments.schedule() works out the penalty and sets the payment timers on the FT (P4.1).
 Events: p2p.match_passed, p2p.match_failed, p2p.exception_raised, p2p.exception_updated, p2p.exception_resolved.
 Trace: match_result (bot). Events and logs carry ids, codes, amounts and counts; no bank data, address or email.
 Nothing here commits.
@@ -106,13 +107,18 @@ async def finance_ticket(session: AsyncSession, rt: Ticket) -> Ticket | None:
     return found[0] if found else None
 
 
-async def ensure_ft(session: AsyncSession, rt: Ticket) -> Ticket:
-    """The RT's finance tracking ticket, opened now if it does not exist yet (assigned to the RT's agent)."""
+async def ensure_ft(session: AsyncSession, rt: Ticket, *, opened_by: str = "match") -> Ticket:
+    """The RT's finance tracking ticket, opened now if it does not exist yet (assigned to the RT's agent).
+    P4.1: it opens when the partner approves (opened_by="approval", design stage 5); the match still opens it for
+    RTs approved before P4.1 (opened_by="match"). One FT per RT either way (ux_tickets_requisition_type)."""
     ft = await finance_ticket(session, rt)
     if ft is None:
-        ft = await T.raise_child(session, rt, "finance_tracking", reason=f"three-way match for {rt.ticket_number}")
-        await T.add_note(session, ft, "work", f"Finance tracking ticket for {rt.ticket_number}: opened when the "
-                                              "three-way match first ran. Payment is recorded here (Phase 4).",
+        why = "the partner approved the request" if opened_by == "approval" else "the three-way match first ran"
+        ft = await T.raise_child(session, rt, "finance_tracking",
+                                 reason=f"{'approval' if opened_by == 'approval' else 'three-way match'} for "
+                                        f"{rt.ticket_number}")
+        await T.add_note(session, ft, "work", f"Finance tracking ticket for {rt.ticket_number}: opened when {why}. "
+                                              "The payment is recorded here.",
                          author_id=T.BOT, author_type="bot", on_behalf_of=rt.requester_id)
     return ft
 
@@ -255,6 +261,9 @@ async def _passed(session, ticket, ft, po, vendor, inv, conf, result, trace, now
             due_date=inv.due_date.isoformat() if inv.due_date else None,
             ex_ticket_closed=ex is not None, cancelled_reminders=stopped, agent_emailed=agent is not None)
     log.info("match_passed", extra={"ticket": ticket.ticket_number, "round": result.round})
+    from app.supervisor import payments as PAYMENTS   # P4.1: penalty worked out, payment timers on the FT
+    await session.flush()
+    await PAYMENTS.schedule(session, ft, now=now, trigger="match_passed")
 
 
 def failure_kind(diffs: list[dict], conf: DeliveryConfirmation, d_lines: list, basis: str) -> str:

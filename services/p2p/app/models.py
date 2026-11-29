@@ -1,7 +1,8 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
 p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ,
 p0008 vendor quotes, p0009 finalise, p0010 purchase orders, p0011 PO replies and fresh RFQs, p0012 delivery and
-invoice, p0013 three-way match, FT and EX tickets, confirmation rounds)."""
+invoice, p0013 three-way match, FT and EX tickets, confirmation rounds, p0014 payments, adjustments, vendor
+ratings)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -163,7 +164,8 @@ class VendorItem(_Changed, Base):
 # ---------------------------------------------------------------- master data part 2 (section 3, p0003)
 class PenaltyTerms(_Changed, Base):
     """Delivery and penalty terms printed on every PO. vendor_id NULL = company default; a vendor row overrides
-    it. Both percentages are % of the PO value."""
+    it. Both percentages are % of the value excl. GST: since P4.1 (owner decision D1, 29 Nov) the invoice's
+    taxable value at payment (never more than the PO value)."""
     __tablename__ = "penalty_terms"
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -748,3 +750,84 @@ class ExceptionCase(Base):
     reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
+
+
+# ---------------------------------------------------------------- payment and close (stages 11, 12; p0014, P4.1)
+class Payment(Base):
+    """One payment the agent recorded after paying in the bank or ERP (the bot never pays). The amounts are copies
+    of the payable at that moment and never change; status recorded -> reversed is the only change (once).
+    No bank account number anywhere (section 12): only the UTR / payment reference."""
+    __tablename__ = "payments"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ft_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    rt_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    invoice_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"))
+    vendor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))
+    project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id"))
+    request_id: Mapped[str] = mapped_column(Text, unique=True)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'recorded'"))   # recorded | reversed
+    paid_on: Mapped[date] = mapped_column(Date)
+    amount_paid: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    utr: Mapped[str] = mapped_column(Text)
+    note: Mapped[str | None] = mapped_column(Text)
+    gross: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    taxable: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    days_late: Mapped[int] = mapped_column(Integer)
+    penalty_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    penalty_cap_pct: Mapped[Decimal] = mapped_column(Numeric(5, 2))
+    penalty_calculated: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    penalty_waived: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    penalty_deducted: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    deductions_total: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    net_payable: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    match_passed: Mapped[bool] = mapped_column(Boolean)
+    amount_differs: Mapped[bool] = mapped_column(Boolean)
+    difference_reason: Mapped[str | None] = mapped_column(Text)
+    committed_released: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    spent_added: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    recorded_by: Mapped[str] = mapped_column(Text)
+    recorded_at: Mapped[datetime] = _now()
+    trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("decision_traces.id"))
+    reversed_by: Mapped[str | None] = mapped_column(Text)
+    reversed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    reversal_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class PaymentAdjustment(Base):
+    """penalty_waiver | deduction (amount, reason) | reversal (payment_id, reason). Never deleted; a waiver or
+    deduction added by mistake is withdrawn (with a reason) before the payment."""
+    __tablename__ = "payment_adjustments"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    ft_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    kind: Mapped[str] = mapped_column(Text)
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(14, 2))
+    reason: Mapped[str] = mapped_column(Text)
+    payment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("payments.id"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'active'"))   # active | withdrawn
+    withdrawn_by: Mapped[str | None] = mapped_column(Text)
+    withdrawn_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    withdrawn_reason: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    trace_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("decision_traces.id"))
+
+
+class VendorRating(Base):
+    """Insert only: one row per change of a vendor's rating (vendors.rating holds the current value)."""
+    __tablename__ = "vendor_ratings"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    vendor_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vendors.id"))
+    rating: Mapped[Decimal | None] = mapped_column(Numeric(2, 1))
+    previous_rating: Mapped[Decimal | None] = mapped_column(Numeric(2, 1))
+    orders: Mapped[int] = mapped_column(Integer)
+    on_time: Mapped[int] = mapped_column(Integer)
+    first_pass: Mapped[int] = mapped_column(Integer)
+    exceptions: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(Text)
+    ft_ticket_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    payment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("payments.id"))
+    created_at: Mapped[datetime] = _now()

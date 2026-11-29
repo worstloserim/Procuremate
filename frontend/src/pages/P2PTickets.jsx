@@ -14,7 +14,10 @@ import {
   shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
   TICKET_TYPES, exceptionKindLabel, exceptionPath, exceptionStatusText, isPreviousRound, matchValue,
   matchWaitingText, reasonProblem, todayIst, exceptionDifferences, linkLabel, splitInvoices,
+  PAYMENTS_DUE, adjustmentLabel, adjustmentProblem, amountDiffers, payableLines, paymentDueText, paymentProblem,
+  paymentStateLabel, paymentTone, ratingText, canReassignTicket, reassignHint, prefilledAmount,
 } from "../lib/p2p.js";
+import { moneyValue } from "../lib/money.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import ActionButton from "../components/ActionButton.jsx";
 import DeliveryAnswerForm from "../components/DeliveryAnswerForm.jsx";
@@ -135,7 +138,7 @@ export default function P2PTickets({ user, ticket = null, go }) {
             <input type="checkbox" checked={filters.includeClosed} onChange={set("includeClosed")} /> Include closed
           </label>
         </div>
-        <h3>Oldest first ({tickets?.length ?? 0})</h3>
+        <h3>{filters.type === PAYMENTS_DUE ? "Soonest due first" : "Oldest first"} ({tickets?.length ?? 0})</h3>
         {tickets === null && !error && <p className="muted small">Loading…</p>}
         {tickets?.length === 0 && <p className="muted small">No tickets.</p>}
         {tickets?.map((t) => (
@@ -144,8 +147,8 @@ export default function P2PTickets({ user, ticket = null, go }) {
             onClick={() => open(t.ticket_number)}>
             <span><b className="mono">{t.ticket_number}</b> {t.item_name}</span>
             <small>
-              {statusLabel(t.status, "staff")} · {ageText(t.age_hours)} ·{" "}
-              {agentName(t.assigned_agent_id, agents, t.assigned_agent_name)}
+              {t.payment_state ? paymentDueText(t) : `${statusLabel(t.status, "staff")} · ${ageText(t.age_hours)}`}
+              {" · "}{agentName(t.assigned_agent_id, agents, t.assigned_agent_name)}
             </small>
           </button>
         ))}
@@ -165,7 +168,7 @@ export default function P2PTickets({ user, ticket = null, go }) {
                 agents={agents} onSaved={changed} failed={failed} />
             )}
             {agent && detail.exception && <ExceptionPanel t={detail} onSaved={changed} failed={failed} />}
-            {agent && detail.finance && <FinancePanel t={detail} />}
+            {agent && detail.finance && <FinancePanel t={detail} onSaved={changed} failed={failed} />}
             {agent && detail.match && <MatchPanel t={detail} />}
             {agent && detail.delivery && (
               <DeliveryPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />
@@ -178,7 +181,7 @@ export default function P2PTickets({ user, ticket = null, go }) {
             <NoteForm key={detail.ticket_number} number={detail.ticket_number}
               customer={canCustomerNote(user.roles, detail)} initialType={defaultNoteType(user.roles, detail)}
               hint={noteHint(user.roles, detail)} onSaved={changed} failed={failed} />
-            {agent && detail.ticket_type === "rt" && detail.status !== "closed" && detail.status !== "cancelled" && (
+            {agent && canReassignTicket(detail) && (
               <Reassign t={detail} agents={agents} onSaved={changed} failed={failed} />
             )}
             <History t={detail} />
@@ -616,14 +619,76 @@ function ExceptionPanel({ t, onSaved, failed }) {
   );
 }
 
-/** P3.2: the FT ticket (payment comes in Phase 4). */
-function FinancePanel({ t }) {
+/** P3.2 + P4.1: the FT ticket. The payable (gross, late penalty, waivers, deductions, net) and, for the assigned
+ *  agent, Waive penalty / Add deduction / Withdraw / Record payment / Reverse payment. The bot never pays: the
+ *  agent pays in the bank or ERP and records it here. P2P checks every rule again. */
+function FinancePanel({ t, onSaved, failed }) {
   const f = t.finance;
+  const a = f.actions || {};
+  const base = `/tickets/${t.ticket_number}/payment`;
+  const post = (path, json) => call("p2p", `${base}${path}`, { method: "POST", json });
+  const p = f.payable;
   return (
     <div className="card">
       <h4>Finance tracking{" "}
-        <span className={`pill ${f.ready_for_payment ? "ok" : "warn"}`}>
-          {f.ready_for_payment ? "Ready for payment" : "Waiting for the match"}</span></h4>
+        <span className={`pill ${paymentTone(f.payment_state)}`}>{paymentStateLabel(f.payment_state)}</span></h4>
+      {p && (
+        <table className="small">
+          <tbody>
+            {payableLines(p).map((row) => (
+              <tr key={row.label}>
+                <td>{row.label}</td>
+                <td>{row.strong ? <b>{row.value}</b> : row.value}
+                  {row.strong && !f.match_passed && <span className="error-text"> · Match not passed</span>}</td>
+              </tr>
+            ))}
+            <tr><td>Due date</td><td>{poDate(f.due_date)}</td></tr>
+          </tbody>
+        </table>
+      )}
+      {f.adjustments?.filter((x) => x.kind !== "reversal").map((x) => (
+        <div key={x.id} className={`small ${x.status === "withdrawn" ? "muted" : ""}`}>
+          {adjustmentLabel(x.kind)} {rupees(x.amount)} · {x.reason}
+          {x.status === "withdrawn" ? ` · withdrawn: ${x.withdrawn_reason}` : ""}
+          {a.withdraw && x.status === "active" && (
+            <> <ReasonAction label="Withdraw…" placeholder="Why it is withdrawn"
+              send={(reason) => post(`/adjustments/${x.id}/withdraw`, { reason })} onSaved={onSaved}
+              failed={failed} /></>
+          )}
+        </div>
+      ))}
+      {f.payment && (
+        <p className="small">
+          <b>Paid {rupees(f.payment.amount_paid)}</b> on {poDate(f.payment.paid_on)} · UTR{" "}
+          <span className="mono">{f.payment.utr}</span>
+          {f.payment.amount_differs && <> · <span className="error-text">differs from net
+            {" "}{rupees(f.payment.net_payable)}: {f.payment.difference_reason}</span></>}
+          {f.payment.note && <> · {f.payment.note}</>}
+        </p>
+      )}
+      {f.earlier_payments?.map((x) => (
+        <p key={x.payment_id} className="small muted">
+          Reversed: {rupees(x.amount_paid)} on {poDate(x.paid_on)}, UTR {x.utr} · {x.reversal_reason}
+        </p>
+      ))}
+      <div className="row tight">
+        {a.waive && (
+          <AmountReasonAction label="Waive penalty…" max={Number(p.penalty) - Number(p.waived)}
+            placeholder="Reason, e.g. delay caused by us" send={(json) => post("/waive", json)}
+            onSaved={onSaved} failed={failed} />
+        )}
+        {a.deduct && (
+          <AmountReasonAction label="Add deduction…" max={Number(p.net)} placeholder="Reason, e.g. TDS 1% or credit note"
+            send={(json) => post("/deductions", json)} onSaved={onSaved} failed={failed} />
+        )}
+        {a.reverse && (
+          <ReasonAction label="Reverse payment…" submit="Reverse payment" placeholder="Reason, e.g. wrong UTR typed"
+            send={(reason) => post("/reverse", { reason })} onSaved={onSaved} failed={failed} />
+        )}
+      </div>
+      {a.record && <RecordPayment t={t} onSaved={onSaved} failed={failed} />}
+      {(a.record || a.reverse) && <p className="muted small">Pay in the bank or ERP first, then record it here. Never
+        enter bank account numbers.</p>}
       <dl className="facts">
         <dt>Request</dt><dd><a href={`#/p2p-tickets/${f.rt_ticket_number}`} className="mono">{f.rt_ticket_number}</a>
           {" "}· {statusLabel(f.rt_status, "staff")} · {f.po_number}</dd>
@@ -638,6 +703,99 @@ function FinancePanel({ t }) {
           {exceptionKindLabel(e.kind)} · {exceptionStatusText(e)}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** P4.1: a button that opens an amount + reason box (Waive penalty, Add deduction). */
+function AmountReasonAction({ label, max, placeholder, send, onSaved, failed }) {
+  const [open, setOpen] = useState(false);
+  const [amount, setAmount] = useState("");
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState(null);
+  const problem = adjustmentProblem(amount, max, reason);
+  async function go() {
+    setError(null);
+    try {
+      await send({ amount: moneyValue(amount), reason: reason.trim() });     // "1,500" is sent as "1500"
+      setOpen(false);
+      setAmount("");
+      setReason("");
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    }
+  }
+  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>{label}</button>;
+  const name = label.replace("…", "");
+  return (
+    <div className="row tight">
+      <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" placeholder="Amount (₹)"
+        aria-label={`${name} amount`} />
+      <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
+        placeholder={placeholder} aria-label={`${name} reason`} />
+      <ActionButton disabled={Boolean(problem)} onClick={go}>{name}</ActionButton>
+      <button type="button" className="ghost small" onClick={() => setOpen(false)}>Cancel</button>
+      {amount && problem && <span className="muted small">{problem}</span>}
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
+/** P4.1: Record payment (date, amount prefilled with the net, UTR, note; a reason when the amount differs). */
+function RecordPayment({ t, onSaved, failed }) {
+  const f = t.finance;
+  const [open, setOpen] = useState(false);
+  const net = f.payable?.net ?? "";
+  const [form, setForm] = useState({ paidOn: todayIst(), amount: net, utr: "", note: "", reason: "" });
+  const [typed, setTyped] = useState(false);        // has the agent typed in the amount box?
+  const [error, setError] = useState(null);
+  const set = (key) => (e) => {
+    if (key === "amount") setTyped(true);
+    setForm({ ...form, [key]: e.target.value });
+  };
+  useEffect(() => {                                   // a waiver / deduction changed the net: follow it
+    setForm((old) => ({ ...old, amount: prefilledAmount(old.amount, typed, net) }));
+  }, [net, typed]);
+  const problem = paymentProblem(form, f);
+  const differs = amountDiffers(form.amount, f.payable?.net);
+  async function go() {
+    setError(null);
+    try {
+      await call("p2p", `/tickets/${t.ticket_number}/payment`, { method: "POST", json: {
+        paid_on: form.paidOn, amount_paid: moneyValue(form.amount), utr: form.utr.trim(),
+        note: form.note.trim() || null, difference_reason: differs ? form.reason.trim() : null } });
+      setOpen(false);
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    }
+  }
+  if (!open) return <button onClick={() => setOpen(true)}>Record payment…</button>;
+  return (
+    <div className="card">
+      <div className="row tight">
+        <label className="small">Paid on <input type="date" value={form.paidOn} max={todayIst()}
+          onChange={set("paidOn")} /></label>
+        <label className="small">Amount paid (₹) <input value={form.amount} inputMode="decimal"
+          onChange={set("amount")} /></label>
+        <label className="small">UTR / payment reference <input value={form.utr} maxLength={30}
+          onChange={set("utr")} className="mono" /></label>
+      </div>
+      {differs && (
+        <input value={form.reason} onChange={set("reason")} maxLength={MAX_REASON}
+          placeholder={`Why it differs from the net payable ${rupees(f.payable?.net)}`}
+          aria-label="Reason the amount differs" />
+      )}
+      <input value={form.note} onChange={set("note")} maxLength={MAX_REASON}
+        placeholder={f.match_passed ? "Note (optional)" : "Note (needed: match not passed, unless a deduction exists)"}
+        aria-label="Payment note" />
+      <div className="row tight">
+        <ActionButton disabled={Boolean(problem)} onClick={go}>Record payment</ActionButton>
+        <button type="button" className="ghost small" onClick={() => setOpen(false)}>Cancel</button>
+        {problem && <span className="muted small">{problem}</span>}
+      </div>
+      <ErrorNote error={error} />
     </div>
   );
 }
@@ -888,7 +1046,8 @@ function RfqPanel({ t, userId, onSaved, failed }) {
           <tbody>
             {rfq.vendors.map((v) => (
               <tr key={v.vendor_code}>
-                <td><b className="mono">{v.vendor_code}</b><div className="muted small">{v.vendor_name}</div></td>
+                <td><b className="mono">{v.vendor_code}</b><div className="muted small">{v.vendor_name}</div>
+                  <div className="muted small">Rating {ratingText(v.vendor_rating)}</div></td>
                 <td>{v.contact_person || "–"}</td>
                 <td><span className={`pill ${rfqTone(v.status)}`}>{rfqStatusLabel(v.status, v.reason)}</span></td>
                 <td className="small">{v.sent_at ? when(v.sent_at) : "–"}</td>
@@ -1211,6 +1370,7 @@ function Reassign({ t, agents, onSaved, failed }) {
   return (
     <form className="card" onSubmit={save}>
       <h4>Reassign</h4>
+      {reassignHint(t) && <p className="muted small">{reassignHint(t)}</p>}
       {choices.length === 0 && <p className="muted small">No other active finance agent with the P2P skill.</p>}
       {choices.length > 0 && (
         <>

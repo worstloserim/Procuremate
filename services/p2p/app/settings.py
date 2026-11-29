@@ -83,6 +83,15 @@ class Settings(BaseSettings):
     match_total_tolerance_inr: Decimal = Field(default=Decimal("1"), ge=0)
     # The worker's match catch-up handles at most this many tickets per tick (the rest come in the next ticks).
     match_catch_up_batch: int = Field(default=50, ge=1)
+    # Payment (stages 11-12, P4.1, owner decisions 29 Nov): the agent gets a reminder PAYMENT_REMINDER_DAYS_BEFORE
+    # days before the invoice due date and one overdue alert on the day AFTER the due date (the due date is the last
+    # day to pay). P2P days = 1 day / TIME_SCALE. The worker's payment catch-up handles at most
+    # PAYMENT_CATCH_UP_BATCH FTs per tick. Vendor rating weights (D2): on time, first match passed, exceptions.
+    payment_reminder_days_before: int = Field(default=3, ge=0)
+    payment_catch_up_batch: int = Field(default=50, ge=1)
+    rating_w_on_time: Decimal = Field(default=Decimal("0.5"), ge=0)
+    rating_w_first_pass: Decimal = Field(default=Decimal("0.3"), ge=0)
+    rating_w_exceptions: Decimal = Field(default=Decimal("0.2"), ge=0)
 
     # Vendor quotes (P2.2, owner decisions 27 Nov). The model is called through Chat's POST /internal/llm/json
     # (B1), so there is one provider, one fallback chain and one token log.

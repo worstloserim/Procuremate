@@ -75,7 +75,27 @@ async def set_status(session: AsyncSession, ticket: Ticket, new_status: str, *, 
                                     changed_by_type=by_type, on_behalf_of=on_behalf_of, reason=reason))
     publish(session, "p2p.ticket_status_changed", ticket_number=ticket.ticket_number, old_status=old,
             new_status=new_status, by=by, by_type=by_type, on_behalf_of=_str(on_behalf_of), reason=reason)
+    if ticket.ticket_type == "rt" and new_status in CLOSED:
+        await _cancel_unpaid_ft(session, ticket)
     return True
+
+
+async def _cancel_unpaid_ft(session: AsyncSession, rt: Ticket) -> None:
+    """P4.1 (owner decision 29 Nov): the FT opens at the approval, so an RT that closes WITHOUT a purchase order
+    (round-2 reject or expiry, all vendors declined) leaves an FT with nothing to pay: it is cancelled. After a PO
+    an RT closes only through the match or an agent decision, and its FT stays open for the payment."""
+    from app.models import PurchaseOrder
+    if await session.scalar(select(PurchaseOrder.id).where(PurchaseOrder.ticket_id == rt.id)) is not None:
+        return
+    for ft in await children(session, rt, "finance_tracking"):
+        if ft.status in CLOSED:
+            continue
+        await add_note(session, ft, "work", f"{rt.ticket_number} closed before a purchase order was raised; nothing "
+                                            "to pay. This finance tracking ticket is cancelled.",
+                       author_id=BOT, author_type="bot", on_behalf_of=rt.requester_id)
+        await set_status(session, ft, "cancelled", by=BOT, by_type="bot", reason="no purchase order",
+                         on_behalf_of=rt.requester_id)
+        log.info("ft_cancelled", extra={"ticket": ft.ticket_number})
 
 
 async def add_note(session: AsyncSession, ticket: Ticket, note_type: str, body: str, *, author_id: str,
@@ -195,11 +215,37 @@ async def assign_by_load(session: AsyncSession, identity: IdentityClient, ticket
     return chosen
 
 
+async def parent_of(session: AsyncSession, child: Ticket) -> Ticket | None:
+    return await session.scalar(select(Ticket).join(TicketLink, TicketLink.parent_ticket_id == Ticket.id)
+                                .where(TicketLink.child_ticket_id == child.id))
+
+
+async def reassignable(session: AsyncSession, ticket: Ticket) -> bool:
+    """An open RT; or (owner decision 29 Nov, after P4.1) an open FT whose RT is closed or cancelled. While the RT
+    is open its FT and EX follow the RT; an EX is never reassigned alone."""
+    if ticket.status in CLOSED:
+        return False
+    if ticket.ticket_type == "rt":
+        return True
+    if ticket.ticket_type == "finance_tracking":
+        rt = await parent_of(session, ticket)
+        return rt is not None and rt.status in CLOSED
+    return False
+
+
 async def reassign(session: AsyncSession, identity: IdentityClient, ticket: Ticket, to_agent: uuid.UUID, *,
                    actor: uuid.UUID, reason: str) -> bool:
-    """An agent moves the ticket to another agent (section 5). Returns False when it is already theirs."""
-    if ticket.ticket_type != "rt":
-        raise PurchaseError(422, "not_assignable", "Only RT tickets are assigned to finance agents.")
+    """An agent moves the ticket to another agent (section 5). Returns False when it is already theirs.
+    An RT moves its open FT and EX with it. Owner decision 29 Nov: once the RT is closed or cancelled, an open FT
+    (and its open EX) can be reassigned on its own, with the same rules; the new agent then does the payment."""
+    if ticket.ticket_type == "finance_tracking":
+        rt = await parent_of(session, ticket)
+        if ticket.status not in CLOSED and (rt is None or rt.status not in CLOSED):
+            raise PurchaseError(422, "follows_rt", f"{ticket.ticket_number} follows its request"
+                                                   f"{' ' + rt.ticket_number if rt else ''}: reassign the RT.")
+    elif ticket.ticket_type != "rt":
+        raise PurchaseError(422, "not_assignable", "Only RT tickets (and FT tickets of closed requests) are "
+                                                   "assigned to finance agents.")
     if ticket.status in CLOSED:
         raise PurchaseError(409, "ticket_closed", f"Ticket {ticket.ticket_number} is {ticket.status}.")
     if to_agent == ticket.assigned_agent_id:
@@ -226,9 +272,16 @@ async def reassign(session: AsyncSession, identity: IdentityClient, ticket: Tick
     publish(session, "p2p.ticket_assigned", ticket_number=ticket.ticket_number, from_agent=_str(old),
             to_agent=str(to_agent), reason=reason, by=str(actor), trace_id=str(trace.id))
     log.info("ticket_assigned", extra={"ticket": ticket.ticket_number, "by": "person"})
-    # P3.2: the open FT and EX tickets of this purchase follow the RT (they are never reassigned on their own)
-    for ft in await children(session, ticket, "finance_tracking"):
-        for child in [ft, *await children(session, ft, "exception")]:
+    # P3.2: the open FT and EX tickets of this purchase follow the RT; an FT reassigned on its own (closed RT)
+    # takes its open EX with it
+    followers = []
+    if ticket.ticket_type == "rt":
+        for ft in await children(session, ticket, "finance_tracking"):
+            followers += [ft, *await children(session, ft, "exception")]
+    else:
+        followers = await children(session, ticket, "exception")
+    if followers:
+        for child in followers:
             if child.status in CLOSED or child.assigned_agent_id == to_agent:
                 continue
             was = child.assigned_agent_id

@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 456, ff_auth 10, Docker files 51
-(`docker\tests`), frontend 122.
+Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 489, ff_auth 10, Docker files 51
+(`docker\tests`), frontend 135.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -494,6 +494,8 @@ Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 456, ff_a
     and price as history; Vendor found again replaces them.
 
 ## P2P open items for later batches
+- P4.1 follow-ups: TDS rates per vendor (section 14; today the agent enters TDS as a deduction); real bank / ERP
+  link (the bot never pays). (Done 29 Nov: an FT of a closed RT can be reassigned, see the P4.1 section.)
 - Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).
 - Fresh RFQ "the agent can stop it" (section 6; owner decision Q8, 28 Nov): what happens after a stop is open.
 - PO amendments (po_versions) come later; one PO per ticket today.
@@ -711,3 +713,89 @@ Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 456, ff_a
      invoices" (`splitInvoices`).
   4. Linked chips are links with plain labels from the other ticket's type (`linkLabel`: Request, Finance tracking,
      Exception, Procurement ticket); an EX detail also lists its RT (role grandparent). Tests `frontend/tests/p3_2b.test.js`.
+
+## P4.1: Payment and close, stages 11 and 12 (owner decisions 29 Nov; P2P_DESIGN.md stages 11-12, sections 6, 7, 13)
+- Not in P4.1: Grafana dashboards and the context builder (P4.2); real Outlook, bank or ERP (the bot never pays).
+- Owner decisions:
+  - D1: the penalty base is the invoice's taxable value (excl. GST). New POs print "of the invoiced value
+    (excluding GST)" (`po_pdf.penalty_clause`); old PDFs are unchanged.
+  - D2: vendor rating = 1 + 4 x (0.5 on-time share + 0.3 first-match-passed share + 0.2 (1 - min(1,
+    exceptions / orders))), one decimal. On time = 0 penalty days. No rating before the first paid FT. Weights
+    RATING_W_*.
+  - D3: My projects shows no budget figures (the 24 Nov decision stays).
+  - D4: a reversal marks the payment reversed (amounts never change), undoes the stored budget effect, reopens the
+    FT, recomputes the rating and sets the timers again. Waivers and deductions can be withdrawn (with a reason,
+    row kept) before the payment.
+  - Plan-review changes:
+    1. Overdue = the start of the day AFTER the due date (IST); paying on the due date is on time.
+    2. amount_paid > the invoice grand total -> 422 (and a row CHECK).
+    3. Deductions (TDS, credit note) do not change spent.
+    4. An RT that closes without a PO cancels its open FT.
+- Migration p0014 (upgrade only, no data):
+  - payments: copies of the payable; request_id UNIQUE; status recorded | reversed; partial UNIQUE (ft_ticket_id)
+    WHERE recorded; committed_released / spent_added; CHECKs on the UTR regex, amount <= gross and amount_differs.
+  - payment_adjustments: penalty_waiver | deduction | reversal, active | withdrawn.
+  - vendor_ratings: insert only.
+  - reminder kinds payment_reminder and payment_overdue, on the FT ticket.
+- FT at approval: `approval.decide()` calls `match.ensure_ft(opened_by="approval")`; the match keeps the fallback
+  for older RTs (no backfill). `ticket.set_status()`: an RT closed/cancelled with no PO -> its open FT is cancelled
+  (`_cancel_unpaid_ft`, log ft_cancelled).
+- `check.py`: days_late(), penalty_amount() (min(rate x days, cap) % of taxable, to the rupee), payable() (net never
+  below 0), utr_ok() (^[A-Za-z0-9]{6,30}$), vendor_rating().
+- `app/supervisor/payments.py`:
+  - context() / payable_for(): the current invoice; the received date of the round that closed the RT (latest
+    passed match, else the latest round for an agent decision).
+  - schedule(): called from match._passed, exceptions.resolve and the worker sweep catch_up(). It writes
+    p2p.penalty_calculated and an FT work note and sets the 2 timers. No email: the P3.2 match_passed email is the
+    "please pay" email.
+  - run_one(): reminder and overdue emails plus work notes, once each.
+  - waive / add_deduction / withdraw / record / reverse: the FT's assigned agent only, never the RT's requester.
+    Lock order PO -> RT -> FT -> budget (-> vendor for the rating).
+  - record(): in one transaction — payment row (savepoint; IntegrityError -> 409 already_paid), timers cancelled,
+    budget committed -= po.amount_excl_gst (in full, floored at 0, flag committed_short), spent += taxable -
+    penalty_deducted, FT closed with the full work note, RT finance-only work note, rating, events, trace.
+  - panel() / due_list() / attention() (payment_overdue). payment_state waiting | ready | due_soon | overdue | paid
+    | cancelled follows the timers (so TIME_SCALE moves it), counting only timers since the latest reversal.
+- APIs:
+  - POST /tickets/{FT}/payment/waive | deductions | adjustments/{id}/withdraw, POST /tickets/{FT}/payment,
+    /payment/reverse.
+  - GET /tickets?payments_due=true (agents; soonest due first).
+  - The FT detail "finance" gains payable, adjustments, payment, earlier_payments, payment_state and actions.
+  - The RFQ view's vendor rows carry vendor_rating.
+- Events:
+  - p2p.payment_recorded (amounts, UTR, agent, amount_differs, match_passed), penalty_calculated, penalty_waived,
+    deduction_added, payment_adjustment_withdrawn, payment_reversed;
+  - p2p.budget_spent (before / after, available), vendor_rating_changed, payment_reminder_sent,
+    payment_overdue_sent.
+  - Traces: penalty_waived, payment_recorded, payment_reversed.
+  - Metric ff_p2p_payment_events_total{event}.
+  - Settings (settings.py only): PAYMENT_REMINDER_DAYS_BEFORE=3, PAYMENT_CATCH_UP_BATCH=50,
+    RATING_W_ON_TIME/FIRST_PASS/EXCEPTIONS.
+- Frontend:
+  - P2P tickets FinancePanel: payable table, red "Match not passed", pill, Waive penalty… / Add deduction… /
+    Withdraw… / Record payment… / Reverse payment….
+  - Type filter "Payments due"; the RFQ table shows the rating.
+  - Home agent cards "Payments due in 3 days" and "Overdue payments".
+  - Helpers in lib/p2p.js and lib/home.js; tests `frontend/tests/p4_1.test.js`.
+- Tests: `services/p2p/tests/test_payment_rules.py`, `test_payments.py` (lock-order test + sequential one-payment
+  test, two FTs on one project, closed undelivered qty), `test_payment_timers.py`, `test_payment_api.py` (helpers
+  `payment_data.py`).
+- Live data after docker_up (29 Nov): the four ready FTs (FT0000167/168/169/228, PRJ-101) have 0 penalty days. The
+  worker set their timers: reminder at 00:00 IST 3 days before the due date, overdue at 00:00 IST the day after it.
+- FT reassign (owner decision 29 Nov, after P4.1; no migration):
+  - `T.reassign()` accepts an open FT whose RT is closed or cancelled. The rules are the same as for an RT: an
+    active agent with the P2P skill, the Identity role re-check, never the requester, a reason, a work note,
+    p2p.ticket_assigned and the trace ticket_reassigned.
+  - The FT's open EX follows it ("Follows FT…: reassigned").
+  - While the RT is open, an FT gets 422 follows_rt (it follows the RT). An EX alone gets not_assignable. A closed
+    FT gets ticket_closed.
+  - `T.reassignable()` feeds detail["reassignable"]; the frontend uses `canReassignTicket()` / `reassignHint()`.
+  - The closed RT keeps its agent. The payment actions follow ft.assigned_agent_id, and the requester check still
+    applies.
+  - Tests: `services/p2p/tests/test_ft_reassign.py`; `test_exceptions.py` now expects follows_rt.
+- Frontend fixes after the P4.1 manual test (29 Nov; no backend or schema change):
+  - `lib/money.js parseMoney()`: money inputs accept Indian-format commas ("15,000", "1,67,000", "2,07,682.36").
+    The commas are removed before the check and before sending. Anything else gets MONEY_HINT.
+  - It is used by Record payment, Add deduction, Waive penalty and Data admin > Budget.
+  - The Record payment amount follows the net payable until the agent types in it (`prefilledAmount`).
+  - Tests: `frontend/tests/p4_1b.test.js`.

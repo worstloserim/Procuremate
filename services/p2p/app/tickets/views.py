@@ -201,7 +201,7 @@ async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status
 
 
 ATTENTION = ("recommended", "po_on_hold", "quote_needs_review", "po_date_needs_review", "invoice_needs_review",
-             "delivery_unconfirmed", "exception_open", "return_pending")
+             "delivery_unconfirmed", "exception_open", "return_pending", "payment_overdue")
 
 
 async def attention(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.UUID, list[str]]:
@@ -247,6 +247,10 @@ async def attention(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.U
     from app.supervisor import match as MATCH
     for ticket_id, flags in (await MATCH.attention(session, ids)).items():
         out.setdefault(ticket_id, set()).update(flags)
+    # P4.1: an FT whose overdue alert went and that is not paid yet
+    from app.supervisor import payments as PAYMENTS
+    for ticket_id in await PAYMENTS.attention(session, ids):
+        out.setdefault(ticket_id, set()).add("payment_overdue")
     return {k: [f for f in ATTENTION if f in v] for k, v in out.items()}
 
 
@@ -271,6 +275,8 @@ async def rfq_view(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
             "received": sum(1 for r, _ in rows if r.status == "replied"),
             "declined": sum(1 for r, _ in rows if r.status == "declined"),
             "vendors": [{"vendor_code": v.vendor_code, "vendor_name": v.name, "contact_person": v.contact_person,
+                         # P4.1: the vendor's current rating (1-5, from paid orders; shown, never scored)
+                         "vendor_rating": str(v.rating) if v.rating is not None else None,
                          "status": r.status, "reason": r.reason, "sent_at": _iso(r.sent_at),
                          "due_at": _iso(r.due_at), "replied_at": _iso(r.replied_at),
                          **quotes.get(r.id, {"quote": None, "earlier_replies": 0})} for r, v in rows]}

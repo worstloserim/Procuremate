@@ -18,6 +18,9 @@ P3.1:
 P3.2:
   three_way_match() stage 10: PO / invoice / received, exact quantity, unit price and GST, grand total within Rs 1
                     (MATCH_TOTAL_TOLERANCE_INR); difference_text() puts one difference in words.
+P4.1:
+  payable()       stages 11-12: gross, late penalty on the invoice taxable value (capped, to the rupee), waivers,
+                  deductions, net (never below 0); days_late(), utr_ok(), vendor_rating() (D2 formula).
 """
 import logging
 import re
@@ -665,6 +668,67 @@ def difference_text(d: dict, basis: str = "po_qty") -> str:
             value = value.replace("_", " ")
         parts.append(f"{name} {value}")
     return f"{where}: " + (", ".join(parts) if parts else "missing")
+
+
+# ---------------------------------------------------------------- stages 11, 12: payable, UTR, rating (P4.1)
+RUPEE = Decimal("1")
+_UTR_RE = re.compile(r"^[A-Za-z0-9]{6,30}$")
+
+
+@dataclass(frozen=True)
+class Payable:
+    """What the agent pays (owner decisions 29 Nov). gross = the invoice grand total; the penalty is a % of the
+    invoice TAXABLE value (excl. GST, D1) per day late, capped, rounded to the rupee; net never goes below 0."""
+    gross: Decimal
+    taxable: Decimal
+    days_late: int
+    rate: Decimal            # % per day
+    cap_pct: Decimal         # maximum %
+    penalty: Decimal         # calculated
+    waived: Decimal
+    penalty_deducted: Decimal
+    deductions: Decimal
+    net: Decimal
+
+
+def days_late(received, deliver_by, grace_days: int) -> int:
+    """Counted from the day after Deliver by + grace days (stage 8 Q3): received on Deliver by + grace = 0."""
+    return max(0, (received - deliver_by).days - int(grace_days or 0))
+
+
+def penalty_amount(taxable: Decimal, rate: Decimal, cap_pct: Decimal, days: int) -> Decimal:
+    pct = min(rate * days, cap_pct)
+    return (taxable * pct / 100).quantize(RUPEE, rounding=ROUND_HALF_UP).quantize(CENT)
+
+
+def payable(*, gross: Decimal, taxable: Decimal, rate: Decimal, cap_pct: Decimal, days: int,
+            waived: Decimal = Decimal("0"), deductions: Decimal = Decimal("0")) -> Payable:
+    penalty = penalty_amount(taxable, rate, cap_pct, days)
+    waived = min(_money(waived), penalty)
+    deducted = penalty - waived
+    deductions = _money(deductions)
+    net = max(Decimal("0.00"), _money(gross - deducted - deductions))
+    return Payable(gross=_money(gross), taxable=_money(taxable), days_late=days, rate=rate, cap_pct=cap_pct,
+                   penalty=penalty, waived=waived, penalty_deducted=deducted, deductions=deductions, net=net)
+
+
+def utr_ok(value: str | None) -> bool:
+    """UTR / payment reference: letters and digits only, 6 to 30 (stored as given)."""
+    return bool(value) and bool(_UTR_RE.match(value))
+
+
+def vendor_rating(orders: int, on_time: int, first_pass: int, exceptions: int, *,
+                  w_on_time: Decimal = Decimal("0.5"), w_first_pass: Decimal = Decimal("0.3"),
+                  w_exceptions: Decimal = Decimal("0.2")) -> Decimal | None:
+    """D2 (owner decision 29 Nov): 1 + 4 x (w1 x on-time share + w2 x first-match-passed share
+    + w3 x (1 - min(1, exceptions / orders))), one decimal. None before the first paid order."""
+    if orders <= 0:
+        return None
+    n = Decimal(orders)
+    score = (w_on_time * on_time / n + w_first_pass * first_pass / n
+             + w_exceptions * (1 - min(Decimal("1"), Decimal(exceptions) / n)))
+    value = (1 + 4 * score).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return min(Decimal("5.0"), max(Decimal("1.0"), value))
 
 
 # ---------------------------------------------------------------- money text

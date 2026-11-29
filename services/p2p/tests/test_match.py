@@ -42,7 +42,9 @@ async def test_match_passes_closes_the_rt_and_opens_the_ft(session, identity, tm
     assert ft.ticket_number.startswith("FT") and len(ft.ticket_number) == 9
     assert (ft.status, ft.assigned_agent_id, ft.requisition_id) == ("in_progress", w.agent, rt.requisition_id)
     due = (await session.scalar(select(Invoice).where(Invoice.po_id == w.po.id))).due_date
-    assert f"Ready for payment on {due:%d %b %Y}" in bodies(await notes(session, ft, "work"))[-1]
+    ft_notes = bodies(await notes(session, ft, "work"))
+    assert f"Ready for payment on {due:%d %b %Y}" in ft_notes[-2]
+    assert ft_notes[-1].startswith("Payable for ") and f"Pay by {due:%d %b %Y}" in ft_notes[-1]   # P4.1
     assert len(await mails(session, ft, "match_passed")) == 1                   # section 7: the agent is told
     assert await session.scalar(select(func.count()).select_from(Reminder).where(
         Reminder.ticket_id == rt.id, Reminder.status == "due")) == 0          # owner change 4

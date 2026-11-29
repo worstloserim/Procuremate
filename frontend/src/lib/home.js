@@ -29,7 +29,18 @@ export const ATTENTION_LABELS = {
   delivery_unconfirmed: "Delivery not confirmed by the requester",  // P3.1: after the day-4 email
   exception_open: "Exception open: match failed",                   // P3.2
   return_pending: "Return to record",                               // P3.2: damaged / wrong item
+  payment_overdue: "Payment overdue: pay and record it",            // P4.1: the day after the due date
 };
+
+/** P4.1: the agent's "Payments due in 3 days" card (P2P's state due_soon: the 3-day reminder has gone). */
+export function paymentsDueSoon(tickets) {
+  return (tickets || []).filter((t) => t.payment_state === "due_soon");
+}
+
+/** P4.1: the agent's "Overdue payments" card. */
+export function overduePayments(tickets) {
+  return (tickets || []).filter((t) => t.payment_state === "overdue");
+}
 
 /** P3.1: the requester's "Please confirm delivery" card (P2P sends delivery.awaiting_confirmation). */
 export function deliveryWaiting(tickets) {

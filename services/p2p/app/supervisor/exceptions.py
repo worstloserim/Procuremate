@@ -156,6 +156,8 @@ async def resolve(session: AsyncSession, agent_id: uuid.UUID, number: str, reaso
                                           f"on {due}.", author_id=str(agent_id), author_type="person",
                      on_behalf_of=rt.requester_id)
     await session.flush()
+    from app.supervisor import payments as PAYMENTS   # P4.1: penalty worked out, payment timers on the FT
+    await PAYMENTS.schedule(session, ft, now=now, trigger="agent_decision")
     return {"action": "resolved", "ticket_number": ex_ticket.ticket_number, "rt_ticket_number": rt.ticket_number,
             "match_passed": False}
 

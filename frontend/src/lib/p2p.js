@@ -1,5 +1,6 @@
 // P2P tickets: small helpers for the My requests and P2P tickets pages (Batch P1.5).
 // Kept free of React so they can be tested with node --test.
+import { moneyValue, parseMoney } from "./money.js";
 
 export const TICKET_STATUSES = [
   "new", "awaiting_procurement", "awaiting_requester_confirmation", "awaiting_partner_approval",
@@ -56,7 +57,11 @@ export const TICKET_TYPES = [
   { value: "procurement", label: "PT (procurement)" },
   { value: "finance_tracking", label: "FT (finance tracking)" },
   { value: "exception", label: "EX (exceptions)" },
+  { value: "payments_due", label: "Payments due" },       // P4.1: open FTs ready for payment, soonest due first
 ];
+
+/** P4.1: the type filter's "Payments due" choice. */
+export const PAYMENTS_DUE = "payments_due";
 
 /** Only finance agents reassign tickets. */
 export function canReassign(roles) {
@@ -78,7 +83,8 @@ export function canSource(roles, ticket) {
 /** Query string for GET /tickets from the page's filters. Procurement never sends a type (P2P limits it). */
 export function ticketQuery(filters, roles) {
   const params = new URLSearchParams();
-  if (filters.type && canReassign(roles)) params.set("type", filters.type);
+  if (filters.type === PAYMENTS_DUE && canReassign(roles)) params.set("payments_due", "true");
+  else if (filters.type && canReassign(roles)) params.set("type", filters.type);
   if (filters.status) params.set("status", filters.status);
   if (filters.mine) params.set("mine", "true");
   if (filters.includeClosed) params.set("include_closed", "true");
@@ -878,4 +884,129 @@ export function rejectReasonProblem(reason) {
 export function approvalAmountText(approval) {
   const label = approval?.amount_basis === "final_quote" ? "Final quoted cost" : "Estimated cost";
   return `${label} ${rupees(approval?.amount)} (GST extra)`;
+}
+
+// ---------------------------------------------------------------- payment and close (Batch P4.1)
+
+const PAYMENT_STATES = {
+  waiting: ["Waiting for the match", "warn"],
+  ready: ["Ready for payment", "ok"],
+  due_soon: ["Due soon", "warn"],
+  overdue: ["Overdue", "bad"],
+  paid: ["Paid", "ok"],
+  cancelled: ["Cancelled: nothing to pay", "bad"],
+};
+
+/** The FT panel's status pill: Ready for payment / Due soon / Overdue / Paid (P2P works the state out). */
+export function paymentStateLabel(state) {
+  return PAYMENT_STATES[state]?.[0] ?? state ?? "–";
+}
+
+export function paymentTone(state) {
+  return PAYMENT_STATES[state]?.[1] ?? "warn";
+}
+
+/** The payable as table rows: gross, penalty (days, rate, cap), waived, deductions, net. */
+export function payableLines(p) {
+  if (!p) return [];
+  const rows = [{ label: "Gross (invoice incl. GST)", value: rupees(p.gross) }];
+  if (Number(p.penalty) > 0) {
+    rows.push({ label: `Late penalty: ${p.days_late} day${p.days_late === 1 ? "" : "s"} × ${Number(p.rate)}%/day, `
+      + `max ${Number(p.cap_pct)}%, on ${rupees(p.taxable)} excl. GST`, value: `− ${rupees(p.penalty)}` });
+    if (Number(p.waived) > 0) rows.push({ label: "Penalty waived", value: `+ ${rupees(p.waived)}` });
+  } else {
+    rows.push({ label: `Late penalty (delivered ${poDate(p.received_date)}, Deliver by ${poDate(p.deliver_by)}`
+      + ` + ${p.grace_days} grace days)`, value: "none" });
+  }
+  if (Number(p.deductions) > 0) rows.push({ label: "Other deductions", value: `− ${rupees(p.deductions)}` });
+  rows.push({ label: "Net payable", value: rupees(p.net), strong: true });
+  return rows;
+}
+
+/** UTR / payment reference: letters and digits only, 6 to 30 (P2P checks the same rule). */
+export function utrProblem(utr) {
+  const text = (utr ?? "").trim();
+  if (!text) return "Give the UTR / payment reference.";
+  if (!/^[A-Za-z0-9]{6,30}$/.test(text)) return "UTR: letters and digits only, 6 to 30.";
+  return null;
+}
+
+function cents(value) {
+  return Math.round(Number(value) * 100);
+}
+
+/** True when the amount typed ("1,77,000" is fine) is not the net payable (then a reason is needed). */
+export function amountDiffers(amount, net) {
+  const value = moneyValue(amount);
+  if (value === null) return false;
+  return cents(value) !== cents(net);
+}
+
+/** Record payment prefill: while the agent has not typed in the amount box, it follows the net payable (so a
+ *  waiver or deduction added or withdrawn never makes the "Why it differs" box appear by mistake). */
+export function prefilledAmount(current, typed, net) {
+  return typed ? current : (net ?? "");
+}
+
+/** Problem with the Record payment form, or null. Same rules as P2P (it checks them again). */
+export function paymentProblem({ paidOn, amount, utr, reason, note }, finance, today = todayIst()) {
+  const p = finance?.payable;
+  if (!p) return "Not ready for payment yet.";
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(paidOn || "")) return "Give the date it was paid.";
+  if (paidOn > today) return "Paid on cannot be in the future.";
+  if (finance.invoice_date && paidOn < finance.invoice_date) return "Paid on cannot be before the invoice date.";
+  const money = parseMoney(amount);
+  if (money.problem) return `Amount paid: ${money.problem}`;
+  if (money.value === null) return "Give the amount paid.";
+  if (cents(money.value) > cents(p.gross)) return `Amount paid cannot be more than the invoice total ${rupees(p.gross)}.`;
+  const utrText = utrProblem(utr);
+  if (utrText) return utrText;
+  if (amountDiffers(amount, p.net) && !(reason ?? "").trim()) {
+    return `The amount differs from the net payable ${rupees(p.net)}: give a reason.`;
+  }
+  if (!finance.match_passed && Number(p.deductions) <= 0 && !(note ?? "").trim()) {
+    return "Match not passed: add a deduction or a note first.";
+  }
+  return null;
+}
+
+/** Problem with a waiver or deduction amount, or null. */
+export function adjustmentProblem(amount, max, reason) {
+  const money = parseMoney(amount);
+  if (money.problem) return money.problem;
+  if (money.value === null || Number(money.value) <= 0) return "Give an amount.";
+  if (cents(money.value) > cents(max)) return `At most ${rupees(max)}.`;
+  return reasonProblem(reason);
+}
+
+const ADJUSTMENT_LABELS = { penalty_waiver: "Penalty waived", deduction: "Deduction", reversal: "Payment reversed" };
+
+export function adjustmentLabel(kind) {
+  return ADJUSTMENT_LABELS[kind] ?? kind;
+}
+
+/** "4.2 / 5" or "No rating yet" (vendor rating from paid orders, P4.1). */
+export function ratingText(rating) {
+  return rating == null || rating === "" ? "No rating yet" : `${Number(rating).toFixed(1)} / 5`;
+}
+
+/** One line of the Payments due list: "due 28 Dec 2026 · ₹14,160 · Due soon". */
+export function paymentDueText(t) {
+  return `due ${poDate(t.due_date)} · ${rupees(t.net)} · ${paymentStateLabel(t.payment_state)}`;
+}
+
+/** The Reassign box: P2P sends `reassignable` (an open RT, or an open FT whose RT is closed or cancelled; owner
+ *  decision 29 Nov). Older answers without it: open RTs only. */
+export function canReassignTicket(ticket) {
+  if (!ticket) return false;
+  if (typeof ticket.reassignable === "boolean") return ticket.reassignable;
+  return ticket.ticket_type === "rt" && !["closed", "cancelled"].includes(ticket.status);
+}
+
+/** The line under the Reassign title: an FT on its own takes its open EX with it. */
+export function reassignHint(ticket) {
+  return ticket?.ticket_type === "finance_tracking"
+    ? "The request is closed, so this finance tracking ticket (and any open exception) moves on its own. The new "
+      + "agent records the payment."
+    : null;
 }

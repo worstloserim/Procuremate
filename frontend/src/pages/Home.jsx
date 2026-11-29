@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { attentionText, deliveryWaiting, greeting, homeCards, openRequests, sourcingWaiting, waitingForMe }
-  from "../lib/home.js";
+import { attentionText, deliveryWaiting, greeting, homeCards, openRequests, overduePayments, paymentsDueSoon,
+  sourcingWaiting, waitingForMe } from "../lib/home.js";
 import { PRODUCT, TAGLINE } from "../lib/nav.js";
 import { hashFor } from "../lib/router.js";
-import { approvalAmountText, statusLabel, ticketTone } from "../lib/p2p.js";
+import { approvalAmountText, paymentDueText, statusLabel, ticketTone } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import Icon from "../components/Icon.jsx";
 
@@ -120,6 +120,31 @@ function AgentCards() {
       </Card>
       <Card title="Assigned to me" more={hashFor("p2ptickets")}>
         <Rows state={state} empty="No open tickets are assigned to you." render={(t) => ticketRow(t)} />
+      </Card>
+      <PaymentCards />
+    </>
+  );
+}
+
+/** P4.1: "Payments due in 3 days" and "Overdue payments" (the agent's own FTs, from the Payments due list). */
+function PaymentCards() {
+  const state = useList("p2p", "/tickets?payments_due=true&mine=true", "tickets");
+  const row = (t) => (
+    <li key={t.ticket_number}>
+      <a className="mono" href={hashFor("p2ptickets", t.ticket_number)}>{t.ticket_number}</a>{" "}
+      <span className="mono small">{t.rt_ticket_number}</span> {t.item_name}
+      <small className="muted">{paymentDueText(t)}</small>
+    </li>
+  );
+  return (
+    <>
+      <Card title="Payments due in 3 days" more={hashFor("p2ptickets")}>
+        <Rows state={{ ...state, rows: state.rows && paymentsDueSoon(state.rows) }}
+          empty="No payment is due in the next 3 days." render={row} />
+      </Card>
+      <Card title="Overdue payments" more={hashFor("p2ptickets")}>
+        <Rows state={{ ...state, rows: state.rows && overduePayments(state.rows) }}
+          empty="No payment is overdue." render={row} />
       </Card>
     </>
   );

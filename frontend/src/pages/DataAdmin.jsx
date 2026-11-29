@@ -3,6 +3,7 @@ import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import ActionButton from "../components/ActionButton.jsx";
+import { parseMoney } from "../lib/money.js";
 import {
   agentLabel, csvRowErrors, duplicateOf, fieldErrors, formBody, importSummary, inr, partnerLabel, PO_FORMAT_DEFAULT,
   poFormatProblem, poNumberPreview, statusAction, tabsFor,
@@ -568,12 +569,15 @@ function BudgetPanel({ project, onSaved }) {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const minimum = Number(budget.spent) + Number(budget.committed);
+  const money = parseMoney(amount);                 // "12,00,000" is fine; commas are removed before sending
+  const problem = money.problem || (money.value === null ? "Enter the budget amount." : null);
 
   async function save() {
     setBusy(true);
     setError(null);
     try {
-      await call("p2p", `/master/projects/${enc(project.project_code)}/budget`, { method: "PUT", json: { amount } });
+      await call("p2p", `/master/projects/${enc(project.project_code)}/budget`, {
+        method: "PUT", json: { amount: money.value } });
       setBusy(false);
       onSaved();
     } catch (err) {
@@ -589,8 +593,10 @@ function BudgetPanel({ project, onSaved }) {
       </p>
       <div className="row tight">
         <input aria-label="Budget amount" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
-        <ActionButton className="small" disabled={busy} onClick={save}>{busy ? "Saving…" : "Save budget"}</ActionButton>
+        <ActionButton className="small" disabled={busy || Boolean(problem)} onClick={save}>
+          {busy ? "Saving…" : "Save budget"}</ActionButton>
       </div>
+      {problem && <p className="muted small">{problem}</p>}
       <ErrorNote error={error} />
     </div>
   );

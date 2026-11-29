@@ -131,8 +131,9 @@ async def test_the_pdf_holds_every_field_and_no_bank_details(session, identity, 
                      "Andheri East, Mumbai 400069", "GSTIN: 27ABCDE1234F1Z5", w.item.item_code, "2 each",
                      "75,000.00", "18", "INR 1,50,000.00", "INR 27,000.00", "INR 1,77,000.00",
                      "Payment terms: 30 days after invoice", f"Deliver by {po_pdf.day(po.deliver_by)}",
-                     f"Requested by {po_pdf.day(po.requested_by)}", "0.5% of the PO value (excluding GST)",
-                     "maximum of 10% of the PO value", "plus 2 grace days",
+                     f"Requested by {po_pdf.day(po.requested_by)}",
+                     "0.5% of the invoiced value (excluding GST)",          # P4.1 D1: the invoice taxable value
+                     "maximum of 10% of the invoiced value", "plus 2 grace days",
                      f"counted from {po_pdf.day(po.deliver_by + timedelta(days=3))}",     # Q3: day after + grace
                      "company standard terms"):
         assert expected in flat, expected

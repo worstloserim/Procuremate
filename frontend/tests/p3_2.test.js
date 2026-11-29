@@ -54,7 +54,8 @@ test("the requester sees plain words only (no amounts, no vendor)", () => {
 });
 
 test("type filter RT / PT / FT / EX, and FT/EX are work notes only", () => {
-  assert.deepEqual(TICKET_TYPES.map((o) => o.value), ["", "rt", "procurement", "finance_tracking", "exception"]);
+  assert.deepEqual(TICKET_TYPES.map((o) => o.value), ["", "rt", "procurement", "finance_tracking", "exception",
+    "payments_due"]);                                                     // P4.1 adds "Payments due"
   assert.equal(ticketQuery({ type: "exception" }, AGENT_ROLES), "/tickets?type=exception");
   assert.equal(ticketQuery({ type: "exception" }, ["procurement"]), "/tickets");
   assert.equal(canCustomerNote(AGENT_ROLES, { ticket_type: "exception" }), false);

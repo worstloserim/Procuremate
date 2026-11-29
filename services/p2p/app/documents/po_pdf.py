@@ -90,9 +90,10 @@ def penalty_clause(doc: PoDocument) -> str:
     whose = "terms agreed with this vendor" if doc.penalty_source == "vendor" else "company standard terms"
     grace = (f"plus {doc.grace_days} grace day{'s' if doc.grace_days != 1 else ''} " if doc.grace_days else "")
     return (f"Late delivery ({whose}): if the goods are not delivered by the Deliver by date {day(doc.deliver_by)} "
-            f"{grace}a penalty of {number(doc.penalty_pct_per_day)}% of the PO value (excluding GST) applies for each "
-            f"day of delay, counted from {day(penalty_start(doc.deliver_by, doc.grace_days))}, up to a maximum of "
-            f"{number(doc.max_penalty_pct)}% of the PO value. The penalty is deducted from the payment.")
+            f"{grace}a penalty of {number(doc.penalty_pct_per_day)}% of the invoiced value (excluding GST) applies "
+            f"for each day of delay, counted from {day(penalty_start(doc.deliver_by, doc.grace_days))}, up to a "
+            f"maximum of {number(doc.max_penalty_pct)}% of the invoiced value. The penalty is deducted from the "
+            "payment.")   # P4.1 (owner decision D1, 29 Nov): the base is the invoice's taxable value
 
 
 # Helvetica character widths (1/1000 of the font size) for the characters that matter for right alignment;

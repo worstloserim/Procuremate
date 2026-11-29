@@ -21,6 +21,11 @@ P3.2 (three-way match; finance agents see FT and EX tickets, changes by the RT's
   GET /tickets/{number}: "match" (RT), "exception" (EX), "finance" (FT); list ?type=finance_tracking|exception;
   POST /tickets/{RT}/invoices/{id}/set-aside, /tickets/{RT}/emails/{id}/dismiss (reason);
   POST /tickets/{EX}/exception/resolve | email-vendor | return | delivered | rest-coming | close-undelivered.
+P4.1 (payment and close; the FT's ASSIGNED agent only, never the RT's requester):
+  GET /tickets/{FT} "finance" gains payable, adjustments, payment, payment_state, actions;
+  GET /tickets?payments_due=true (open FTs ready for payment, soonest due first);
+  POST /tickets/{FT}/payment/waive | deductions | adjustments/{id}/withdraw (amount and/or reason),
+  POST /tickets/{FT}/payment (record), POST /tickets/{FT}/payment/reverse (reason).
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
@@ -44,6 +49,7 @@ from app.supervisor import exceptions as EXC
 from app.supervisor import finalise as FIN
 from app.supervisor import invoices as INVOICES
 from app.supervisor import match as MATCH
+from app.supervisor import payments as PAYMENTS
 from app.supervisor import po_replies as PO_REPLIES
 from app.supervisor import purchase_order as PO
 from app.supervisor import quotes as QUOTES
@@ -113,16 +119,24 @@ async def list_tickets(ticket_type: Literal["rt", "procurement", "finance_tracki
                        Query(default=None, alias="type"),
                        status: Literal[T.STATUSES] | None = None,   # type: ignore[valid-type]
                        mine: bool = False, include_closed: bool = False, sourcing: bool = False,
-                       number: str | None = Query(default=None),
+                       number: str | None = Query(default=None), payments_due: bool = False,
                        user: UserPrincipal = Depends(reader),
                        session: AsyncSession = Depends(get_session),
                        identity: IdentityClient = Depends(get_identity)) -> dict:
     # Procurement sees its PT tickets and the sourcing RTs (P1.7); finance agents see everything.
     # U1: number= finds one ticket in that same scope ("rt2534" -> RT0002534); not a number -> empty list.
     # Each item carries "attention" flags (what waits for an agent). Read only: no outbox event.
+    # P4.1: payments_due=true (finance agents) -> open FTs ready for payment, soonest due first, with due date,
+    # net payable and payment_state.
+    if payments_due:
+        if not _is_agent(user):
+            return {"tickets": []}
+        ticket_type, status = "finance_tracking", None
     tickets = await V.list_tickets(session, ticket_type=ticket_type, status=status,
                                    agent_id=user.user_id if mine else None, include_closed=include_closed,
                                    procurement_only=not _is_agent(user), sourcing=sourcing, number=number)
+    if payments_due:
+        tickets = await PAYMENTS.due_list(session, tickets)
     names = await agent_names(identity) if any(t["assigned_agent_id"] for t in tickets) else {}
     return {"tickets": [_with_agent_name(t, names) for t in tickets]}
 
@@ -160,6 +174,10 @@ async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
                            if agent and ticket.ticket_type == "exception" else None)
     detail["finance"] = (await MATCH.finance_view(session, ticket)
                          if agent and ticket.ticket_type == "finance_tracking" else None)
+    if detail["finance"] is not None:       # P4.1: payable, adjustments, payment, state and the agent's actions
+        detail["finance"].update(await PAYMENTS.panel(session, ticket, user.user_id))
+    # an open RT, or an open FT of a closed / cancelled RT (owner decision 29 Nov): the Reassign box is shown
+    detail["reassignable"] = agent and await T.reassignable(session, ticket)
     names = await agent_names(identity) if detail["assigned_agent_id"] else {}
     return _with_agent_name(detail, names)
 
@@ -506,6 +524,61 @@ async def exception_close_undelivered(number: str, body: ReasonBody, user: UserP
                                       session: AsyncSession = Depends(get_session),
                                       identity: IdentityClient = Depends(get_identity)) -> dict:
     return await commit_or_keep(session, EXC.close_undelivered(session, user.user_id, number, body.reason, identity))
+
+
+# ---------------------------------------------------------------- P4.1: payment and close (FT, assigned agent only)
+class AmountReasonBody(Body):
+    amount: str | float = Field()
+    reason: str = Field(min_length=1, max_length=PAYMENTS.MAX_TEXT)
+
+
+class PaymentBody(Body):
+    paid_on: str = Field(min_length=10, max_length=10)               # YYYY-MM-DD, not in the future
+    amount_paid: str | float = Field()
+    utr: str = Field(min_length=1, max_length=40)                    # letters and digits, 6 to 30 (checked)
+    note: str | None = Field(default=None, max_length=PAYMENTS.MAX_TEXT)
+    difference_reason: str | None = Field(default=None, max_length=PAYMENTS.MAX_TEXT)
+
+
+@router.post("/{number}/payment/waive")
+async def payment_waive(number: str, body: AmountReasonBody, user: UserPrincipal = Depends(agent_only),
+                        session: AsyncSession = Depends(get_session)) -> dict:
+    """Waive the late penalty, fully or partly, with a reason (design section 6)."""
+    return await commit_or_keep(session, PAYMENTS.waive(session, user.user_id, number, body.amount, body.reason))
+
+
+@router.post("/{number}/payment/deductions")
+async def payment_deduction(number: str, body: AmountReasonBody, user: UserPrincipal = Depends(agent_only),
+                            session: AsyncSession = Depends(get_session)) -> dict:
+    """Another deduction (e.g. TDS, credit note), entered by the agent with a reason; no TDS calculation."""
+    return await commit_or_keep(session, PAYMENTS.add_deduction(session, user.user_id, number, body.amount,
+                                                                body.reason))
+
+
+@router.post("/{number}/payment/adjustments/{adjustment_id}/withdraw")
+async def payment_withdraw(number: str, adjustment_id: int, body: ReasonBody,
+                           user: UserPrincipal = Depends(agent_only),
+                           session: AsyncSession = Depends(get_session)) -> dict:
+    return await commit_or_keep(session, PAYMENTS.withdraw(session, user.user_id, number, adjustment_id,
+                                                           body.reason))
+
+
+@router.post("/{number}/payment")
+async def payment_record(number: str, body: PaymentBody, user: UserPrincipal = Depends(agent_only),
+                         session: AsyncSession = Depends(get_session)) -> dict:
+    """Record a payment made in the bank or ERP (the bot never pays). One per FT: a second gets 409; the same
+    X-Request-ID again returns the same payment (rule 12)."""
+    from ff_observability.request_id import get_request_id
+    return await commit_or_keep(session, PAYMENTS.record(
+        session, user.user_id, number, paid_on=body.paid_on, amount_paid=body.amount_paid, utr=body.utr,
+        note=body.note, difference_reason=body.difference_reason, request_id=get_request_id()))
+
+
+@router.post("/{number}/payment/reverse")
+async def payment_reverse(number: str, body: ReasonBody, user: UserPrincipal = Depends(agent_only),
+                          session: AsyncSession = Depends(get_session)) -> dict:
+    """Correct a mistake: the payment is marked reversed, the budget is undone and the FT reopens."""
+    return await commit_or_keep(session, PAYMENTS.reverse(session, user.user_id, number, body.reason))
 
 
 @router.get("/{number}/attachments/{attachment_id}")
