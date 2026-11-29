@@ -37,9 +37,13 @@ class ChatClient:
             headers["X-Request-ID"] = get_request_id()
         return headers
 
-    async def llm_json(self, *, step: str, messages: list[dict], untrusted_text: str, max_tokens: int = 800) -> dict:
-        """{text, json, model, input_tokens, output_tokens, latency_ms}."""
+    async def llm_json(self, *, step: str, messages: list[dict], untrusted_text: str, max_tokens: int = 800,
+                       context: dict | None = None) -> dict:
+        """{text, json, model, input_tokens, output_tokens, latency_ms}. context (C4): facts as data, only for
+        Chat's CONTEXT_STEPS (p2p_quote_explain); the reader steps never send it."""
         body = {"step": step, "messages": messages, "untrusted_text": untrusted_text, "max_tokens": max_tokens}
+        if context is not None:
+            body["context"] = context
         try:
             async with httpx.AsyncClient(base_url=self._base, timeout=self._timeout,
                                          transport=self._transport) as client:

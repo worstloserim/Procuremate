@@ -5,6 +5,9 @@ Every call goes through ONE middleware chain (docs/P2P_DESIGN.md section 10 "Mid
 
   1. input guard      the employee's text (user_input) must pass the existing guard rules
   2. PII masking      the same text is masked with the existing guard's PII rules
+  2b. context (C4)    an optional facts block (dict) from the caller: JSON, input-guarded, every string PII-masked,
+                      capped at LLM_CONTEXT_MAX_CHARS, added as one user message <facts>...</facts> (data, never
+                      instructions). Only /internal/llm/json steps in CONTEXT_STEPS may send it.
   3. retry/fallback   the existing chain of models, one attempt each, next model on failure
                       (a light-tier Groq attempt that takes longer than GROQ_LIGHT_TIMEOUT_S counts as a failure)
      for each model:
@@ -17,6 +20,7 @@ The pipeline already guards and masks that text, so today they change nothing; t
 future agents (P2P) get the same protection.
 """
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -38,6 +42,10 @@ class AllModelsFailed(Exception):
 
 class InputBlocked(AllModelsFailed):
     """The input guard middleware stopped the call (callers already handle AllModelsFailed)."""
+
+
+class ContextTooLarge(InputBlocked):
+    """C4: the facts block is over LLM_CONTEXT_MAX_CHARS (no model was called)."""
 
 
 @dataclass(frozen=True)
@@ -114,6 +122,30 @@ class LLMClient:
             return messages  # nothing to mask: the exact same messages go to the model
         return [dict(m, content=m["content"].replace(user_input, masked)) for m in messages]
 
+    # ---------- 2b. context builder (C4) ----------
+    def _masked(self, value):
+        if isinstance(value, dict):
+            return {str(k): self._masked(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._masked(v) for v in value]
+        return self._guard.mask_pii(value) if isinstance(value, str) else value
+
+    def _add_context(self, messages: list[dict], context: dict | None) -> list[dict]:
+        """Facts as data: guarded (injection, secrets), PII-masked, size-capped, one extra user message."""
+        if context is None:
+            return messages
+        text = json.dumps(self._masked(context), ensure_ascii=False, sort_keys=True)
+        limit = self._settings.llm_context_max_chars
+        if len(text) > limit:
+            log.warning("llm_context_too_large", extra={"step": usage.current_step(), "chars": len(text)})
+            raise ContextTooLarge(f"context over {limit} characters")
+        result = self._guard.check(text, limit)
+        if not result.passed:
+            log.warning("llm_input_blocked", extra={"reason": result.reason_code, "step": usage.current_step(),
+                                                    "part": "context"})
+            raise InputBlocked(result.reason_code)
+        return [*messages, {"role": "user", "content": f"<facts>\n{text}\n</facts>"}]
+
     # ---------- 4. model calls ----------
     async def _call_groq(self, model: str, messages: list[dict], json_mode: bool, max_tokens: int):
         kwargs: dict = {
@@ -144,9 +176,11 @@ class LLMClient:
     async def complete(
         self, messages: list[dict], *, tier: str = "heavy", json_mode: bool = False,
         max_tokens: int = 1500, user_input: str | None = None, guard_max_chars: int | None = None,
+        context: dict | None = None,
     ) -> LLMResult:
         self._input_guard(user_input, guard_max_chars)      # 1 (guard_max_chars: P2.2 vendor quotes only)
         messages = self._mask_pii(messages, user_input)     # 2
+        messages = self._add_context(messages, context)     # 2b (C4: facts as data, allow-listed steps only)
         # Light-tier requests (contextualize, classify, purchase extraction) give each Groq attempt at most
         # GROQ_LIGHT_TIMEOUT_S, then the fallback runs; heavy-tier requests keep the client's GROQ_TIMEOUT_S.
         limit = self._settings.groq_light_timeout_s if tier == "light" else None

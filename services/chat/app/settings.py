@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     # POST /internal/llm/json (Batch P2.2, owner decision B1, 27 Nov): P2P's quote reader calls the provider here,
     # so there is one fallback chain and one token log. Largest request (all message text together).
     llm_json_max_chars: int = 30000
+    # C4: the facts block (provider middleware step 2b), JSON characters after masking; only CONTEXT_STEPS send it
+    llm_context_max_chars: int = 3000
 
     # Retrieval
     retrieval_k: int = 6

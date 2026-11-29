@@ -3,7 +3,7 @@ import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
   MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canFinalise,
-  canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, amendBody, amendProblem, canAmendPo, poPdfPath, poVersionFileName, versionChangeText, poStateLabel, poTone,
+  canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, amendBody, amendProblem, canAmendPo, explanationLabel, poPdfPath, poVersionFileName, versionChangeText, poStateLabel, poTone,
   canRequestQuote, canSetDeliveryDate, changeText, deliveryDateLabel, deliveryDateProblem, deliveryDateTone,
   defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel, replyFlagLines, sourcingSummary,
   VENDOR_FOUND_BUTTON, VENDOR_FOUND_DONE,
@@ -1203,6 +1203,38 @@ function RfqPanel({ t, userId, onSaved, failed }) {
 
 /** Batch P2.3 (stage 7): the bot's recommendation (plain rule) and the agent's choice. Only the assigned agent
  *  finalises, goes ahead with fewer quotes or checks the budget again; P2P checks the same rules again. */
+/** C4: 2-3 sentences about the recommendation (any finance agent). Advice only: it never changes the choice. */
+function ExplainRecommendation({ t, stored, onSaved }) {
+  const [shown, setShown] = useState(stored);
+  const [error, setError] = useState(null);
+  async function ask() {
+    setError(null);
+    try {
+      const answer = await call("p2p", `/tickets/${t.ticket_number}/rfq/explain`, { method: "POST" });
+      setShown(answer);
+      if (answer.stored && !answer.cached) await onSaved();
+    } catch (err) {
+      setError(err);
+    }
+  }
+  return (
+    <div className="small">
+      {shown ? (
+        <>
+          <p><b>Why:</b> {shown.text}</p>
+          <p className="muted small">{explanationLabel(shown)}</p>
+        </>
+      ) : (
+        <ActionButton className="ghost small" onClick={ask}>Explain this recommendation</ActionButton>
+      )}
+      {shown && !shown.stored && shown.reason === "chat_unavailable" && (
+        <ActionButton className="ghost small" onClick={ask}>Try the AI explanation again</ActionButton>
+      )}
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
 function SelectionBox({ t, userId, agents, onSaved, failed }) {
   const rfq = t.rfq;
   const s = rfq.selection;
@@ -1244,6 +1276,7 @@ function SelectionBox({ t, userId, agents, onSaved, failed }) {
       <h4>Finalise {s && <span className={`pill ${selectionTone(s.status)}`}>{selectionLabel(s.status, waitingFor)}</span>}</h4>
       {!mine && <p className="muted small">Only the assigned finance agent finalises this ticket (reassign it first).</p>}
       {s?.rule && <p className="small"><b>Recommendation:</b> {s.recommended_vendor_code}. {s.rule}</p>}
+      {s?.recommended_quote_id && <ExplainRecommendation t={t} stored={s.explanation} onSaved={onSaved} />}
       {s?.meets_need_by === false && <p className="error-text small">No quote can deliver by the need-by date.</p>}
       {s?.candidates?.length > 0 && (
         <table>

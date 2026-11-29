@@ -499,6 +499,7 @@ class Selection(Base):
     quote_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     po_hold_reason: Mapped[str | None] = mapped_column(Text)     # P2.4: why the PO waits (status po_on_hold)
     superseded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("selections.id"))  # P2.5
+    explanation: Mapped[dict | None] = mapped_column(JSONB)      # C4 (p0016): advice only, never the decision
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
 

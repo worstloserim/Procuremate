@@ -36,6 +36,7 @@ _HIDDEN_KEYS = re.compile(r"email|address|phone|mobile|account|ifsc", re.I)
 _ID_KEYS = re.compile(r"(^|_)(pan|gstin)($|_)", re.I)
 _LONG_DIGITS = re.compile(r"\b\d{9,18}\b")          # bank account numbers (phones are masked by mask_text)
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)?")
 
 
 @dataclass
@@ -61,6 +62,8 @@ def mask_value(key: str, value):
     if isinstance(value, list):
         return [mask_value(key, v) for v in value]
     if not isinstance(value, str):
+        return value
+    if _ISO_DATE.fullmatch(value):        # C4 fix: a date like 2026-12-20 is not a phone number
         return value
     if _HIDDEN_KEYS.search(key or ""):
         return "[hidden]"

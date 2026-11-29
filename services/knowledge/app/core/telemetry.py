@@ -244,7 +244,7 @@ def _start_at_zero() -> None:
 # Steps that call a model, per service (the token series start at 0 so Grafana sees the first call)
 _USAGE_STEPS = {
     "chat": {"chat": ("contextualize", "classify", "generate", "summarize", "purchase", "p2p_quote_read",
-                      "p2p_po_date_read", "p2p_invoice_read"),
+                      "p2p_po_date_read", "p2p_invoice_read", "p2p_quote_explain"),
              "embed": ("memory_embed", "summary_embed")},
     "knowledge": {"chat": (), "embed": ("embed_query", "embed_document", "health_check")},
 }

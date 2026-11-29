@@ -564,6 +564,29 @@ function poDateText(iso) {
 }
 
 /** C3: one line per version ("Deliver by 5 Dec 2026 -> 10 Dec 2026; quantity 2 -> 1"); Rev 0 = "original". */
+const EXPLAIN_REASONS = {
+  chat_unavailable: "the AI is not reachable now",
+  unparsed: "the AI answer could not be read",
+  number_not_in_facts: "the AI used a number that is not in the facts",
+  date_not_in_facts: "the AI used a date that is not in the facts",
+  percent_not_in_facts: "the AI used a percentage that is not in the facts",
+  vendor_code_missing: "the AI did not name the recommended vendor",
+  unknown_code: "the AI named a code that is not in the facts",
+  sentences: "the AI answer was too long",
+  too_long: "the AI answer was too long",
+  email_or_url: "the AI answer had an email or a link",
+  empty: "the AI answer was empty",
+};
+
+/** C4: the grey line under the explanation. */
+export function explanationLabel(e) {
+  if (!e) return "";
+  if (e.source === "ai") return "AI explanation, checked against the facts. Advice only; the rule decides.";
+  const why = String(e.reason ?? "").startsWith("input_blocked") ? "the facts were blocked by the input guard"
+    : EXPLAIN_REASONS[e.reason] ?? "no AI explanation";
+  return `Plain explanation (${why}).`;
+}
+
 export function versionChangeText(changes) {
   return (changes || []).map((c) => {
     if (c.field === "deliver_by") return `Deliver by ${poDateText(c.old)} -> ${poDateText(c.new)}`;

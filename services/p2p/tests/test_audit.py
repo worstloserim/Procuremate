@@ -84,6 +84,14 @@ async def test_old_unmasked_payloads_are_masked_on_the_way_out(api, session):  #
     assert e["gstin"].endswith("1Z5") and e["vendor_email"] == "[hidden]" and e["nested"]["phone"] == "[hidden]"
 
 
+def test_dates_are_not_mistaken_for_phone_numbers():
+    """C4 fix: ISO dates and timestamps in payloads stay readable; a phone number is still masked."""
+    payload = {"deliver_by": "2026-12-20", "at": "2026-11-29T10:15:00+00:00", "note": "call 9876543210"}
+    out = AUDIT.masked(payload)
+    assert out["deliver_by"] == "2026-12-20" and out["at"] == "2026-11-29T10:15:00+00:00"
+    assert "9876543210" not in out["note"]
+
+
 @pytest.mark.asyncio
 async def test_paging_with_before_id(api, session):  # noqa: F811
     t = tag()

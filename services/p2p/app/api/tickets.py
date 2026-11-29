@@ -41,6 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents import quote_explainer as EXPLAIN
 from app.api.master_data import get_identity
 from app.clients.identity import IdentityClient, IdentityUnavailable
 from app.context import builder as CONTEXT
@@ -351,6 +352,21 @@ async def rfq_finalise(number: str, body: FinaliseBody, user: UserPrincipal = De
     """The recommended quote, or another one with a reason. Then budget, the 10% rule, ready for the PO."""
     return await commit_or_keep(session, FIN.finalise(session, identity, user.user_id, number, body.quote_id,
                                                       body.reason))
+
+
+def get_chat():
+    """C4: Chat's /internal/llm/json client (tests replace it)."""
+    from app.clients.chat import ChatClient
+    return ChatClient()
+
+
+@router.post("/{number}/rfq/explain")
+async def rfq_explain(number: str, user: UserPrincipal = Depends(agent_only),
+                      session: AsyncSession = Depends(get_session), chat=Depends(get_chat)) -> dict:
+    """C4: 2-3 sentences for the agent about the recommendation (any finance agent, read only for the decision).
+    The light model gets the facts as Chat's context block; every number, date and % is checked against them,
+    else the plain-code text. One explanation per recommendation; nothing is stored while Chat is down."""
+    return await commit_or_keep(session, EXPLAIN.explain(session, user.user_id, number, chat=chat))
 
 
 @router.post("/{number}/rfq/budget-recheck")

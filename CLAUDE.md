@@ -105,8 +105,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 538, ff_auth 10, Docker files 72
-(`docker\tests`), frontend 153.
+Tests today: Identity 89, Knowledge 34, Chat 362, Human Support 6, P2P 548, ff_auth 10, Docker files 72
+(`docker\tests`), frontend 155.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -496,9 +496,7 @@ Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 538, ff_a
     and price as history; Vendor found again replaces them.
 
 ## P2P open items for later batches
-- P4.2 follow-ups: the context builder
-  feeding AI steps (middleware step 3, e.g. the quote reason "this vendor delivered late twice"; needs a prompt change
-  and an owner decision); exact per-day paid amounts (today: today / 7d / 30d gauges); delivery and deduction traces;
+- P4.2 follow-ups: exact per-day paid amounts (today: today / 7d / 30d gauges); delivery and deduction traces;
   trace outcomes (on time?) are never filled in yet; alert rules on the new metrics (worker heartbeat, overdue timers).
 - P4.1 follow-ups: TDS rates per vendor (section 14; today the agent enters TDS as a deduction); real bank / ERP
   link (the bot never pays). (Done 29 Nov: an FT of a closed RT can be reassigned, see the P4.1 section.)
@@ -981,3 +979,32 @@ Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 538, ff_a
   amendBody, amendProblem, canAmendPo, poVersionFileName, versionChangeText; tests `frontend/tests/c3.test.js`.
 - Tests: `services/p2p/tests/test_po_amend.py` (11; incl. match and payment after a quantity change, the lock-order
   test that rolls back, the sequential two-version test, retry, the API).
+
+## C4: context into the AI (owner decisions 29 Nov; P2P_DESIGN.md section 10)
+- Chat `app/llm/provider.py`:
+  - middleware step 2b `_add_context()`: JSON, input guard, PII mask of every string,
+    `LLM_CONTEXT_MAX_CHARS`=3000 (`ContextTooLarge`), one user message `<facts>…</facts>`;
+  - `complete(context=)`.
+- Chat `/internal/llm/json`:
+  - optional `context`, only for `CONTEXT_STEPS` = {p2p_quote_explain}; otherwise 422 context_not_allowed;
+    too large -> 413 context_too_large;
+  - new allow-listed step `p2p_quote_explain` (light).
+- P2P migration p0016 (upgrade only, no data): `selections.explanation jsonb`. Applied through docker_up.
+- P2P `app/agents/quote_explainer.py`:
+  - facts() is read only and leaves out email, address, bank, PAN, GSTIN and phone; the free-text fields go through
+    the audit masker; at most 2800 characters.
+  - The AI step is a ChatPromptTemplate + PydanticOutputParser, light model, max_tokens 300, one retry.
+  - check_text(): numbers (Indian format), dates (ISO, d/m/Y, "20 Dec 2026", "Dec 20, 2026") and percentages
+    must be in the facts; 1-3 sentences (abbreviations like excl. are ignored), at most 450 characters, the
+    recommended vendor code, no email or URL. Otherwise the plain text, with the reason.
+  - explain(): any finance agent; stored per recommended_quote_id; the model is called with no row lock, then a
+    short lock checks the recommendation did not change; event p2p.quote_explained (no text).
+  - Chat down: plain text, not stored, a 60 s cool-down per process (no call).
+- API POST /tickets/{RT}/rfq/explain (agent_only; get_chat dependency). rfq.selection.explanation in the detail.
+- Frontend: ExplainRecommendation in the Finalise box, `explanationLabel()`; tests `frontend/tests/c4.test.js`.
+- Fix found while building (Part 2 audit masker): ISO dates and timestamps were masked as phone numbers in the audit
+  payloads; `audit.search.mask_value` now leaves them as they are (test_dates_are_not_mistaken_for_phone_numbers).
+- Tests: Chat `test_context_c4.py` (context only for the allow-listed step; reader steps refused and still send none;
+  size cap; injection in the facts blocked; PII masked); P2P `test_quote_explain.py` (facts content, check, stored
+  once, plain fallbacks, Chat down, stale recommendation, API roles, readers send no context). `C4_PRINT_FACTS=1
+  pytest -s -k personal tests/test_quote_explain.py` prints the facts the model gets.

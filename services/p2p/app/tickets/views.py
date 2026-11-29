@@ -297,6 +297,7 @@ async def selection_view(session: AsyncSession, s: Selection | None) -> dict | N
 
     money = lambda v: str(v) if v is not None else None  # noqa: E731
     from app.supervisor.finalise import shown_increase_pct   # P3.1 fix 4: round 2 rounds UP, old rows too
+    from app.agents.quote_explainer import explanation_view   # C4 (late import: no import cycle)
     return {"status": s.status, "trigger": s.trigger, "rule": s.rule, "meets_need_by": s.meets_need_by,
             "candidates": s.inputs or [], "recommended_at": _iso(s.recommended_at),
             "recommended_quote_id": str(s.recommended_quote_id) if s.recommended_quote_id else None,
@@ -305,7 +306,9 @@ async def selection_view(session: AsyncSession, s: Selection | None) -> dict | N
             "chosen_vendor_code": await code(s.chosen_quote_id), "chosen_by": s.chosen_by,
             "chosen_at": _iso(s.chosen_at), "reason": s.reason, "amount_excl_gst": money(s.amount_excl_gst),
             "amount_incl_gst": money(s.amount_incl_gst), "approved_amount": money(s.approved_amount),
-            "increase_pct": money(shown_increase_pct(s)), "quote_expires_at": _iso(s.quote_expires_at)}
+            "increase_pct": money(shown_increase_pct(s)), "quote_expires_at": _iso(s.quote_expires_at),
+            # C4: the stored explanation of THIS recommendation (advice only; finance agents see the rfq view)
+            "explanation": explanation_view(s)}
 
 
 QUOTE_FIELD_ORDER = ("unit_price", "gst_percent", "total", "delivery_days", "validity_days", "payment_terms",
