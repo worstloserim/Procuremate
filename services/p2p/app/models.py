@@ -553,6 +553,7 @@ class PurchaseOrder(Base):
     delivery_date_status: Mapped[str] = mapped_column(Text, server_default=text("'waiting'"))
     date_confirmed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     date_set_by: Mapped[str | None] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(Integer, server_default=text("0"))   # C3 (p0015): 0 = never amended
 
 
 class PoReply(Base):
@@ -571,6 +572,26 @@ class PoReply(Base):
     read_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     read_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     vendor_asked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = _now()
+
+
+class PoVersion(Base):
+    """C3 (p0015): one row per PO version (Rev 0 = the original, written at the first amendment). The PO row and its
+    lines always hold the current version; these rows are the history. Insert only."""
+    __tablename__ = "po_versions"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    revision: Mapped[int] = mapped_column(Integer)
+    request_id: Mapped[str | None] = mapped_column(Text, unique=True)
+    snapshot: Mapped[dict] = mapped_column(JSONB)
+    changes: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
+    reason: Mapped[str | None] = mapped_column(Text)
+    pdf_storage_key: Mapped[str] = mapped_column(Text)
+    pdf_sha256: Mapped[str] = mapped_column(Text)
+    pdf_size_bytes: Mapped[int] = mapped_column(Integer)
+    email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))
+    amended_by: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = _now()
 
 

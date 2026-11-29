@@ -55,6 +55,18 @@ class PoDocument:
     penalty_source: str              # vendor | default
     reference: str                   # "PO/2026-27/00001 / RT0000012": the vendor replies with it in the subject
     notes: list[str] = field(default_factory=list)
+    revision: int = 0                # C3: 0 = the original (renders exactly as before); n = "PO/... Rev n"
+    amendment_note: str | None = None   # C3: "Amendment 1: ... Replaces Rev 0."
+
+    @property
+    def shown_number(self) -> str:
+        return f"{self.po_number} Rev {self.revision}" if self.revision else self.po_number
+
+    @property
+    def date_amended(self) -> bool:
+        """C3: Deliver by was changed by an amendment (no longer PO date + the quoted days)."""
+        from datetime import timedelta
+        return self.deliver_by != self.po_date + timedelta(days=self.delivery_days)
 
 
 # ---------------------------------------------------------------- text helpers
@@ -173,18 +185,21 @@ def _build(doc: PoDocument) -> list[list[bytes]]:
     c, v = doc.company, doc.vendor
     p.y -= 6
     p.text(LEFT, p.y, c.get("legal_name") or "", size=15, bold=True)
-    p.right(RIGHT, p.y, "PURCHASE ORDER", size=15, bold=True)
+    p.right(RIGHT, p.y, "PURCHASE ORDER (AMENDED)" if doc.revision else "PURCHASE ORDER", size=15, bold=True)
     p.y -= 14
     p.text(LEFT, p.y, f"GSTIN: {c.get('gstin') or '-'}", size=9)
     p.gap(6)
     p.rule(p.y)
 
     top = p.y
-    low1 = _pairs(p, [("PO number", doc.po_number), ("PO date", day(doc.po_date)),
+    low1 = _pairs(p, [("PO number", doc.shown_number), ("PO date", day(doc.po_date)),
                       ("Ticket", doc.ticket_number)], LEFT, 70, 240, top)
     low2 = _pairs(p, [("Deliver by", day(doc.deliver_by)), ("Requested by", day(doc.requested_by)),
-                      ("Delivery time", f"{doc.delivery_days} days after the PO date")], 310, 80, 235, top)
+                      ("Delivery time", f"amended in Rev {doc.revision}" if doc.date_amended
+                       else f"{doc.delivery_days} days after the PO date")], 310, 80, 235, top)
     p.y = min(low1, low2) - 10
+    if doc.amendment_note:
+        p.paragraph(doc.amendment_note, size=9.5, bold=True, gap=8)
 
     top = p.y
     p.text(LEFT, top - 12, "Billing address", size=10, bold=True)
@@ -235,7 +250,9 @@ def _build(doc: PoDocument) -> list[list[bytes]]:
     # ---- terms
     p.paragraph("Terms", size=11, bold=True, gap=2)
     p.paragraph(f"Payment terms: {doc.payment_terms}", size=9.5, gap=2)
-    p.paragraph(f"Delivery: deliver by {day(doc.deliver_by)} ({doc.delivery_days} days after the PO date, as quoted). "
+    delivery = (f"amended in Rev {doc.revision}" if doc.date_amended
+                else f"{doc.delivery_days} days after the PO date, as quoted")
+    p.paragraph(f"Delivery: deliver by {day(doc.deliver_by)} ({delivery}). "
                 f"The date requested by the employee is {day(doc.requested_by)}.", size=9.5, gap=2)
     p.paragraph(penalty_clause(doc), size=9.5, gap=2)
     for note in doc.notes:
@@ -274,4 +291,4 @@ def _assemble(pages: list[list[bytes]], title: str) -> bytes:
 
 def render_po_pdf(doc: PoDocument) -> bytes:
     """The one entry point (owner decision Q1): a PoDocument in, the PDF bytes out."""
-    return _assemble(_build(doc), f"Purchase order {doc.po_number}")
+    return _assemble(_build(doc), f"Purchase order {doc.shown_number}")

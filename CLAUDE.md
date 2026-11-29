@@ -105,8 +105,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 517, ff_auth 10, Docker files 72
-(`docker\tests`), frontend 145.
+Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 538, ff_auth 10, Docker files 72
+(`docker\tests`), frontend 153.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -503,7 +503,7 @@ Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 517, ff_a
 - P4.1 follow-ups: TDS rates per vendor (section 14; today the agent enters TDS as a deduction); real bank / ERP
   link (the bot never pays). (Done 29 Nov: an FT of a closed RT can be reassigned, see the P4.1 section.)
 - Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).
-- PO amendments (po_versions) come later; one PO per ticket today.
+- One PO per ticket (amendments are versions of it, C3); a second PO for the same ticket is not built.
 - P2.3 follow-ups: round-2 rejection: allow the agent to pick another quote instead of closing the ticket (owner
   to decide later).
 - Mail simulator: dismiss is for received emails with no ticket (C1); a "link to ticket" button is still open.
@@ -951,3 +951,33 @@ Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 517, ff_a
 - Tests: `services/p2p/tests/test_audit.py` (roles, filters, family and project, masking, paging, names, CSV
   formula and limit, no writes, log names only), `frontend/tests/c2.test.js`. The two owner checks after C1 are in
   `test_c1.py` (procurement detail) and `test_fresh_rfq_stop.py` (a reply after the stop -> 409 closed_reference).
+
+## C3: PO versions (owner decisions 29 Nov; P2P_DESIGN.md section 4 stage 8 "PO amendments")
+- Migration p0015 (upgrade only, no data): `po_versions` (UNIQUE po_id+revision, request_id UNIQUE, snapshot,
+  changes, reason masked, PDF key/sha/size, email_id, amended_by; Rev 0 has no reason) and
+  `purchase_orders.revision` (0 = never amended). Applied through docker_up.
+- `app/supervisor/po_amend.py`:
+  - amend(): assigned agent; Deliver by, quantity down (stored as 3 decimals) and delivery address; reason;
+    lock order PO -> RT -> budget.
+  - can_amend() is false for a closed ticket, a PO that is not sent, any invoice, or any delivery round or answer
+    ("Delivery is already recorded.").
+  - The PO row and po_lines are updated in place; Rev 0 is saved at the first amendment.
+  - Committed goes down by the difference; only a Deliver by change resets the vendor date status and the PO
+    timers.
+  - Email po_amended (subject "PO… / RT… (amended, Rev n)"), customer note without the address, trace po_amended,
+    event p2p.po_amended (field names only for the address).
+  - versions() and version_pdf() feed the panel and the downloads.
+- PDF: PoDocument.revision / amendment_note / shown_number / date_amended; Rev 0 renders as before.
+- API: POST /tickets/{RT}/po/amend (AmendBody; price/GST/vendor/item fields -> 422 not_amendable), GET
+  /tickets/{RT}/po/pdf?revision=n. po_view adds revision, shown_number, quantity, unit, delivery_address, can_amend,
+  why_not_amend, versions.
+- Stored copies of the PO amount or quantity (owner addition 2), checked:
+  - Only budgets.committed holds its own copy; the amend updates it in the same transaction.
+  - These read purchase_orders / po_lines: match (po_lines), the delivery lines (made from po_lines at the first
+    invoice, after which amending is blocked), payments (payable and committed release from po.amount_excl_gst),
+    the FT finance view, the context builder (last paid price from po_lines).
+  - History left unchanged (owner answer 4): requisition lines, selection amounts, partner_approvals.amount.
+- Frontend: PO panel Rev pill, Amend PO… form (AmendPo), why-not line, "Earlier versions" with Download; helpers
+  amendBody, amendProblem, canAmendPo, poVersionFileName, versionChangeText; tests `frontend/tests/c3.test.js`.
+- Tests: `services/p2p/tests/test_po_amend.py` (11; incl. match and payment after a quantity change, the lock-order
+  test that rolls back, the sequential two-version test, retry, the API).

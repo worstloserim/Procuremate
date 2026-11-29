@@ -57,6 +57,7 @@ from app.supervisor import invoices as INVOICES
 from app.supervisor import match as MATCH
 from app.supervisor import payments as PAYMENTS
 from app.supervisor import po_replies as PO_REPLIES
+from app.supervisor import po_amend as AMEND
 from app.supervisor import purchase_order as PO
 from app.supervisor import quotes as QUOTES
 from app.supervisor import rfq as RFQ
@@ -420,19 +421,40 @@ async def po_delivery_date(number: str, body: DeliveryDateBody, user: UserPrinci
 
 
 @router.get("/{number}/po/pdf")
-async def po_pdf(number: str, user: UserPrincipal = Depends(agent_only),
+async def po_pdf(number: str, revision: int | None = Query(default=None, ge=0),
+                 user: UserPrincipal = Depends(agent_only),
                  session: AsyncSession = Depends(get_session)) -> Response:
-    """The PO PDF, finance agents only, always as a download (attachment, nosniff, no-store). Read only."""
+    """The PO PDF, finance agents only, always as a download (attachment, nosniff, no-store). Read only.
+    C3: ?revision=n gives an earlier version (no revision = the current one)."""
     ticket = await V.get_ticket(session, number)
     po = await PO.get_po(session, ticket)
     if po is None:
         raise PurchaseError(404, "po_not_found", f"{ticket.ticket_number} has no purchase order yet.")
-    data = await get_store().get(po.pdf_storage_key)
-    log.info("po_pdf_downloaded", extra={"ticket": ticket.ticket_number, "size": len(data)})
-    name = f"{po.po_number.replace('/', '-')}.pdf"
+    key, name = await AMEND.version_pdf(session, po, po.revision if revision is None else revision)
+    data = await get_store().get(key)
+    log.info("po_pdf_downloaded", extra={"ticket": ticket.ticket_number, "size": len(data), "revision": revision})
     return Response(content=data, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="{name}"',
                              "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------- C3: PO versions (the ASSIGNED agent)
+class AmendBody(BaseModel):
+    model_config = ConfigDict(extra="allow")       # price / GST / vendor fields get a clear 422 from the rule
+    deliver_by: date | None = None
+    quantity: str | None = Field(default=None, max_length=20)
+    delivery_address: str | None = Field(default=None, max_length=AMEND.MAX_ADDRESS)
+    reason: str = Field(min_length=1, max_length=AMEND.MAX_REASON)
+
+
+@router.post("/{number}/po/amend")
+async def po_amend(number: str, body: AmendBody, user: UserPrincipal = Depends(agent_only),
+                   session: AsyncSession = Depends(get_session),
+                   identity: IdentityClient = Depends(get_identity)) -> dict:
+    """Deliver by, a lower quantity and/or the delivery address, with a reason, before any invoice or delivery.
+    A new PO version (Rev n) is emailed to the vendor; X-Request-ID makes a retry return the same version."""
+    return await commit_or_keep(session, AMEND.amend(session, identity, user.user_id, number,
+                                                     body.model_dump(exclude_none=True)))
 
 
 # ---------------------------------------------------------------- P3.1: delivery and invoice

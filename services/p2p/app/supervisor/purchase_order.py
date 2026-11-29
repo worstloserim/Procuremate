@@ -368,6 +368,17 @@ async def _latest_reply(session: AsyncSession, po: PurchaseOrder) -> dict | None
             "read_at": r.read_at.isoformat() if r.read_at else None, "created_at": r.created_at.isoformat()}
 
 
+async def _amend_view(session: AsyncSession, po: PurchaseOrder, ticket: Ticket) -> dict:
+    """C3: the revision, the versions and whether Amend PO is possible (and why not)."""
+    from app.supervisor import po_amend as AMEND
+    line = await session.scalar(select(PoLine).where(PoLine.po_id == po.id).order_by(PoLine.line_no))
+    ok, why_not = await AMEND.can_amend(session, po, ticket)
+    return {"revision": po.revision, "shown_number": f"{po.po_number} Rev {po.revision}" if po.revision
+            else po.po_number, "quantity": str(line.quantity) if line else None, "unit": line.unit if line else None,
+            "delivery_address": po.delivery_address, "can_amend": ok, "why_not_amend": why_not,
+            "versions": await AMEND.versions(session, po)}
+
+
 async def po_view(session: AsyncSession, ticket: Ticket) -> dict | None:
     """The PO panel: the PO when raised, or why it waits (and whether Raise PO again is possible)."""
     po = await get_po(session, ticket)
@@ -388,7 +399,8 @@ async def po_view(session: AsyncSession, ticket: Ticket) -> dict | None:
                 "vendor_delivery_date": po.vendor_delivery_date.isoformat() if po.vendor_delivery_date else None,
                 "date_set_by": po.date_set_by,
                 "latest_reply": await _latest_reply(session, po),
-                "can_set_date": ticket.status not in T.CLOSED}
+                "can_set_date": ticket.status not in T.CLOSED,
+                **await _amend_view(session, po, ticket)}
     rfq = await latest_rfq(session, ticket)
     s = await session.scalar(select(Selection).where(Selection.rfq_id == rfq.id)) if rfq else None
     if s is None or s.status not in CAN_RAISE:

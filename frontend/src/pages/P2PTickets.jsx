@@ -3,7 +3,7 @@ import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
 import {
   MAX_REASON, SOURCING_ACTIONS, TICKET_STATUSES, ageText, agentName, canCustomerNote, canEditQuote, canFinalise,
-  canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, poPdfPath, poStateLabel, poTone,
+  canReassign, canRetryPo, canSource, penaltyText, poDate, poFileName, amendBody, amendProblem, canAmendPo, poPdfPath, poVersionFileName, versionChangeText, poStateLabel, poTone,
   canRequestQuote, canSetDeliveryDate, changeText, deliveryDateLabel, deliveryDateProblem, deliveryDateTone,
   defaultNoteType, finaliseProblem, isAssignedAgent, noteHint, quoteCheckLabel, replyFlagLines, sourcingSummary,
   VENDOR_FOUND_BUTTON, VENDOR_FOUND_DONE,
@@ -265,6 +265,51 @@ function Notes({ t }) {
 /** Batch P2.4 (stage 8): the purchase order, finance agents only (P2P sends po only to them). Raised: number,
  *  date, vendor, amounts, dates, penalty and the PDF (always a download). On hold: why, and "Raise PO again" for
  *  the assigned agent, which runs every check again in P2P (the budget lock included). */
+/** C3: amend the PO before any invoice or delivery (Deliver by, a lower quantity, the delivery address). */
+function AmendPo({ t, onSaved, failed }) {
+  const po = t.po;
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState({ deliver_by: po.deliver_by, quantity: Number(po.quantity),
+    delivery_address: po.delivery_address, reason: "" });
+  const [error, setError] = useState(null);
+  const problem = amendProblem(form, po);
+  const set = (key) => (e) => setForm({ ...form, [key]: e.target.value });
+  async function send() {
+    setError(null);
+    try {
+      await call("p2p", `/tickets/${t.ticket_number}/po/amend`, { method: "POST", json: amendBody(form, po) });
+      setOpen(false);
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    }
+  }
+  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>Amend PO…</button>;
+  return (
+    <div className="card inset">
+      <p className="muted small">
+        A new version (Rev {po.revision + 1}) is emailed to the vendor. Prices cannot change; the quantity can only
+        go down. A new Deliver by asks the vendor to confirm the date again.
+      </p>
+      <div className="row tight">
+        <label>Deliver by <input type="date" value={form.deliver_by} onChange={set("deliver_by")} /></label>
+        <label>Quantity ({po.unit}) <input type="number" min="0" step="any" value={form.quantity} onChange={set("quantity")} /></label>
+      </div>
+      <label>Delivery address
+        <textarea rows={2} maxLength={500} value={form.delivery_address} onChange={set("delivery_address")} />
+      </label>
+      <input value={form.reason} onChange={set("reason")} maxLength={MAX_REASON}
+        placeholder="Reason (kept in the audit trail)" aria-label="Amend reason" />
+      <div className="row tight">
+        <ActionButton disabled={Boolean(problem)} onClick={send}>Send Rev {po.revision + 1} to the vendor</ActionButton>
+        <button type="button" className="ghost small" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+      {problem && <p className="muted small">{problem}</p>}
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
 function PoPanel({ t, userId, onSaved, failed }) {
   const po = t.po;
   const [busy, setBusy] = useState(false);
@@ -283,14 +328,14 @@ function PoPanel({ t, userId, onSaved, failed }) {
     }
   }
 
-  async function download() {
+  async function download(revision = null) {
     setError(null);
     try {
-      const response = await call("p2p", poPdfPath(t.ticket_number), { raw: true });
+      const response = await call("p2p", poPdfPath(t.ticket_number, revision), { raw: true });
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
       link.href = url;
-      link.download = poFileName(po.po_number);
+      link.download = poVersionFileName(po.po_number, revision === null ? po.revision : revision);
       link.click();
       URL.revokeObjectURL(url);
     } catch (err) {
@@ -304,7 +349,9 @@ function PoPanel({ t, userId, onSaved, failed }) {
       {po.state === "raised" ? (
         <>
           <dl className="facts">
-            <dt>PO number</dt><dd className="mono">{po.po_number} · {poDate(po.po_date)}</dd>
+            <dt>PO number</dt>
+            <dd className="mono">{po.shown_number || po.po_number} · {poDate(po.po_date)}
+              {po.revision > 0 && <span className="pill warn"> Rev {po.revision}</span>}</dd>
             <dt>Vendor</dt><dd><b className="mono">{po.vendor_code}</b> {po.vendor_name}</dd>
             <dt>Amount</dt>
             <dd>
@@ -327,9 +374,25 @@ function PoPanel({ t, userId, onSaved, failed }) {
               {replyFlagLines(po.latest_reply).map((l) => <div key={l.flag} className={l.className}>{l.text}</div>)}
             </dd>
           </dl>
-          <button className="ghost small" onClick={download}>Download PDF</button>
+          <button className="ghost small" onClick={() => download()}>Download PDF</button>
           {canSetDeliveryDate(t, userId) && (
             <SetDeliveryDate t={t} onSaved={onSaved} failed={failed} />
+          )}
+          {canAmendPo(t, userId) && <AmendPo t={t} onSaved={onSaved} failed={failed} />}
+          {!po.can_amend && po.why_not_amend && <p className="muted small">Amend PO: {po.why_not_amend}</p>}
+          {po.versions?.length > 0 && (
+            <details>
+              <summary className="small">Earlier versions ({po.versions.length})</summary>
+              <ul className="small">
+                {po.versions.map((v) => (
+                  <li key={v.revision}>
+                    Rev {v.revision}{v.current && " (current)"} · {when(v.created_at)} · {versionChangeText(v.changes)}
+                    {v.reason && ` · ${v.reason}`}{" "}
+                    <button className="ghost small" onClick={() => download(v.revision)}>Download</button>
+                  </li>
+                ))}
+              </ul>
+            </details>
           )}
         </>
       ) : (

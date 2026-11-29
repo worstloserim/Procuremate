@@ -518,8 +518,58 @@ export function canRequestQuote(ticket, userId) {
 }
 
 /** The PDF download path in P2P (always a download: P2P sends Content-Disposition attachment). */
-export function poPdfPath(ticketNumber) {
-  return `/tickets/${encodeURIComponent(ticketNumber)}/po/pdf`;
+export function poPdfPath(ticketNumber, revision = null) {
+  const base = `/tickets/${encodeURIComponent(ticketNumber)}/po/pdf`;
+  return revision === null || revision === undefined ? base : `${base}?revision=${Number(revision)}`;
+}
+
+/** C3: "PO/2026-27/00001" Rev 1 -> "PO-2026-27-00001-Rev1.pdf" (Rev 0 = the plain name). */
+export function poVersionFileName(poNumber, revision) {
+  const base = poFileName(poNumber).replace(/[.]pdf$/, "");
+  return revision ? `${base}-Rev${revision}.pdf` : `${base}.pdf`;
+}
+
+/** C3: only the ASSIGNED agent amends, and only while P2P says can_amend. */
+export function canAmendPo(t, userId) {
+  return Boolean(t?.po?.can_amend) && t?.assigned_agent_id === userId;
+}
+
+/** C3: the amend form body. Unchanged fields are left out; nothing changed -> null (the button stays off). */
+export function amendBody(form, po) {
+  const body = {};
+  if (form.deliver_by && form.deliver_by !== po.deliver_by) body.deliver_by = form.deliver_by;
+  const qty = String(form.quantity ?? "").trim();
+  if (qty && Number(qty) !== Number(po.quantity)) body.quantity = qty;
+  const address = String(form.delivery_address ?? "").trim();
+  if (address && address !== po.delivery_address) body.delivery_address = address;
+  if (!Object.keys(body).length) return null;
+  return { ...body, reason: String(form.reason ?? "").trim() };
+}
+
+/** C3: problem text for the amend form, or null. */
+export function amendProblem(form, po) {
+  const qty = String(form.quantity ?? "").trim();
+  if (qty && !(Number(qty) > 0 && Number(qty) <= Number(po.quantity))) {
+    return `The quantity can only go down (more than 0, at most ${Number(po.quantity)}).`;
+  }
+  if (!amendBody(form, po)) return "Change Deliver by, the quantity or the delivery address.";
+  if (!String(form.reason ?? "").trim()) return "Give a reason.";
+  return null;
+}
+
+function poDateText(iso) {
+  const d = new Date(`${iso}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+}
+
+/** C3: one line per version ("Deliver by 5 Dec 2026 -> 10 Dec 2026; quantity 2 -> 1"); Rev 0 = "original". */
+export function versionChangeText(changes) {
+  return (changes || []).map((c) => {
+    if (c.field === "deliver_by") return `Deliver by ${poDateText(c.old)} -> ${poDateText(c.new)}`;
+    if (c.field === "quantity") return `quantity ${Number(c.old)} -> ${Number(c.new)}`;
+    return "delivery address changed";
+  }).join("; ") || "original";
 }
 
 /** "PO/2026-27/00001" -> "PO-2026-27-00001.pdf" (no slashes in a file name). */
