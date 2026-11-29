@@ -12,6 +12,8 @@ import {
   selectionLabel, selectionTone, quoteCheckTone, quoteFlagText, quoteSourceLabel,
   quoteStatusLabel, quoteTone, quoteValueText, rejectReasonProblem, rfqHeader, rfqStatusLabel, rfqTone, rupees,
   shouldReload, showFewerVendors, statusLabel, ticketQuery, ticketTone, vendorFoundProblem, waitProblem, waitsForPo,
+  TICKET_TYPES, exceptionKindLabel, exceptionPath, exceptionStatusText, isPreviousRound, matchValue,
+  matchWaitingText, reasonProblem, todayIst, exceptionDifferences, linkLabel, splitInvoices,
 } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import ActionButton from "../components/ActionButton.jsx";
@@ -116,9 +118,7 @@ export default function P2PTickets({ user, ticket = null, go }) {
         <div className="row tight">
           {agent && (
             <select value={filters.type} onChange={set("type")} aria-label="Ticket type">
-              <option value="">All types</option>
-              <option value="rt">RT (requests)</option>
-              <option value="procurement">PT (procurement)</option>
+              {TICKET_TYPES.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>
           )}
           <select value={filters.status} onChange={set("status")} aria-label="Status">
@@ -164,6 +164,9 @@ export default function P2PTickets({ user, ticket = null, go }) {
               <SelectionBox key={detail.rfq.selection?.recommended_quote_id ?? "none"} t={detail} userId={user.id}
                 agents={agents} onSaved={changed} failed={failed} />
             )}
+            {agent && detail.exception && <ExceptionPanel t={detail} onSaved={changed} failed={failed} />}
+            {agent && detail.finance && <FinancePanel t={detail} />}
+            {agent && detail.match && <MatchPanel t={detail} />}
             {agent && detail.delivery && (
               <DeliveryPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />
             )}
@@ -216,7 +219,9 @@ function Summary({ t, agents }) {
         {t.links?.length > 0 && (
           <>
             <dt>Linked</dt>
-            <dd>{t.links.map((l) => <span key={l.ticket_number} className="pill mono">{l.ticket_number} ({l.link_type})</span>)}</dd>
+            <dd>{t.links.map((l) => (
+              <a key={l.ticket_number} href={`#/p2p-tickets/${l.ticket_number}`} className="pill">{linkLabel(l)}</a>
+            ))}</dd>
           </>
         )}
       </dl>
@@ -375,15 +380,262 @@ function DeliveryPanel({ t, userId, onSaved, failed }) {
       {d.awaiting_confirmation && !isAssignedAgent(t, userId) && (
         <p className="muted small">Only the assigned finance agent can record the confirmation (reassign first).</p>
       )}
-      {d.invoices.map((inv) => (
+      {(d.earlier_confirmations || []).map((c) => (
+        <p key={c.round} className="muted small">Round {c.round}: {confirmationText(c)}</p>
+      ))}
+      {splitInvoices(d.invoices).current.map((inv) => (
         <InvoiceDetail key={inv.invoice_id} t={t} inv={inv} editable={canEditInvoice(t, userId)} onSaved={onSaved}
           failed={failed} />
       ))}
+      {splitInvoices(d.invoices).earlier.length > 0 && (
+        <details className="muted">
+          <summary className="small">Earlier invoices ({splitInvoices(d.invoices).earlier.length})</summary>
+          {splitInvoices(d.invoices).earlier.map((inv) => (
+            <InvoiceDetail key={inv.invoice_id} t={t} inv={inv} editable={false} onSaved={onSaved} failed={failed} />
+          ))}
+        </details>
+      )}
       {d.other_emails.map((e) => (
         <div key={e.email_id} className="panel small">
-          <b>{e.kind === "duplicate" ? "Duplicate invoice blocked" : "Email not attached to this PO"}</b>{" "}
+          <b>{e.kind === "duplicate" ? "Duplicate invoice blocked"
+            : e.kind === "replacement" ? "Delivered again (same invoice)" : "Email not attached to this PO"}</b>{" "}
           · {e.vendor_code} · {when(e.received_at)}
-          {e.flags.map((f) => <div key={f} className="error-text">{e.flag_text?.[f] ?? quoteFlagText(f)}</div>)}
+          {e.flags.map((f) => (
+            <div key={f} className={e.dismissed || e.kind === "replacement" ? "muted" : "error-text"}>
+              {e.flag_text?.[f] ?? quoteFlagText(f)}</div>
+          ))}
+          {e.dismissed && <div className="muted">Dismissed: {e.dismiss_reason}</div>}
+          {e.kind === "unmatched" && !e.dismissed && canEditInvoice(t, userId) && (
+            <ReasonAction label="Dismiss…" placeholder="Reason, e.g. the vendor sent it again with the right reference"
+              send={(reason) => call("p2p", `/tickets/${t.ticket_number}/emails/${e.email_id}/dismiss`,
+                { method: "POST", json: { reason } })} onSaved={onSaved} failed={failed} />
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** P3.2: a button that opens a reason box (Set aside, Dismiss, the EX decisions). P2P checks the reason again. */
+function ReasonAction({ label, placeholder = "Reason (kept in the audit trail)", send, onSaved, failed, submit }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState(null);
+  const problem = reasonProblem(reason);
+  async function go() {
+    setError(null);
+    try {
+      await send(reason.trim());
+      setOpen(false);
+      setReason("");
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    }
+  }
+  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>{label}</button>;
+  return (
+    <div className="row tight">
+      <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
+        placeholder={placeholder} aria-label={`${label.replace("…", "")} reason`} />
+      <ActionButton disabled={Boolean(problem)} onClick={go}>{submit || label.replace("…", "")}</ActionButton>
+      <button type="button" className="ghost small" onClick={() => setOpen(false)}>Cancel</button>
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
+/** P3.2 (stage 10): PO / invoice / received side by side; every difference is a red row. Finance agents only. */
+function MatchPanel({ t }) {
+  const m = t.match;
+  const latest = m.latest;
+  return (
+    <div className="card">
+      <h4>Match{" "}
+        {latest ? <span className={`pill ${latest.passed ? "ok" : "bad"}`}>{latest.passed ? "Passed" : "Failed"}</span>
+          : <span className="pill warn">Not run yet</span>}
+      </h4>
+      {m.waiting && <p className="muted small">{matchWaitingText(m.waiting)}</p>}
+      {latest && (
+        <>
+          <p className="muted small">
+            Round {latest.round} · invoice {latest.invoice_number || "–"} · {when(latest.created_at)} · total tolerance{" "}
+            {rupees(latest.tolerance_inr)}{latest.basis === "received_qty" && " · expects the quantity received"}
+          </p>
+          <table>
+            <thead><tr><th>Line</th><th>Value</th><th>PO</th><th>Invoice</th><th>Received</th></tr></thead>
+            <tbody>
+              {latest.rows.map((row) => (
+                <tr key={`${row.line_no}-${row.field}`} className={row.ok ? "" : "row-bad"}>
+                  <td>{row.line_no ?? "–"}</td>
+                  <td>{row.label}{!row.ok && <span className="error-text"> ✗</span>}</td>
+                  <td className="mono small">{matchValue(row, "po")}</td>
+                  <td className="mono small">{matchValue(row, "invoice")}</td>
+                  <td className="mono small">{matchValue(row, "received")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!latest.passed && latest.difference_text.map((line) => (
+            <div key={line} className="error-text small">{line}</div>
+          ))}
+        </>
+      )}
+      <p className="small">
+        {m.ft_ticket_number && <>Finance tracking <a href={`#/p2p-tickets/${m.ft_ticket_number}`} className="mono">
+          {m.ft_ticket_number}</a></>}
+        {m.open_exception && <> · open exception <a href={`#/p2p-tickets/${m.open_exception.ticket_number}`}
+          className="mono">{m.open_exception.ticket_number}</a> ({exceptionKindLabel(m.open_exception.kind)})</>}
+      </p>
+      {m.earlier.length > 0 && (
+        <details className="small">
+          <summary>Earlier runs ({m.earlier.length})</summary>
+          {m.earlier.map((r) => (
+            <div key={r.match_id} className="muted">
+              Round {r.round} · {when(r.created_at)} · {r.passed ? "passed" : `failed: ${r.difference_text.join("; ")}`}
+            </div>
+          ))}
+        </details>
+      )}
+    </div>
+  );
+}
+
+/** P3.2: the EX ticket. Every exception ends in a person's decision; only the RT's assigned agent acts. */
+function ExceptionPanel({ t, onSaved, failed }) {
+  const ex = t.exception;
+  const a = ex.actions;
+  const path = (action) => exceptionPath(t.ticket_number, action);
+  const post = (action, json) => call("p2p", path(action), { method: "POST", ...(json ? { json } : {}) });
+  const [returnedOn, setReturnedOn] = useState(todayIst());
+  const [returnNote, setReturnNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  async function run(action, json) {
+    setBusy(true);
+    setError(null);
+    try {
+      await post(action, json);
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const last = ex.last_match;
+  const diffs = exceptionDifferences(ex, (iso) => poDate(iso?.slice(0, 10)));
+  return (
+    <div className="card">
+      <h4>Exception · {exceptionKindLabel(ex.kind)}{" "}
+        <span className={`pill ${ex.status === "open" ? "bad" : "ok"}`}>{exceptionStatusText(ex)}</span></h4>
+      <p className="small">
+        For <a href={`#/p2p-tickets/${ex.rt_ticket_number}`} className="mono">{ex.rt_ticket_number}</a> ·{" "}
+        {ex.po_number} · finance tracking{" "}
+        <a href={`#/p2p-tickets/${ex.ft_ticket_number}`} className="mono">{ex.ft_ticket_number}</a>
+        {ex.round && ` · delivery round ${ex.round}`}
+      </p>
+      {ex.reason && <p className="small">Reason: {ex.reason}</p>}
+      {diffs.mode === "open" && (
+        <>
+          <b className="small">{diffs.heading}</b>
+          {last.difference_text.map((line) => <div key={line} className={diffs.className}>{line}</div>)}
+        </>
+      )}
+      {diffs.mode === "passed" && (
+        <>
+          <p className="small"><b>{diffs.resolvedText}</b></p>
+          <details className={diffs.className}>
+            <summary>{diffs.heading} ({(ex.runs || []).length})</summary>
+            {(ex.runs || []).map((r) => (
+              <div key={r.match_id}>Round {r.round} · {when(r.created_at)}: {r.difference_text.join("; ")}</div>
+            ))}
+          </details>
+        </>
+      )}
+      {diffs.mode === "agent" && (
+        <>
+          <b className="small muted">{diffs.heading}</b>
+          {last.difference_text.map((line) => <div key={line} className={diffs.className}>{line}</div>)}
+        </>
+      )}
+      <dl className="facts">
+        {ex.returned_on && <><dt>Returned on</dt><dd>{poDate(ex.returned_on)} · {ex.return_note}</dd></>}
+        {ex.rest_expected && <><dt>Rest</dt><dd>The vendor will send the rest</dd></>}
+        {ex.undelivered_closed_qty && (
+          <><dt>Undelivered</dt><dd>{ex.undelivered_closed_qty} closed · {ex.undelivered_reason}</dd></>)}
+        {ex.waiting_for_requester && <><dt>Requester</dt><dd>Waiting for the delivery confirmation</dd></>}
+      </dl>
+      {ex.emails.length > 0 && (
+        <details className="small" open>
+          <summary>Emails ({ex.emails.length})</summary>
+          {ex.emails.map((e) => <div key={e.created_at + e.subject} className="muted">{when(e.created_at)} · {e.subject}</div>)}
+        </details>
+      )}
+      {ex.status === "open" && !ex.is_assigned_agent && (
+        <p className="muted small">Only the finance agent assigned to {ex.rt_ticket_number} decides (reassign the RT
+          first; its FT and EX follow).</p>
+      )}
+      {a.record_return && (
+        <div className="row tight">
+          <b className="small">Returned on</b>
+          <input type="date" value={returnedOn} max={todayIst()} onChange={(e) => setReturnedOn(e.target.value)}
+            aria-label="Returned on" />
+          <input value={returnNote} onChange={(e) => setReturnNote(e.target.value)} maxLength={MAX_REASON}
+            placeholder="Note, e.g. courier picked it up" aria-label="Return note" />
+          <ActionButton disabled={busy || Boolean(reasonProblem(returnNote))}
+            onClick={() => run("return", { returned_on: returnedOn, note: returnNote.trim() })}>Record return</ActionButton>
+        </div>
+      )}
+      <div className="row tight">
+        {a.delivered && (
+          <ReasonAction label={ex.kind === "return" ? "Replacement delivered…" : "Rest delivered…"}
+            placeholder="Reason, e.g. handed over at reception" send={(reason) => post("delivered", { reason })}
+            onSaved={onSaved} failed={failed} />
+        )}
+        {a.rest_coming && (
+          <ActionButton disabled={busy} onClick={() => run("rest-coming")}>Vendor sends the rest</ActionButton>
+        )}
+        {a.close_undelivered && (
+          <ReasonAction label="Close undelivered quantity…" placeholder="Reason, e.g. vendor out of stock"
+            send={(reason) => post("close-undelivered", { reason })} onSaved={onSaved} failed={failed} />
+        )}
+        {a.email_vendor && (
+          <ActionButton disabled={busy} onClick={() => run("email-vendor")}>Email the vendor again</ActionButton>
+        )}
+        {a.resolve && (
+          <ReasonAction label="Close as resolved…" submit="Close as resolved"
+            placeholder="Reason, e.g. credit note received" send={(reason) => post("resolve", { reason })}
+            onSaved={onSaved} failed={failed} />
+        )}
+      </div>
+      {a.resolve && <p className="muted small">Close as resolved also closes {ex.rt_ticket_number}; the finance
+        tracking ticket records that the match did not pass.</p>}
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
+/** P3.2: the FT ticket (payment comes in Phase 4). */
+function FinancePanel({ t }) {
+  const f = t.finance;
+  return (
+    <div className="card">
+      <h4>Finance tracking{" "}
+        <span className={`pill ${f.ready_for_payment ? "ok" : "warn"}`}>
+          {f.ready_for_payment ? "Ready for payment" : "Waiting for the match"}</span></h4>
+      <dl className="facts">
+        <dt>Request</dt><dd><a href={`#/p2p-tickets/${f.rt_ticket_number}`} className="mono">{f.rt_ticket_number}</a>
+          {" "}· {statusLabel(f.rt_status, "staff")} · {f.po_number}</dd>
+        <dt>Invoice</dt><dd>{f.invoice_number || "–"} · {rupees(f.grand_total)} incl. GST · due{" "}
+          {f.due_date ? poDate(f.due_date) : "not known yet"}</dd>
+        <dt>Match</dt><dd>{f.match_passed ? "Passed"
+          : f.closed_by_agent_decision ? `Not passed; closed by agent decision: ${f.decision_reason}` : "Not passed yet"}</dd>
+      </dl>
+      {f.exceptions.map((e) => (
+        <div key={e.ticket_number} className="small">
+          <a href={`#/p2p-tickets/${e.ticket_number}`} className="mono">{e.ticket_number}</a> ·{" "}
+          {exceptionKindLabel(e.kind)} · {exceptionStatusText(e)}
         </div>
       ))}
     </div>
@@ -443,7 +695,13 @@ function InvoiceDetail({ t, inv, editable, onSaved, failed }) {
   return (
     <div className="panel">
       <h4>Invoice <span className={`pill ${invoiceTone(inv.status)}`}>{invoiceStatusLabel(inv.status)}</span>
-        {!inv.first && <span className="pill warn">Second invoice</span>}</h4>
+        {!inv.first && inv.flags.includes("second_invoice") && <span className="pill warn">Second invoice</span>}</h4>
+      {inv.set_aside && <p className="muted small">Set aside: {inv.set_aside_reason}</p>}
+      {inv.can_set_aside && editable && (
+        <ReasonAction label="Set aside…" placeholder="Reason, e.g. a copy of the same invoice"
+          send={(reason) => call("p2p", `${base}/set-aside`, { method: "POST", json: { reason } })}
+          onSaved={onSaved} failed={failed} />
+      )}
       <p className="muted small">
         Received {when(inv.received_at)} · due date <b>{inv.due_date ? poDate(inv.due_date) : "not known yet"}</b>
         {inv.payment_days != null && ` (${inv.payment_days} days after the invoice)`}
@@ -682,6 +940,17 @@ function SelectionBox({ t, userId, agents, onSaved, failed }) {
   }
 
   if (!s && !rfq.can_go_ahead) return null;
+  if (isPreviousRound(t)) {
+    // P3.2 small item (a): back to procurement; this box is the previous vendor's round, not a current step
+    return (
+      <div className="card muted">
+        <h4>Finalise · previous round {rfq.round} <span className="pill">Closed</span></h4>
+        <p className="small">The ticket went back to procurement after this round
+          {s?.chosen_vendor_code ? ` (vendor ${s.chosen_vendor_code})` : ""}; a new round starts when procurement finds
+          a vendor.</p>
+      </div>
+    );
+  }
   return (
     <div className="card">
       <h4>Finalise {s && <span className={`pill ${selectionTone(s.status)}`}>{selectionLabel(s.status, waitingFor)}</span>}</h4>

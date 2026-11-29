@@ -17,6 +17,10 @@ P3.1 (delivery and invoice; finance agents, changes by the ASSIGNED agent only):
   POST /tickets/{number}/invoices/{id}/fields/{field} and /invoices/{id}/lines/{line_no}/{field} (value + reason);
   POST /tickets/{number}/invoices/{id}/reviewed; GET /tickets/{number}/invoices/{id}/pdf (download only);
   POST /tickets/{number}/delivery/record (the requester's answer, recorded on their behalf with a reason).
+P3.2 (three-way match; finance agents see FT and EX tickets, changes by the RT's ASSIGNED agent only):
+  GET /tickets/{number}: "match" (RT), "exception" (EX), "finance" (FT); list ?type=finance_tracking|exception;
+  POST /tickets/{RT}/invoices/{id}/set-aside, /tickets/{RT}/emails/{id}/dismiss (reason);
+  POST /tickets/{EX}/exception/resolve | email-vendor | return | delivered | rest-coming | close-undelivered.
 Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not see answers 404.
 """
 import logging
@@ -36,8 +40,10 @@ from app.core.wiring import get_store
 from app.db import get_session
 from app.models import EmailAttachment, EmailMessage, FinanceAgent, Requisition, Ticket
 from app.supervisor import delivery as DELIVERY
+from app.supervisor import exceptions as EXC
 from app.supervisor import finalise as FIN
 from app.supervisor import invoices as INVOICES
+from app.supervisor import match as MATCH
 from app.supervisor import po_replies as PO_REPLIES
 from app.supervisor import purchase_order as PO
 from app.supervisor import quotes as QUOTES
@@ -103,7 +109,8 @@ def _with_agent_name(ticket: dict, names: dict[str, str]) -> dict:
 
 
 @router.get("")
-async def list_tickets(ticket_type: Literal["rt", "procurement"] | None = Query(default=None, alias="type"),
+async def list_tickets(ticket_type: Literal["rt", "procurement", "finance_tracking", "exception"] | None =
+                       Query(default=None, alias="type"),
                        status: Literal[T.STATUSES] | None = None,   # type: ignore[valid-type]
                        mine: bool = False, include_closed: bool = False, sourcing: bool = False,
                        number: str | None = Query(default=None),
@@ -146,6 +153,13 @@ async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
     detail["po"] = await PO.po_view(session, ticket) if _is_agent(user) else None
     # P3.1: the "Delivery and invoice" panel, finance agents only (invoices may hold bank details in the PDF)
     detail["delivery"] = await INVOICES.delivery_panel(session, ticket) if _is_agent(user) else None
+    # P3.2 (finance agents only): the Match panel of an RT, the exception of an EX, the payment view of an FT
+    agent = _is_agent(user)
+    detail["match"] = await MATCH.match_view(session, ticket) if agent and ticket.ticket_type == "rt" else None
+    detail["exception"] = (await MATCH.exception_view(session, ticket, user.user_id)
+                           if agent and ticket.ticket_type == "exception" else None)
+    detail["finance"] = (await MATCH.finance_view(session, ticket)
+                         if agent and ticket.ticket_type == "finance_tracking" else None)
     names = await agent_names(identity) if detail["assigned_agent_id"] else {}
     return _with_agent_name(detail, names)
 
@@ -156,6 +170,8 @@ async def _add_note(session, user: UserPrincipal, number: str, body: NoteBody) -
     # P1.7: procurement also writes customer notes (updates for the requester) on the RTs it sources.
     if body.note_type == "customer" and not _is_agent(user) and not sourcing:
         raise AuthError(403, "forbidden", "Only finance agents add customer notes.")
+    if body.note_type == "customer" and ticket.ticket_type in ("finance_tracking", "exception"):
+        raise PurchaseError(422, "work_notes_only", "FT and EX tickets are internal: add customer notes on the RT.")
     note = await T.add_note(session, ticket, body.note_type, body.body.strip(), author_id=str(user.user_id),
                             author_type="person")
     if sourcing and user.has_any_role(PROCUREMENT):
@@ -424,6 +440,72 @@ async def delivery_record(number: str, body: RecordBody, user: UserPrincipal = D
     """The assigned agent records the requester's answer (e.g. after a phone call), only while there is none."""
     answer = body.model_dump(exclude={"reason"})
     return await commit_or_keep(session, DELIVERY.record(session, identity, user.user_id, number, answer, body.reason))
+
+
+# ---------------------------------------------------------------- P3.2: three-way match, exceptions
+class ReasonBody(Body):
+    reason: str = Field(min_length=1, max_length=EXC.MAX_TEXT)
+
+
+class ReturnBody(Body):
+    returned_on: str = Field(min_length=10, max_length=10)            # YYYY-MM-DD
+    note: str = Field(min_length=1, max_length=EXC.MAX_TEXT)
+
+
+@router.post("/{number}/invoices/{invoice_id}/set-aside")
+async def invoice_set_aside(number: str, invoice_id: uuid.UUID, body: ReasonBody,
+                            user: UserPrincipal = Depends(agent_only),
+                            session: AsyncSession = Depends(get_session)) -> dict:
+    """A second invoice (no open exception) is set aside with a reason; the match may run now."""
+    return await commit_or_keep(session, INVOICES.set_aside(session, user.user_id, number, invoice_id, body.reason))
+
+
+@router.post("/{number}/emails/{email_id}/dismiss")
+async def invoice_email_dismiss(number: str, email_id: uuid.UUID, body: ReasonBody,
+                                user: UserPrincipal = Depends(agent_only),
+                                session: AsyncSession = Depends(get_session)) -> dict:
+    """An invoice email with a wrong PO reference is dismissed with a reason (no longer red)."""
+    return await commit_or_keep(session, INVOICES.dismiss_email(session, user.user_id, number, email_id, body.reason))
+
+
+@router.post("/{number}/exception/resolve")
+async def exception_resolve(number: str, body: ReasonBody, user: UserPrincipal = Depends(agent_only),
+                            session: AsyncSession = Depends(get_session)) -> dict:
+    """Close as resolved (assigned agent, reason): the EX and the RT close; the FT says match not passed."""
+    return await commit_or_keep(session, EXC.resolve(session, user.user_id, number, body.reason))
+
+
+@router.post("/{number}/exception/email-vendor")
+async def exception_email_vendor(number: str, user: UserPrincipal = Depends(agent_only),
+                                 session: AsyncSession = Depends(get_session),
+                                 identity: IdentityClient = Depends(get_identity)) -> dict:
+    return await commit_or_keep(session, EXC.email_vendor(session, user.user_id, number, identity))
+
+
+@router.post("/{number}/exception/return")
+async def exception_return(number: str, body: ReturnBody, user: UserPrincipal = Depends(agent_only),
+                           session: AsyncSession = Depends(get_session)) -> dict:
+    return await commit_or_keep(session, EXC.record_return(session, user.user_id, number, body.returned_on, body.note))
+
+
+@router.post("/{number}/exception/delivered")
+async def exception_delivered(number: str, body: ReasonBody, user: UserPrincipal = Depends(agent_only),
+                              session: AsyncSession = Depends(get_session)) -> dict:
+    """The replacement (return) or the rest (short) is delivered: a new confirmation round for the requester."""
+    return await commit_or_keep(session, EXC.delivered(session, user.user_id, number, body.reason))
+
+
+@router.post("/{number}/exception/rest-coming")
+async def exception_rest_coming(number: str, user: UserPrincipal = Depends(agent_only),
+                                session: AsyncSession = Depends(get_session)) -> dict:
+    return await commit_or_keep(session, EXC.rest_coming(session, user.user_id, number))
+
+
+@router.post("/{number}/exception/close-undelivered")
+async def exception_close_undelivered(number: str, body: ReasonBody, user: UserPrincipal = Depends(agent_only),
+                                      session: AsyncSession = Depends(get_session),
+                                      identity: IdentityClient = Depends(get_identity)) -> dict:
+    return await commit_or_keep(session, EXC.close_undelivered(session, user.user_id, number, body.reason, identity))
 
 
 @router.get("/{number}/attachments/{attachment_id}")

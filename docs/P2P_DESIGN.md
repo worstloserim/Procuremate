@@ -166,6 +166,18 @@ Owner decisions, 28 Nov (Batch P3.1; three-way match, exception and finance trac
 - **Pending and reminders (Q4, Q5).** The first saved invoice of the PO (complete or needs review) sets the RT to Pending, stops the PO delivery-date timers and sends the customer note above. A customer note reminder goes on days 1, 2 and 3; on day 4 the assigned agent gets one email and a work note (attention flag "delivery not confirmed"). P2P days are divided by TIME_SCALE. Nothing more is sent once an answer exists.
 - **The answer.** Only the ticket's own requester answers on My requests (not the manager or the partner): received and fine (with the received date, default today), damaged, wrong item, or short quantity (quantity received). The last three need a short description. The assigned agent can record the answer for the requester while there is none, with a reason; it is marked "recorded by <agent> on behalf of <requester>". P3.1 only records the answer with a customer note that acknowledges it; a problem answer also gives the agent one work note and one email (Q7). The ticket stays Pending until the match (P3.2).
 Stage 10. Three-way match. The bot matches PO, invoice and what the requester received: item, quantity, condition, price and GST, within tolerance, and checks for duplicate invoices. If anything differs, it raises a child exception ticket for the agent listing every difference and emails the vendor, agent in CC, asking for a corrected invoice; a damaged item is returned at once and the RT ticket stays Pending. If everything matches, the RT ticket closes with a customer note.
+Owner decisions, 28 and 29 Nov (Batch P3.2; payment, penalty, UTR, vendor rating and committed -> spent stay in Phase 4):
+- **Tickets.** Finance tracking tickets FT + 7 digits and exception tickets EX + 7 digits, each from its own database sequence, never reused. The FT ticket is a child of the RT and is opened the first time the match runs for that RT (Phase 4 will also open it at approval). An EX ticket is a child of the FT. Both get the RT's finance agent, use the same ticket tool (notes, status history, outbox events) and are internal: work notes only. Reassigning the RT moves its open FT and EX; they are not reassigned on their own, and assignment by load counts only RT tickets.
+- **When.** The match runs when the PO has an invoice that is complete (or reviewed) and the requester (or the agent) has answered the delivery question, at the later of the two, in the same transaction, with the PO row locked FOR UPDATE. An invoice in needs review waits until it is reviewed or corrected. A second invoice that is not set aside blocks the match (no double-payment path). One invoice + answer is matched once (unique index); a worker catch-up matches any answer whose trigger was missed.
+- **Rules (plain code, check tool).** Every invoice line maps to a PO line; quantity, unit price excluding GST and GST rate exactly equal to the PO line; invoice quantity equal to the quantity received; a damaged or wrong item is a difference; grand total equal to the PO total within ₹1 (MATCH_TOTAL_TOLERANCE_INR). Every difference is listed with field, PO value, invoice value and received value. Each run is stored in match_results (never deleted) with the tolerance used, the invoice and the confirmation.
+- **Passed.** The RT closes with "Your order is delivered and matched; this request is now closed.", every pending timer of the RT is cancelled, an open EX closes, and the FT stays open with the work note "Ready for payment on <due date>" (the agent gets one email, section 7).
+- **Failed.** One EX ticket lists every difference; its kind is return (damaged or wrong item), else short (less received than ordered), else mismatch. The vendor gets a fixed-template email (agent in CC) with the differences and the reference "PO… / RT…", never bank details. The RT stays Pending. Mismatch: "The vendor is correcting the invoice for RT…". Short: the vendor is asked to send the rest or a corrected invoice for the quantity received. Return: the vendor is asked to collect the item and send a replacement; the requester is told the item will be returned and replaced. While an EX is open, a later failure updates that EX and its kind follows the latest failure (for example return -> mismatch after the replacement); the earlier kind stays in the work note and the event.
+- **Corrected invoice.** While an EX is open, a new invoice for the same PO is the corrected invoice: the old one is kept as superseded and the match runs again (it may keep the vendor's invoice number; the duplicate index skips only superseded invoices, so a set-aside invoice still counts as a duplicate everywhere). Without an open EX a second invoice stays needs review as in P3.1; the agent can Set aside it with a reason. An invoice email with a wrong reference can be dismissed with a reason.
+- **Returns and confirmation rounds.** The agent records "Returned on <date>" with a note. The replacement comes as the vendor's "Delivered, invoice attached" email again (the same invoice number reuses the invoice; the duplicate rule does not block it) or the agent records it as delivered with a reason; either starts a new confirmation round (delivery_rounds; one answer per ticket and round), with the same reminders, and the requester confirms again.
+- **Short quantity.** The agent chooses: "Vendor sends the rest" (the vendor's next delivery email with the same invoice number, or the agent's "Rest delivered", starts a new round) or "Close the undelivered quantity" with a reason (the match then expects the quantity received, so a corrected invoice for it can pass; releasing the budget for the rest is Phase 4).
+- **Agent decisions (assigned agent only, nothing is accepted automatically).** Close as resolved with a reason (for example a credit note): the EX and the RT close ("Your request RT… is now closed."), every pending timer of the RT is cancelled, and the FT gets "Match not passed; closed by agent decision: <reason>. Ready for payment on <due>"; the event and the FT view carry match_passed = false for Phase 4. Also: Email the vendor again, Record return, Replacement / rest delivered, Vendor sends the rest, Close the undelivered quantity.
+- **Requester.** Plain words only on My requests, no amounts or vendor: matched and closed; the vendor is correcting the invoice; the item will be returned and replaced (then the confirm form again); the vendor is asked about the missing quantity.
+- **Events and traces.** p2p.match_passed, p2p.match_failed (with the differences), p2p.exception_raised, p2p.exception_updated, p2p.exception_resolved, p2p.return_recorded, p2p.invoice_superseded, p2p.invoice_set_aside, p2p.invoice_email_dismissed, p2p.delivery_round_started; decision traces match_result (bot) and exception_resolved (agent). No bank details, addresses or email addresses.
 Stage 11. Payment. The finance tracking ticket stays open. The bot emails the agent: the item is delivered, the ticket is closing, please pay on the due date. If delivery was late, it calculates the penalty to deduct from the payment as per the PO. The agent pays in the bank or ERP and records the payment reference (UTR).
 Stage 12. Close. With the payment recorded, the finance tracking ticket closes, the amount moves from committed to spent on the project, and the vendor's rating is updated. The RT ticket stays in the requester's history.
 When no vendor exists for the item
@@ -277,8 +289,8 @@ Damaged or wrong item
 Item returned at once; vendor asked for replacement; ticket stays Pending
 Agent
 Short or partial delivery
-Match and pay only what arrived; rest stays open
-Agent
+Exception ticket; vendor asked to send the rest or a corrected invoice for what arrived (owner decision 29 Nov, P3.2)
+Agent: vendor sends the rest (new confirmation round), or closes the undelivered quantity with a reason (match and pay only what arrived)
 Invoice does not match
 Child exception ticket for the agent; vendor asked for a corrected invoice, agent in CC
 Agent
@@ -550,9 +562,9 @@ rfqs, rfq_vendors, quotes, quote_fields (P2.2: one value per field; quote_lines 
 Order
 purchase_orders, po_lines, po_versions
 Receive
-delivery_confirmations, delivery_lines
+delivery_rounds, delivery_confirmations (one per ticket and round), delivery_lines
 Invoice and match
-invoices, invoice_lines, match_results
+invoices, invoice_lines, match_results, exceptions (one per EX ticket)
 Payment
 payments, deductions
 Tracking
@@ -649,13 +661,13 @@ Delivery date wait
 Quote validity if not stated
 15 days
 Match tolerance
-±1% or ₹500, whichever is lower
+Exact quantity, unit price and GST rate; grand total within ₹1 of the PO total (MATCH_TOTAL_TOLERANCE_INR; owner decision 28 Nov, P3.2)
 Payment reminder
 3 days before due
 Penalty for late delivery
 Set by client: company default plus optional per-vendor override (section 3); printed in PO
 Open questions for the client
-[ ] What prefixes do the finance tracking and exception tickets use? (Procurement tickets: PT, decided 24 Nov.)
+[x] What prefixes do the finance tracking and exception tickets use? FT and EX + 7 digits, each from its own sequence (owner decision 28 Nov, P3.2). (Procurement tickets: PT, decided 24 Nov.)
 [ ] Above what value does finance head approval also apply?
 [ ] Which ERP or accounting system gets the PO and invoice records?
 [ ] What penalty rate and maximum penalty go in POs?

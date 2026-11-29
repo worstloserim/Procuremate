@@ -78,6 +78,11 @@ class Settings(BaseSettings):
     delivery_reminder_every_days: int = Field(default=1, ge=1)
     delivery_confirm_wait_days: int = Field(default=3, ge=1)
     invoice_sum_tolerance_inr: Decimal = Field(default=Decimal("1"), ge=0)
+    # Three-way match (stage 10, P3.2, owner decision 28 Nov): quantity, unit price and GST must be exactly the PO's;
+    # the invoice's grand total must equal the PO total within MATCH_TOTAL_TOLERANCE_INR rupees (section 14).
+    match_total_tolerance_inr: Decimal = Field(default=Decimal("1"), ge=0)
+    # The worker's match catch-up handles at most this many tickets per tick (the rest come in the next ticks).
+    match_catch_up_batch: int = Field(default=50, ge=1)
 
     # Vendor quotes (P2.2, owner decisions 27 Nov). The model is called through Chat's POST /internal/llm/json
     # (B1), so there is one provider, one fallback chain and one token log.

@@ -21,6 +21,12 @@ async def confirmation(session, w):
                                 .execution_options(populate_existing=True))
 
 
+async def acknowledgement(session, w) -> str:
+    """The customer note that acknowledges the answer (P3.2: the match adds its own note after it)."""
+    return next(n.body for n in reversed(await notes(session, w.ticket, "customer"))
+                if n.body.startswith("Thank you. We have noted"))
+
+
 async def due_delivery_reminders(session, w):
     return (await session.scalars(select(Reminder).where(Reminder.ticket_id == w.ticket.id, Reminder.status == "due",
                                                          Reminder.kind.in_(D.KINDS)))).all()
@@ -33,7 +39,7 @@ async def test_received_and_fine_with_the_default_date(session, identity, tmp_pa
     mine = (await V.my_tickets(session, w.employee, number=w.ticket.ticket_number))[0]["delivery"]
     assert mine["awaiting_confirmation"] and mine["quantity_ordered"] == "2" and mine["unit"] == "each"
     assert set(mine) == {"awaiting_confirmation", "quantity_ordered", "unit", "answer", "answer_text",
-                         "received_date", "recorded_by_type"}                 # no amounts, no vendor
+                         "received_date", "recorded_by_type", "round", "match_state"}   # no amounts, no vendor
     done = await D.confirm(session, identity, w.employee, w.ticket.ticket_number.lower(), {"outcome": "received_ok"})
     assert done["confirmation"]["outcome"] == "received_ok"
     c = await confirmation(session, w)
@@ -42,20 +48,20 @@ async def test_received_and_fine_with_the_default_date(session, identity, tmp_pa
     assert [(str(l.quantity_received.normalize()), l.condition) for l in lines] == [("2", "ok")]
     assert c.invoice_id == (await session.scalar(select(Invoice.id).where(Invoice.po_id == w.po.id)))
     assert await due_delivery_reminders(session, w) == []                   # reminders stop
-    assert (await notes(session, w.ticket, "customer"))[-1].body == (
+    assert await acknowledgement(session, w) == (
         f"Thank you. We have noted that you received the item for {w.ticket.ticket_number} on "
         f"{today().strftime('%d %b %Y')}.")
-    assert (await ticket_of(session, w)).status == "pending"                 # P3.2 matches and closes it
+    assert (await ticket_of(session, w)).status == "closed"                  # P3.2: the invoice matches, closed
     event_ = (await events(session, "p2p.delivery_confirmed", ticket_number=w.ticket.ticket_number))[0]
     assert event_["outcome"] == "received_ok" and event_["lines"][0]["received"] == "2" and "@" not in str(event_)
     assert await mails(session, w.ticket, "delivery_problem") == []          # Q7: only problem answers email
     with pytest.raises(PurchaseError) as error:
         await D.confirm(session, identity, w.employee, w.ticket.ticket_number, {"outcome": "damaged",
                                                                                  "description": "x"})
-    assert error.value.code == "already_confirmed"
+    assert error.value.code == "ticket_closed"            # P3.2: the invoice matched, so the RT is closed
     with pytest.raises(PurchaseError) as error:                              # the agent only while no answer
         await D.record(session, identity, w.agent, w.ticket.ticket_number, {"outcome": "received_ok"}, "phone")
-    assert error.value.code == "already_confirmed"
+    assert error.value.code == "ticket_closed"            # P3.2: the invoice matched, so the RT is closed
     mine = (await V.my_tickets(session, w.employee, number=w.ticket.ticket_number))[0]["delivery"]
     assert not mine["awaiting_confirmation"] and mine["answer"] == "received_ok"
 
@@ -74,9 +80,9 @@ async def test_damaged_or_wrong_needs_a_description_and_tells_the_agent(session,
                     {"outcome": outcome, "description": "Screen cracked, box torn"})
     c = await confirmation(session, w)
     assert c.outcome == outcome and c.description == "Screen cracked, box torn"
-    assert text in (await notes(session, w.ticket, "customer"))[-1].body
-    assert "follow up with the vendor" in (await notes(session, w.ticket, "customer"))[-1].body
-    note = (await notes(session, w.ticket, "work"))[-1]
+    assert text in await acknowledgement(session, w)
+    assert "follow up with the vendor" in await acknowledgement(session, w)
+    note = next(n for n in await notes(session, w.ticket, "work") if n.body.startswith("Delivery of"))
     work = note.body
     assert "answered by the requester" in work and "Screen cracked" in work
     # P3.1 fix 3: the requester is the author (the finance view shows "Requester", never "Agent")
@@ -110,7 +116,7 @@ async def test_short_quantity_and_date_rules(session, identity, tmp_path, monkey
     [line] = (await session.scalars(select(DeliveryLine).where(DeliveryLine.confirmation_id == c.id))).all()
     assert (str(line.quantity_ordered.normalize()), str(line.quantity_received.normalize()), line.condition) == \
         ("2", "1", "short")
-    assert f"you received 1 of 2 each for {n}" in (await notes(session, w.ticket, "customer"))[-1].body
+    assert f"you received 1 of 2 each for {n}" in await acknowledgement(session, w)
 
 
 @pytest.mark.asyncio
@@ -146,15 +152,14 @@ async def test_the_assigned_agent_records_for_the_requester(session, identity, t
     requester_name = identity.people[w.employee]["full_name"]
     assert (c.recorded_by, c.recorded_by_type, c.on_behalf_of) == (str(w.agent), "agent", w.employee)
     assert (c.recorded_by_name, c.on_behalf_of_name) == (agent_name, requester_name)
-    assert (await notes(session, w.ticket, "customer"))[-1].body.endswith(
-        "This was recorded by the finance agent on your behalf.")
-    work = (await notes(session, w.ticket, "work"))[-1].body
+    assert (await acknowledgement(session, w)).endswith("This was recorded by the finance agent on your behalf.")
+    work = next(n.body for n in await notes(session, w.ticket, "work") if n.body.startswith("Delivery of"))
     assert f"recorded by {agent_name} on behalf of {requester_name}" in work
     event_ = (await events(session, "p2p.delivery_confirmed", ticket_number=n))[0]
     assert event_["by_type"] == "agent" and "98765" not in event_["reason"]   # masked in the audit event
     with pytest.raises(PurchaseError) as error:
         await D.confirm(session, identity, w.employee, n, {"outcome": "received_ok"})
-    assert error.value.code == "already_confirmed"
+    assert error.value.code == "ticket_closed"            # P3.2: the invoice matched, so the RT is closed
 
 
 @pytest.mark.asyncio

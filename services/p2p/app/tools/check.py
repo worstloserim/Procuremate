@@ -15,7 +15,9 @@ P2.3:
 P3.1:
   check_invoice() stage 9: evidence, GST rates, sums within Rs 1, PO number, invoice date, GSTIN; payment_days()
                   reads the PO terms; normalise_ref() is the form used for duplicate invoice numbers.
-Later batches add the three-way match.
+P3.2:
+  three_way_match() stage 10: PO / invoice / received, exact quantity, unit price and GST, grand total within Rs 1
+                    (MATCH_TOTAL_TOLERANCE_INR); difference_text() puts one difference in words.
 """
 import logging
 import re
@@ -557,6 +559,112 @@ def invoice_ok(header: dict[str, FieldCheck], lines: list[dict[str, FieldCheck]]
     if any(c.check != OK for c in header.values()):
         return False
     return all(c.check == OK for line in lines for c in line.values())
+
+
+# ---------------------------------------------------------------- stage 10: three-way match (P3.2)
+MATCH_LABELS = {"quantity": "Quantity", "quantity_received": "Quantity received", "unit_price": "Unit price (excl. GST)",
+                "gst_percent": "GST %", "grand_total": "Grand total (incl. GST)", "condition": "Condition",
+                "line_missing": "Line missing on the invoice", "line_not_on_po": "Invoice line not on the PO"}
+MONEY_FIELDS = ("unit_price", "grand_total")
+BAD_CONDITIONS = ("damaged", "wrong_item")
+
+
+def _text(value) -> str | None:
+    if value is None:
+        return None
+    return plain(value.normalize()) if isinstance(value, Decimal) and value == value.to_integral() else (
+        plain(value) if isinstance(value, Decimal) else str(value))
+
+
+def _diff(line_no, field, po=None, invoice=None, received=None) -> dict:
+    return {"line_no": line_no, "field": field, "po": _text(po), "invoice": _text(invoice),
+            "received": _text(received)}
+
+
+def expected_total(po_lines: list, received: dict[int, Decimal], basis: str) -> Decimal:
+    """The grand total the invoice must show: the PO total, or (basis received_qty, after the agent closed the
+    undelivered quantity) unit price x quantity received x (1 + GST) per line."""
+    total = Decimal("0")
+    for line in po_lines:
+        if basis == "received_qty":
+            amount = _money(line.unit_price * received.get(line.line_no, Decimal("0")))
+            total += amount + _money(amount * line.gst_percent / 100)
+        else:
+            total += line.total_incl_gst
+    return _money(total)
+
+
+def three_way_match(po_lines: list, invoice_lines: list, delivery_lines: list, *, grand_total: Decimal | None,
+                    tolerance: Decimal, basis: str = "po_qty") -> tuple[bool, list[dict]]:
+    """PO / invoice / received (owner decisions 28 Nov). Every invoice line maps to a PO line (by line number);
+    quantity, unit price excl. GST and GST % must be EXACTLY the PO line's; the invoice quantity must equal the
+    quantity received; a damaged or wrong item is a difference; the grand total must equal the PO total within
+    `tolerance` rupees. basis received_qty: the expected quantity is the quantity received (the agent closed the
+    undelivered rest). Returns (passed, differences); every difference names field, PO, invoice and received."""
+    diffs: list[dict] = []
+    by_no = {l.line_no: l for l in invoice_lines}
+    got = {d.line_no: d for d in delivery_lines}
+    received = {n: d.quantity_received for n, d in got.items()}
+    for line in po_lines:
+        inv = by_no.get(line.line_no)
+        recv = got.get(line.line_no)
+        recv_qty = recv.quantity_received if recv else None
+        if inv is None:
+            diffs.append(_diff(line.line_no, "line_missing", po=line.quantity, received=recv_qty))
+            continue
+        expected_qty = recv_qty if basis == "received_qty" and recv_qty is not None else line.quantity
+        if inv.quantity is None or inv.quantity != expected_qty:
+            diffs.append(_diff(line.line_no, "quantity", po=line.quantity, invoice=inv.quantity, received=recv_qty))
+        if recv_qty is not None and inv.quantity is not None and inv.quantity != recv_qty and \
+                inv.quantity == expected_qty:
+            diffs.append(_diff(line.line_no, "quantity_received", po=line.quantity, invoice=inv.quantity,
+                               received=recv_qty))
+        if inv.unit_price is None or inv.unit_price != line.unit_price:
+            diffs.append(_diff(line.line_no, "unit_price", po=line.unit_price, invoice=inv.unit_price))
+        if inv.gst_percent is None or inv.gst_percent != line.gst_percent:
+            diffs.append(_diff(line.line_no, "gst_percent", po=line.gst_percent, invoice=inv.gst_percent))
+        if recv is not None and recv.condition in BAD_CONDITIONS:
+            diffs.append(_diff(line.line_no, "condition", po="ok", received=recv.condition))
+    po_numbers = {l.line_no for l in po_lines}
+    for inv in invoice_lines:
+        if inv.line_no not in po_numbers:
+            diffs.append(_diff(inv.line_no, "line_not_on_po", invoice=inv.quantity))
+    want = expected_total(po_lines, received, basis)
+    if grand_total is None or abs(grand_total - want) > tolerance:
+        diffs.append(_diff(None, "grand_total", po=want, invoice=grand_total))
+    return not diffs, diffs
+
+
+def difference_text(d: dict, basis: str = "po_qty") -> str:
+    """One difference in words, for notes, the vendor email and the Match panel: 'Line 1 unit price (excl. GST):
+    PO ₹88,001, invoice ₹75,000'. basis received_qty (after "Close undelivered quantity") names what is EXPECTED:
+    'Line 1 quantity: expected 1 (PO 2, 1 closed), invoice 2, received 1' and 'Grand total (incl. GST): expected
+    ₹1,12,000 (for the quantity received), invoice ₹2,24,000'. Works on stored rows as they are."""
+    label = MATCH_LABELS.get(d["field"], d["field"])
+    where = f"Line {d['line_no']} {label[0].lower() + label[1:]}" if d.get("line_no") else label
+    money = d["field"] in MONEY_FIELDS
+    if basis == "received_qty" and d["field"] == "quantity" and d.get("received") is not None and d.get("po"):
+        closed = _text(Decimal(d["po"]) - Decimal(d["received"]))
+        text = f"{where}: expected {d['received']} (PO {d['po']}, {closed} closed)"
+        if d.get("invoice") is not None:
+            text += f", invoice {d['invoice']}"
+        return text + f", received {d['received']}"
+    if basis == "received_qty" and d["field"] == "grand_total" and d.get("po") is not None:
+        text = f"{where}: expected {inr(Decimal(d['po']))} (for the quantity received)"
+        return text + (f", invoice {inr(Decimal(d['invoice']))}" if d.get("invoice") is not None else "")
+    parts = []
+    for key, name in (("po", "PO"), ("invoice", "invoice"), ("received", "received")):
+        value = d.get(key)
+        if value is None:
+            continue
+        if money:
+            value = inr(Decimal(value))
+        elif d["field"] == "gst_percent":
+            value = f"{value}%"
+        elif d["field"] == "condition":
+            value = value.replace("_", " ")
+        parts.append(f"{name} {value}")
+    return f"{where}: " + (", ".join(parts) if parts else "missing")
 
 
 # ---------------------------------------------------------------- money text

@@ -39,8 +39,11 @@ async def run_due_timers(settings: Settings) -> int:
     --check-health stays light (no database engine)."""
     from app.db import SessionLocal
     from app.supervisor.approval import run_due
+    from app.supervisor.match import catch_up
     async with SessionLocal() as session:
-        return await run_due(session, settings=settings)
+        due = await run_due(session, settings=settings)
+    async with SessionLocal() as session:     # P3.2: a three-way match whose trigger was missed runs now
+        return due + await catch_up(session, settings=settings)
 
 
 async def run_once(settings: Settings) -> int:

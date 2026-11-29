@@ -1,7 +1,7 @@
 """P2P tables. Schema is created by the raw-SQL migrations (p0001 foundation, p0002 and p0003 master data,
 p0004 requests and tickets, p0005 partner approval, reminders and email messages, p0006 sourcing, p0007 RFQ,
 p0008 vendor quotes, p0009 finalise, p0010 purchase orders, p0011 PO replies and fresh RFQs, p0012 delivery and
-invoice)."""
+invoice, p0013 three-way match, FT and EX tickets, confirmation rounds)."""
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -230,7 +230,7 @@ class Ticket(Base):
 
     id: Mapped[uuid.UUID] = _uuid_pk()
     ticket_number: Mapped[str] = mapped_column(Text, unique=True)
-    ticket_type: Mapped[str] = mapped_column(Text)                    # rt | procurement
+    ticket_type: Mapped[str] = mapped_column(Text)                    # rt | procurement | finance_tracking | exception
     requisition_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("requisitions.id"))
     requester_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
     status: Mapped[str] = mapped_column(Text)
@@ -381,6 +381,10 @@ class EmailMessage(Base):
     flags: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
     created_at: Mapped[datetime] = _now()
     sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    # P3.2 (p0013): the agent dismissed an invoice email with a wrong reference, with a reason
+    dismissed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    dismissed_by: Mapped[str | None] = mapped_column(Text)
+    dismiss_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class EmailAttachment(Base):
@@ -632,6 +636,11 @@ class Invoice(Base):
     review_note: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _now()
     updated_at: Mapped[datetime] = _now()
+    # P3.2 (p0013): status superseded (a corrected invoice replaced it) | set_aside (agent, with a reason)
+    superseded_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"))
+    set_aside_by: Mapped[str | None] = mapped_column(Text)
+    set_aside_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    set_aside_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class InvoiceLine(Base):
@@ -647,11 +656,12 @@ class InvoiceLine(Base):
 
 
 class DeliveryConfirmation(Base):
-    """The requester's answer (one per ticket), or the agent's record of it on their behalf (with a reason)."""
+    """The requester's answer (one per ticket and round, P3.2), or the agent's record of it on their behalf."""
     __tablename__ = "delivery_confirmations"
 
     id: Mapped[uuid.UUID] = _uuid_pk()
-    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"), unique=True)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    round: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
     invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"))
     outcome: Mapped[str] = mapped_column(Text)        # received_ok | damaged | wrong_item | short_quantity
@@ -675,3 +685,66 @@ class DeliveryLine(Base):
     quantity_ordered: Mapped[Decimal] = mapped_column(Numeric(12, 3))
     quantity_received: Mapped[Decimal] = mapped_column(Numeric(12, 3))
     condition: Mapped[str] = mapped_column(Text)      # ok | damaged | wrong_item | short
+
+
+# ---------------------------------------------------------------- three-way match (stage 10; p0013, P3.2)
+class DeliveryRound(Base):
+    """A confirmation round: 1 = the first invoice; n+1 = a replacement or the rest of a short delivery."""
+    __tablename__ = "delivery_rounds"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    round: Mapped[int] = mapped_column(Integer)
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    invoice_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"))
+    started_by: Mapped[str] = mapped_column(Text)              # vendor_email | agent
+    started_by_user: Mapped[str | None] = mapped_column(Text)
+    email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("email_messages.id"))
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+
+
+class MatchResult(Base):
+    """One run of the three-way match (never deleted). differences: [{line_no, field, po, invoice, received}]."""
+    __tablename__ = "match_results"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    invoice_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("invoices.id"))
+    confirmation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("delivery_confirmations.id"))
+    round: Mapped[int] = mapped_column(Integer)
+    passed: Mapped[bool] = mapped_column(Boolean)
+    differences: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'"))
+    tolerance_inr: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    basis: Mapped[str] = mapped_column(Text)                    # po_qty | received_qty
+    trigger: Mapped[str] = mapped_column(Text)
+    ex_ticket_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    created_at: Mapped[datetime] = _now()
+
+
+class ExceptionCase(Base):
+    """One EX ticket: kind mismatch | short | return, status open | resolved (match_passed | agent_resolved)."""
+    __tablename__ = "exceptions"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    ex_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"), unique=True)
+    ft_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    rt_ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("tickets.id"))
+    po_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("purchase_orders.id"))
+    kind: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default=text("'open'"))
+    first_match_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("match_results.id"))
+    last_match_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("match_results.id"))
+    vendor_emailed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    returned_on: Mapped[date | None] = mapped_column(Date)
+    return_note: Mapped[str | None] = mapped_column(Text)
+    rest_expected: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    undelivered_closed_qty: Mapped[Decimal | None] = mapped_column(Numeric(12, 3))
+    undelivered_reason: Mapped[str | None] = mapped_column(Text)
+    resolution: Mapped[str | None] = mapped_column(Text)
+    resolved_by: Mapped[str | None] = mapped_column(Text)
+    resolved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()

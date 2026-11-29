@@ -152,6 +152,16 @@ P2P_DELIVERY = _metric(Counter, "ff_p2p_delivery_events_total",
 _DELIVERY_LOG_EVENTS = {"delivery_confirmation_requested": "requested", "delivery_reminder_sent": "reminder",
                         "delivery_agent_alerted": "agent_alert"}
 _DELIVERY_OUTCOMES = ("received_ok", "damaged", "wrong_item", "short_quantity")
+P2P_MATCH = _metric(Counter, "ff_p2p_match_events_total",
+                    "Three-way match events: passed, failed, exception_raised, exception_updated, exception_resolved, "
+                    "return_recorded, round_started, invoice_superseded, invoice_reused, invoice_set_aside, "
+                    "email_dismissed, vendor_emailed (P3.2)", ["event"])
+_MATCH_LOG_EVENTS = {"match_passed": "passed", "match_failed": "failed", "exception_raised": "exception_raised",
+                     "exception_updated": "exception_updated", "exception_resolved": "exception_resolved",
+                     "return_recorded": "return_recorded", "delivery_round_started": "round_started",
+                     "invoice_superseded": "invoice_superseded", "invoice_reused": "invoice_reused",
+                     "invoice_set_aside": "invoice_set_aside", "invoice_email_dismissed": "email_dismissed",
+                     "exception_vendor_emailed": "vendor_emailed"}
 
 
 _ESCALATION_EVENTS = {"escalation_offered": "offered", "escalation_confirmed": "confirmed",
@@ -223,6 +233,8 @@ def _record_metrics(record: logging.LogRecord) -> None:
             P2P_INVOICES.labels("second_invoice").inc()
     elif event in _DELIVERY_LOG_EVENTS:
         P2P_DELIVERY.labels(_DELIVERY_LOG_EVENTS[event]).inc()
+    elif event in _MATCH_LOG_EVENTS:
+        P2P_MATCH.labels(_MATCH_LOG_EVENTS[event]).inc()
     elif event == "delivery_confirmed":
         outcome = str(get("outcome") or "?")
         P2P_DELIVERY.labels(outcome if outcome in _DELIVERY_OUTCOMES else "other").inc()
@@ -294,7 +306,7 @@ def _start_at_zero() -> None:
     ESCALATIONS.labels("delivered", "-")
     for event in ("created", "claimed", "renewed", "released", "lease_expired", "replied", "cancelled"):
         HANDOFF_EVENTS.labels(event)
-    for ticket_type in ("rt", "procurement"):
+    for ticket_type in ("rt", "procurement", "finance_tracking", "exception"):
         P2P_TICKETS.labels(ticket_type)
     for reason in ("no_reporting_partner", "project_not_found", "project_closed", "project_owner_not_partner",
                    "task_not_found", "task_closed", "budget_short"):
@@ -315,6 +327,8 @@ def _start_at_zero() -> None:
         P2P_INVOICES.labels(event)
     for event in (*_DELIVERY_LOG_EVENTS.values(), *_DELIVERY_OUTCOMES, "recorded_by_agent"):
         P2P_DELIVERY.labels(event)
+    for event in _MATCH_LOG_EVENTS.values():
+        P2P_MATCH.labels(event)
 
 
 def install_logging_extras() -> None:

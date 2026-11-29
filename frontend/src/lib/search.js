@@ -1,10 +1,13 @@
 // U1: the ticket search. Same rule as P2P's views.normalise_number(), so the page and the server agree.
 // "RT0002534", "rt2534", "2534" -> "RT0002534"; "pt12" -> "PT0000012"; anything else -> null.
+// P3.2: FT and EX numbers too, and a pasted link ("http://…/#/p2p-tickets/RT0002534") counts as its last part.
 
-const NUMBER_RE = /^\s*(RT|PT)?\s*0*(\d{1,7})\s*$/i;
+const NUMBER_RE = /^\s*(RT|PT|FT|EX)?\s*0*(\d{1,7})\s*$/i;
 
 export function ticketNumber(text) {
-  const match = NUMBER_RE.exec(text ?? "");
+  let value = (text ?? "").trim().split("?")[0].replace(/\/+$/, "");
+  if (value.includes("/")) value = value.slice(value.lastIndexOf("/") + 1);
+  const match = NUMBER_RE.exec(value);
   if (!match) return null;
   return `${(match[1] || "RT").toUpperCase()}${match[2].padStart(7, "0")}`;
 }

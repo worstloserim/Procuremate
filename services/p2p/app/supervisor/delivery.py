@@ -13,7 +13,11 @@ sections 6, 7, 12, 13; Batch P3.1, owner decisions 28 Nov). Plain rules, no AI.
   record()       the ASSIGNED agent records the answer for the requester, with a reason ("confirmed by phone"); it
                  is marked "recorded by <agent> on behalf of <requester>". Only while there is no answer yet.
 P3.1 only records the answer, with a customer note that acknowledges it (Q7: a problem answer also gives the agent
-one work note and one email). Return, replacement and the three-way match come in P3.2.
+one work note and one email).
+P3.2: confirmation ROUNDS (delivery_rounds). Round 1 starts with the first invoice; a replacement (return) or the
+rest of a short delivery starts round n+1 (start(round_no=...)), with the same reminders. Each round has at most one
+answer (UNIQUE ticket_id + round); nothing is deleted. Every answer runs the three-way match (match.maybe_run) in the
+same transaction, with the PO row locked.
 Lock order: purchase order -> ticket (as in invoices.py). Nothing here commits.
 """
 import logging
@@ -27,8 +31,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clients.identity import IdentityClient
 from app.events.publisher import publish
 from app.masterdata import fields as F
-from app.models import (DeliveryConfirmation, DeliveryLine, Invoice, PoLine, PurchaseOrder, Reminder, Ticket)
-from app.settings import Settings
+from app.models import (DeliveryConfirmation, DeliveryLine, DeliveryRound, Invoice, PoLine, PurchaseOrder, Reminder,
+                        Ticket)
+from app.settings import Settings, get_settings
 from app.tools import mail as MAIL
 from app.tools import ticket as T
 from app.tools.errors import PurchaseError
@@ -58,15 +63,25 @@ def qty(d: Decimal) -> str:
 
 # ---------------------------------------------------------------- start (the first invoice was saved)
 async def start(session: AsyncSession, ticket: Ticket, po: PurchaseOrder, invoice: Invoice, now: datetime,
-                settings: Settings) -> int:
-    """Returns how many reminders were added. The ticket and the PO are locked by the caller."""
+                settings: Settings, *, round_no: int = 1, started_by: str = "vendor_email",
+                by_user: str | None = None, reason: str | None = None, email_id: uuid.UUID | None = None,
+                note: str = CONFIRM_NOTE) -> int:
+    """Returns how many reminders were added. The ticket and the PO are locked by the caller.
+    P3.2: round_no > 1 is a new confirmation round (replacement, or the rest of a short delivery)."""
     from app.supervisor import approval as A
     from app.supervisor import po_replies as PO_REPLIES
+    session.add(DeliveryRound(ticket_id=ticket.id, round=round_no, po_id=po.id, invoice_id=invoice.id,
+                              started_by=started_by, started_by_user=by_user, email_id=email_id, reason=reason))
     stopped = await PO_REPLIES._stop_timers(session, po, now)      # the vendor has delivered: no date reminders
     await T.set_status(session, ticket, "pending", by=T.BOT, by_type="bot", reason="vendor confirmed delivery",
                        on_behalf_of=ticket.requester_id)
-    await T.add_note(session, ticket, "customer", CONFIRM_NOTE, author_id=T.BOT, author_type="bot",
+    await T.add_note(session, ticket, "customer", note, author_id=T.BOT, author_type="bot",
                      on_behalf_of=ticket.requester_id)
+    if round_no > 1:
+        publish(session, "p2p.delivery_round_started", ticket_number=ticket.ticket_number, po_number=po.po_number,
+                round=round_no, started_by=started_by, by=by_user or T.BOT,
+                reason=F.mask_text(reason) if reason else None, invoice_id=str(invoice.id))
+        log.info("delivery_round_started", extra={"ticket": ticket.ticket_number, "round": round_no})
     one_day = A.day_length(settings)
     every, wait = settings.delivery_reminder_every_days, settings.delivery_confirm_wait_days
     count = max(wait // every, 1)
@@ -78,7 +93,7 @@ async def start(session: AsyncSession, ticket: Ticket, po: PurchaseOrder, invoic
                          seq=1, due_at=alert_at))
     publish(session, "p2p.delivery_confirmation_requested", ticket_number=ticket.ticket_number,
             po_number=po.po_number, invoice_id=str(invoice.id), reminders=count, agent_alert_at=alert_at.isoformat(),
-            cancelled_po_timers=stopped)
+            cancelled_po_timers=stopped, round=round_no)
     log.info("delivery_confirmation_requested", extra={"ticket": ticket.ticket_number, "reminders": count})
     return count
 
@@ -90,8 +105,18 @@ def reminder_note(ticket: Ticket, last: bool) -> str:
     return text + (" If we do not hear from you, the finance agent will contact you." if last else "")
 
 
+async def current_round(session: AsyncSession, ticket_id: uuid.UUID) -> DeliveryRound | None:
+    return await session.scalar(select(DeliveryRound).where(DeliveryRound.ticket_id == ticket_id)
+                                .order_by(DeliveryRound.round.desc()).limit(1))
+
+
 async def _confirmation(session: AsyncSession, ticket_id: uuid.UUID) -> DeliveryConfirmation | None:
-    return await session.scalar(select(DeliveryConfirmation).where(DeliveryConfirmation.ticket_id == ticket_id))
+    """The answer of the CURRENT round (P3.2), or None while the requester has not answered it."""
+    rnd = await current_round(session, ticket_id)
+    if rnd is None:
+        return None
+    return await session.scalar(select(DeliveryConfirmation).where(DeliveryConfirmation.ticket_id == ticket_id,
+                                                                   DeliveryConfirmation.round == rnd.round))
 
 
 async def run_one(session: AsyncSession, reminder_id: int, now: datetime, settings: Settings,
@@ -209,9 +234,8 @@ async def _record(session: AsyncSession, identity: IdentityClient, ticket: Ticke
                                   .execution_options(populate_existing=True))
     ticket = await session.scalar(select(Ticket).where(Ticket.id == ticket.id).with_for_update()
                                   .execution_options(populate_existing=True))
-    first = await session.scalar(select(Invoice).where(Invoice.po_id == po.id, Invoice.starts_confirmation.is_(True))
-                                 ) if po is not None else None
-    if first is None:
+    rnd = await current_round(session, ticket.id) if po is not None else None
+    if rnd is None:
         raise PurchaseError(409, "not_awaiting_delivery",
                             f"{ticket.ticket_number} is not waiting for a delivery confirmation.")
     if ticket.status in T.CLOSED:
@@ -229,7 +253,8 @@ async def _record(session: AsyncSession, identity: IdentityClient, ticket: Ticke
         requester = await identity.hierarchy(ticket.requester_id)
         by_name = (agent_person or {}).get("full_name")
         requester_name = (requester or {}).get("full_name")
-    conf = DeliveryConfirmation(ticket_id=ticket.id, po_id=po.id, invoice_id=first.id, outcome=outcome,
+    conf = DeliveryConfirmation(ticket_id=ticket.id, round=rnd.round, po_id=po.id, invoice_id=rnd.invoice_id,
+                                outcome=outcome,
                                 received_date=received_date, description=description, recorded_by=str(by),
                                 recorded_by_type=by_type, recorded_by_name=by_name, on_behalf_of=ticket.requester_id,
                                 on_behalf_of_name=requester_name, reason=reason)
@@ -252,6 +277,8 @@ async def _record(session: AsyncSession, identity: IdentityClient, ticket: Ticke
     who = (f"recorded by {by_name or 'the finance agent'} on behalf of {requester_name or 'the requester'}"
            if by_agent else "answered by the requester")
     work = f"Delivery of {po.po_number}: {OUTCOME_TEXT[outcome]} ({who}), received on {day(received_date)}."
+    if rnd.round > 1:
+        work = f"Round {rnd.round}. " + work
     if outcome == "short_quantity":
         work += f" Received {qty(received)} of {qty(ordered)} {lines[0].unit}."
     if description:
@@ -271,11 +298,16 @@ async def _record(session: AsyncSession, identity: IdentityClient, ticket: Ticke
             lines=[{"line_no": r.line_no, "ordered": qty(r.quantity_ordered), "received": qty(r.quantity_received),
                     "condition": r.condition} for r in line_rows],
             by=str(by), by_type=by_type, on_behalf_of=str(ticket.requester_id), has_description=bool(description),
-            reason=F.mask_text(reason) if reason else None, cancelled_reminders=stopped.rowcount or 0)
+            reason=F.mask_text(reason) if reason else None, cancelled_reminders=stopped.rowcount or 0,
+            round=rnd.round)
     log.info("delivery_confirmed", extra={"ticket": ticket.ticket_number, "outcome": outcome, "by_type": by_type})
     await session.flush()
+    from app.supervisor import match as MATCH      # P3.2: the answer may complete the three-way match
+    result = await MATCH.maybe_run(session, ticket, po, trigger="confirmation", settings=get_settings(),
+                                   identity=identity, now=now)
     return {"action": "recorded", "ticket_number": ticket.ticket_number,
-            "confirmation": confirmation_view(conf, line_rows)}
+            "confirmation": confirmation_view(conf, line_rows),
+            "match": {"passed": result.passed, "round": result.round} if result else None}
 
 
 async def confirm(session: AsyncSession, identity: IdentityClient, user_id: uuid.UUID, number: str, body: dict,
@@ -310,7 +342,8 @@ async def record(session: AsyncSession, identity: IdentityClient, agent_id: uuid
 def confirmation_view(c: DeliveryConfirmation | None, lines: list[DeliveryLine]) -> dict | None:
     if c is None:
         return None
-    return {"outcome": c.outcome, "outcome_text": OUTCOME_TEXT[c.outcome], "received_date": c.received_date.isoformat(),
+    return {"round": c.round, "outcome": c.outcome, "outcome_text": OUTCOME_TEXT[c.outcome],
+            "received_date": c.received_date.isoformat(),
             "description": c.description, "recorded_by_type": c.recorded_by_type,
             "recorded_by_name": c.recorded_by_name, "on_behalf_of_name": c.on_behalf_of_name, "reason": c.reason,
             "created_at": c.created_at.isoformat() if c.created_at else None,
@@ -318,50 +351,86 @@ def confirmation_view(c: DeliveryConfirmation | None, lines: list[DeliveryLine])
                        "quantity_received": qty(r.quantity_received), "condition": r.condition} for r in lines]}
 
 
-async def confirmation_for(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
-    c = await _confirmation(session, ticket_id)
-    if c is None:
-        return None
+async def _lines_view(session: AsyncSession, c: DeliveryConfirmation) -> dict:
     lines = (await session.scalars(select(DeliveryLine).where(DeliveryLine.confirmation_id == c.id)
                                    .order_by(DeliveryLine.line_no))).all()
     return confirmation_view(c, list(lines))
 
 
+async def confirmation_for(session: AsyncSession, ticket_id: uuid.UUID) -> dict | None:
+    """The answer of the current round (P3.2)."""
+    c = await _confirmation(session, ticket_id)
+    return await _lines_view(session, c) if c is not None else None
+
+
+async def earlier_confirmations(session: AsyncSession, ticket_id: uuid.UUID) -> list[dict]:
+    """Answers of earlier rounds (a damaged item before its replacement), oldest first."""
+    rnd = await current_round(session, ticket_id)
+    if rnd is None or rnd.round == 1:
+        return []
+    rows = (await session.scalars(select(DeliveryConfirmation).where(DeliveryConfirmation.ticket_id == ticket_id,
+                                                                     DeliveryConfirmation.round < rnd.round)
+                                  .order_by(DeliveryConfirmation.round))).all()
+    return [await _lines_view(session, c) for c in rows]
+
+
+def _latest_by_ticket(rows) -> dict:
+    out = {}
+    for row in rows:
+        if row.ticket_id not in out or row.round > out[row.ticket_id].round:
+            out[row.ticket_id] = row
+    return out
+
+
 async def requester_views(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.UUID, dict]:
-    """My requests: what the requester needs to answer, in 3 batched queries. No amounts, no vendor."""
+    """My requests: what the requester needs to answer, in batched queries. No amounts, no vendor.
+    P3.2: per round, plus match_state in plain words (matched_closed | closed | vendor_correcting | short_waiting |
+    return_replace)."""
+    from app.supervisor import match as MATCH
     ids = [t.id for t in tickets]
     if not ids:
         return {}
-    started = dict((await session.execute(select(Invoice.ticket_id, Invoice.po_id).where(
-        Invoice.ticket_id.in_(ids), Invoice.starts_confirmation.is_(True)))).all())
-    if not started:
+    rounds = _latest_by_ticket((await session.scalars(select(DeliveryRound).where(
+        DeliveryRound.ticket_id.in_(ids)))).all())
+    if not rounds:
         return {}
+    po_ids = list({r.po_id for r in rounds.values()})
     lines = {po_id: (q, unit) for po_id, q, unit in (await session.execute(
-        select(PoLine.po_id, PoLine.quantity, PoLine.unit).where(PoLine.po_id.in_(list(started.values())),
+        select(PoLine.po_id, PoLine.quantity, PoLine.unit).where(PoLine.po_id.in_(po_ids),
                                                                 PoLine.line_no == 1))).all()}
-    answers = {c.ticket_id: c for c in (await session.scalars(select(DeliveryConfirmation).where(
-        DeliveryConfirmation.ticket_id.in_(list(started))))).all()}
+    answers = {(c.ticket_id, c.round): c for c in (await session.scalars(select(DeliveryConfirmation).where(
+        DeliveryConfirmation.ticket_id.in_(list(rounds))))).all()}
+    states = await MATCH.requester_state(session, [t for t in tickets if t.id in rounds])
     status = {t.id: t.status for t in tickets}
     out = {}
-    for ticket_id, po_id in started.items():
-        q, unit = lines.get(po_id, (None, None))
-        c = answers.get(ticket_id)
+    for ticket_id, rnd in rounds.items():
+        q, unit = lines.get(rnd.po_id, (None, None))
+        c = answers.get((ticket_id, rnd.round))
         out[ticket_id] = {"awaiting_confirmation": c is None and status[ticket_id] not in T.CLOSED,
                           "quantity_ordered": qty(q) if q is not None else None, "unit": unit,
                           "answer": c.outcome if c else None, "answer_text": OUTCOME_TEXT[c.outcome] if c else None,
                           "received_date": c.received_date.isoformat() if c else None,
-                          "recorded_by_type": c.recorded_by_type if c else None}
+                          "recorded_by_type": c.recorded_by_type if c else None,
+                          "round": rnd.round, "match_state": states.get(ticket_id)}
     return out
 
 
 async def unconfirmed_after_alert(session: AsyncSession, ids: list[uuid.UUID]) -> set[uuid.UUID]:
-    """Attention flag delivery_unconfirmed: the day-4 agent email went and there is still no answer."""
+    """Attention flag delivery_unconfirmed: the day-4 agent email of the CURRENT round went and there is still no
+    answer to that round."""
     if not ids:
         return set()
-    alerted = set((await session.execute(select(Reminder.ticket_id).where(
-        Reminder.ticket_id.in_(ids), Reminder.kind == "delivery_agent_alert", Reminder.status == "done"))).scalars())
+    rounds = _latest_by_ticket((await session.scalars(select(DeliveryRound).where(
+        DeliveryRound.ticket_id.in_(ids)))).all())
+    alerted = set()
+    for ticket_id, created in (await session.execute(select(Reminder.ticket_id, Reminder.created_at).where(
+            Reminder.ticket_id.in_(ids), Reminder.kind == "delivery_agent_alert", Reminder.status == "done"))).all():
+        rnd = rounds.get(ticket_id)
+        if rnd is None or created >= rnd.created_at:
+            alerted.add(ticket_id)
     if not alerted:
         return set()
-    answered = set((await session.execute(select(DeliveryConfirmation.ticket_id).where(
-        DeliveryConfirmation.ticket_id.in_(list(alerted))))).scalars())
+    answered = {c.ticket_id for c in (await session.scalars(select(DeliveryConfirmation).where(
+        DeliveryConfirmation.ticket_id.in_(list(alerted))))).all()
+                if rounds.get(c.ticket_id) is None or c.round == rounds[c.ticket_id].round}
     return alerted - answered

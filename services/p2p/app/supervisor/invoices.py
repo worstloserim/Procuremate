@@ -85,6 +85,8 @@ FLAG_TEXT = {
     "unknown_reference": "the reference does not name a ticket; not attached to any PO",
     "duplicate_invoice": "duplicate invoice: this vendor already sent this invoice number; it was not saved again",
     "ticket_closed": "the ticket was closed before the invoice was read",
+    "replacement_delivery": "the vendor delivered again with the same invoice number (replacement or the rest of the "
+                            "order); a new delivery confirmation round started",
 }
 FIELD_COLUMNS = {"invoice_number": "invoice_number", "invoice_date": "invoice_date", "vendor_gstin": "vendor_gstin",
                  "po_number": "po_number_on_invoice", "delivered_date": "delivered_date",
@@ -411,34 +413,68 @@ async def run_one(session: AsyncSession, reminder_id: int, now: datetime, settin
                               .execution_options(populate_existing=True))
     ticket = await session.scalar(select(Ticket).where(Ticket.id == ticket.id).with_for_update()
                                   .execution_options(populate_existing=True))
+    from app.supervisor import match as MATCH
+    ex = await MATCH.open_exception(session, ticket.id, lock=True)       # P3.2: an open EX changes the rules
+    current = await MATCH.current_invoice(session, po.id) if ex is not None else None
+    # A replacement (return) or the rest of a short delivery comes with a new delivery round.
+    new_round = ex is not None and (ex.kind == "return" or (ex.kind == "short" and ex.rest_expected))
     norm = CHECK.normalise_ref(header.get("invoice_number"))
     if norm:
+        # the live invoice with this number first; a superseded one only when there is no other
         original = await session.scalar(select(Invoice).where(Invoice.vendor_id == po.vendor_id,
-                                                              Invoice.invoice_number_norm == norm))
-        if original is not None:
+                                                              Invoice.invoice_number_norm == norm)
+                                        .order_by((Invoice.status == "superseded").asc(),
+                                                  Invoice.created_at.desc()).limit(1))
+        if current is not None and original is not None and original.id == current.id and new_round:
+            # Owner, 28 Nov: the same invoice is REUSED when its number is the same; the duplicate rule must not
+            # block a replacement round.
+            return await _replacement(session, identity, reminder, email, ticket, po, vendor, current, ex, flags,
+                                      now, settings)
+        # While an EX is open, an invoice for THIS PO (same number or not) is the corrected invoice; anywhere else
+        # the same vendor number is a duplicate (P3.1 rule; a set-aside invoice still counts, owner 29 Nov).
+        if original is not None and not (current is not None and original.po_id == po.id
+                                         and original.status in ("complete", "needs_review", "superseded")
+                                         and not (original.flags or {}).get("second_invoice")):
             return await _duplicate(session, identity, reminder, email, ticket, po, vendor, header, original, flags,
                                     now)
-    second = await session.scalar(select(Invoice.id).where(Invoice.po_id == po.id).limit(1)) is not None
+    corrected = ex is not None and current is not None
+    second = not corrected and await session.scalar(select(Invoice.id).where(Invoice.po_id == po.id)
+                                                    .limit(1)) is not None
     if second:
         flags["second_invoice"] = True
     invoice = _new_invoice(po, ticket, email, header, lines, checks, line_checks, flags, result.model, settings,
-                           first=not second)
+                           first=not second and not corrected)
     try:
         async with session.begin_nested():            # the unique index is the last word on duplicates
+            if corrected:                             # P3.2: the corrected invoice replaces the current one
+                current.status, current.updated_at = "superseded", now
+                await session.flush()
             session.add(invoice)
             await session.flush()
             for row in _new_lines(invoice, lines, line_checks):
                 session.add(row)
+            if corrected:
+                current.superseded_by = invoice.id
             await session.flush()
     except IntegrityError:
         log.info("invoice_duplicate_race", extra={"ticket": ticket.ticket_number})
+        if corrected:
+            await session.refresh(current)
         original = await session.scalar(select(Invoice).where(Invoice.vendor_id == po.vendor_id,
-                                                              Invoice.invoice_number_norm == norm))
+                                                              Invoice.invoice_number_norm == norm,
+                                                              Invoice.status != "superseded"))
         return await _duplicate(session, identity, reminder, email, ticket, po, vendor, header, original, flags, now)
 
     await T.add_note(session, ticket, "work", _work_note(vendor, po, invoice, checks, flags),
                      author_id=T.BOT, author_type="bot", on_behalf_of=ticket.requester_id)
-    if second:
+    if corrected:
+        await _superseded(session, ticket, po, vendor, current, invoice, ex)
+        if new_round:
+            await _start_round(session, ticket, po, invoice, ex, email, now, settings)
+        else:
+            await MATCH.maybe_run(session, ticket, po, trigger="corrected_invoice", settings=settings,
+                                  identity=identity, now=now)
+    elif second:
         from app.supervisor import rfq as RFQ
         agent = await RFQ._agent(identity or IdentityClient(), ticket)
         if agent:
@@ -453,7 +489,8 @@ async def run_one(session: AsyncSession, reminder_id: int, now: datetime, settin
             invoice_number=F.mask_text(invoice.invoice_number), grand_total=_money_text(invoice.grand_total),
             checks={k: c.check for k, c in checks.items()}, sources={k: c.source for k, c in checks.items()},
             lines=len(lines), flags=flag_list(flags), model=result.model, second_invoice=second,
-            starts_confirmation=not second, due_date=invoice.due_date.isoformat() if invoice.due_date else None)
+            starts_confirmation=invoice.starts_confirmation, corrected_invoice=corrected,
+            due_date=invoice.due_date.isoformat() if invoice.due_date else None)
     log.info("invoice_read", extra={"ticket": ticket.ticket_number, "status": invoice.status,
                                     "outcome": result.outcome, "second_invoice": second})
     reminder.status, reminder.done_at = "done", now
@@ -537,6 +574,41 @@ async def _duplicate(session, identity, reminder, email, ticket, po, vendor, hea
     return 1
 
 
+async def _replacement(session, identity, reminder, email, ticket, po, vendor, current: Invoice, ex, flags,
+                       now, settings) -> int:
+    """P3.2: the vendor's "Delivered, invoice attached" again with the SAME invoice number while a return (or the
+    rest of a short delivery) is open: no new invoice row; the email is linked to the current invoice and a new
+    confirmation round starts."""
+    from app.supervisor import exceptions as EXC
+    email.flags = {**dict(email.flags or {}), **{k: v for k, v in flags.items() if k.startswith(("bank_", "pdf_"))},
+                   "replacement_delivery": True}
+    started = await EXC.start_round(session, ticket, po, current, ex, now, settings, email=email)
+    publish(session, "p2p.invoice_reused", ticket_number=ticket.ticket_number, po_number=po.po_number,
+            vendor_code=vendor.vendor_code, invoice_id=str(current.id), round_started=started)
+    log.info("invoice_reused", extra={"ticket": ticket.ticket_number, "round_started": started})
+    reminder.status, reminder.done_at = "done", now
+    await session.flush()
+    return 1
+
+
+async def _superseded(session, ticket: Ticket, po: PurchaseOrder, vendor: Vendor, old: Invoice, new: Invoice,
+                      ex) -> None:
+    ex_ticket = await session.get(Ticket, ex.ex_ticket_id)
+    text = (f"Corrected invoice from {_vendor_text(vendor)} for {po.po_number}: invoice {new.invoice_number or '-'} "
+            f"replaces invoice {old.invoice_number or '-'} (kept as superseded).")
+    for t in (ticket, ex_ticket):
+        await T.add_note(session, t, "work", text, author_id=T.BOT, author_type="bot", on_behalf_of=ticket.requester_id)
+    publish(session, "p2p.invoice_superseded", ticket_number=ticket.ticket_number, po_number=po.po_number,
+            vendor_code=vendor.vendor_code, old_invoice_id=str(old.id), new_invoice_id=str(new.id),
+            new_status=new.status, ex_ticket_number=ex_ticket.ticket_number)
+    log.info("invoice_superseded", extra={"ticket": ticket.ticket_number})
+
+
+async def _start_round(session, ticket, po, invoice, ex, email, now, settings) -> None:
+    from app.supervisor import exceptions as EXC
+    await EXC.start_round(session, ticket, po, invoice, ex, now, settings, email=email)
+
+
 def _work_note(vendor: Vendor, po: PurchaseOrder, invoice: Invoice, checks: dict, flags: dict) -> str:
     parts = [f"Invoice from {_vendor_text(vendor)} for {po.po_number} received: "
              f"{'needs review' if invoice.status == 'needs_review' else 'complete'}."]
@@ -572,7 +644,18 @@ async def _agent_invoice(session: AsyncSession, agent_id: uuid.UUID, number: str
         raise PurchaseError(409, "ticket_closed", f"Ticket {ticket.ticket_number} is {ticket.status}.")
     invoice = await session.scalar(select(Invoice).where(Invoice.id == invoice_id).with_for_update()
                                    .execution_options(populate_existing=True))
+    if invoice.status in ("superseded", "set_aside"):        # P3.2: kept as a record, no longer worked on
+        raise PurchaseError(409, f"invoice_{invoice.status}",
+                            f"This invoice is {invoice.status.replace('_', ' ')}; it is kept as a record only.")
     return ticket, po, invoice, await session.get(Vendor, invoice.vendor_id)
+
+
+async def _match_after(session: AsyncSession, ticket: Ticket, po: PurchaseOrder, invoice: Invoice, trigger: str,
+                       settings: Settings, now: datetime) -> None:
+    """P3.2: an agent change that makes the invoice complete may complete the three-way match (PO locked above)."""
+    if invoice.status == "complete":
+        from app.supervisor import match as MATCH
+        await MATCH.maybe_run(session, ticket, po, trigger=trigger, settings=settings, now=now)
 
 
 def _reason(reason: str | None) -> str:
@@ -713,6 +796,7 @@ async def correct_field(session: AsyncSession, agent_id: uuid.UUID, number: str,
             reason=F.mask_text(reason), by=str(agent_id), invoice_status=invoice.status)
     log.info("invoice_field_corrected", extra={"ticket": ticket.ticket_number, "field": field})
     await session.flush()
+    await _match_after(session, ticket, po, invoice, "invoice_corrected", settings, now)
     return {"invoice_id": str(invoice.id), "status": invoice.status, "field": field, "value": _shown(value)}
 
 
@@ -754,6 +838,7 @@ async def correct_line(session: AsyncSession, agent_id: uuid.UUID, number: str, 
             reason=F.mask_text(reason), by=str(agent_id), invoice_status=invoice.status)
     log.info("invoice_field_corrected", extra={"ticket": ticket.ticket_number, "field": f"line_{field}"})
     await session.flush()
+    await _match_after(session, ticket, po, invoice, "invoice_corrected", settings, now)
     return {"invoice_id": str(invoice.id), "status": invoice.status, "line_no": line_no, "field": field,
             "value": _shown(value)}
 
@@ -784,7 +869,64 @@ async def mark_reviewed(session: AsyncSession, agent_id: uuid.UUID, number: str,
             by=str(agent_id))
     log.info("invoice_reviewed", extra={"ticket": ticket.ticket_number})
     await session.flush()
+    await _match_after(session, ticket, po, invoice, "invoice_reviewed", settings, now)
     return {"invoice_id": str(invoice.id), "status": "complete", "changed": True}
+
+
+# ---------------------------------------------------------------- P3.2: set aside, dismiss (assigned agent only)
+async def set_aside(session: AsyncSession, agent_id: uuid.UUID, number: str, invoice_id: uuid.UUID, reason: str,
+                    *, settings: Settings | None = None) -> dict:
+    """A second invoice (no open exception) is set aside with a reason: it stops being red, keeps its number in the
+    duplicate index (owner, 29 Nov) and no longer blocks the match, which may run now."""
+    settings = settings or get_settings()
+    reason = _reason(reason)
+    ticket, po, invoice, vendor = await _agent_invoice(session, agent_id, number, invoice_id)
+    if not (invoice.flags or {}).get("second_invoice"):
+        raise PurchaseError(409, "not_second_invoice", "Only a second invoice for the same purchase order can be set "
+                                                       "aside.")
+    now = _now()
+    invoice.status, invoice.set_aside_by, invoice.set_aside_at, invoice.set_aside_reason = (
+        "set_aside", str(agent_id), now, reason)
+    invoice.updated_at = now
+    await T.add_note(session, ticket, "work", f"Invoice {invoice.invoice_number or '-'} from {_vendor_text(vendor)} "
+                                              f"set aside by the finance agent. Reason: {reason}",
+                     author_id=str(agent_id), author_type="person")
+    publish(session, "p2p.invoice_set_aside", ticket_number=ticket.ticket_number, po_number=po.po_number,
+            vendor_code=vendor.vendor_code, invoice_id=str(invoice.id), reason=F.mask_text(reason), by=str(agent_id))
+    log.info("invoice_set_aside", extra={"ticket": ticket.ticket_number})
+    await session.flush()
+    from app.supervisor import match as MATCH
+    result = await MATCH.maybe_run(session, ticket, po, trigger="set_aside", settings=settings, now=now)
+    return {"invoice_id": str(invoice.id), "status": "set_aside",
+            "match": {"passed": result.passed} if result else None}
+
+
+async def dismiss_email(session: AsyncSession, agent_id: uuid.UUID, number: str, email_id: uuid.UUID,
+                        reason: str) -> dict:
+    """An invoice email with a wrong PO reference on this ticket is dismissed with a reason (no longer red). It stays
+    in the Mail simulator as a record; nothing is attached to a PO."""
+    from app.supervisor import finalise as FIN
+    from app.tickets import views as V
+    reason = _reason(reason)
+    ticket = await V.get_ticket(session, number, lock=True)
+    FIN._assigned_only(ticket, agent_id)
+    email = await session.scalar(select(EmailMessage).where(EmailMessage.id == email_id,
+                                                            EmailMessage.ticket_id == ticket.id,
+                                                            EmailMessage.kind == KIND).with_for_update()
+                                 .execution_options(populate_existing=True))
+    if email is None or not (email.flags or {}).get("unknown_po_reference"):
+        raise PurchaseError(404, "email_not_found", "No invoice email with a wrong reference on this ticket.")
+    if email.dismissed_at is not None:
+        return {"email_id": str(email.id), "dismissed": True, "changed": False}
+    now = _now()
+    email.dismissed_at, email.dismissed_by, email.dismiss_reason = now, str(agent_id), reason
+    await T.add_note(session, ticket, "work", f"Invoice email with a wrong reference dismissed by the finance agent. "
+                                              f"Reason: {reason}", author_id=str(agent_id), author_type="person")
+    publish(session, "p2p.invoice_email_dismissed", ticket_number=ticket.ticket_number, email_id=str(email.id),
+            reason=F.mask_text(reason), by=str(agent_id))
+    log.info("invoice_email_dismissed", extra={"ticket": ticket.ticket_number})
+    await session.flush()
+    return {"email_id": str(email.id), "dismissed": True, "changed": True}
 
 
 # ---------------------------------------------------------------- views (finance agents only)
@@ -833,6 +975,10 @@ async def invoice_views(session: AsyncSession, ticket: Ticket) -> list[dict]:
             "has_bank_details": "bank_details_sent" in flags or bool((email.flags or {}).get("bank_details_sent")),
             "reviewed": reviewed, "reviewed_at": inv.reviewed_at.isoformat() if reviewed else None,
             "review_note": inv.review_note,
+            # P3.2: kept as records; a second invoice can be set aside (it blocks the match until then)
+            "superseded": inv.status == "superseded", "set_aside": inv.status == "set_aside",
+            "set_aside_reason": inv.set_aside_reason,
+            "can_set_aside": inv.status not in ("superseded", "set_aside") and "second_invoice" in flags,
             "attachments": [{"id": str(a.id), "file_name": a.file_name, "size_bytes": a.size_bytes, "pages": a.pages,
                              "sha256": a.sha256, "stored": a.stored, "problem": a.problem} for a in files]})
     return out
@@ -848,13 +994,15 @@ async def other_emails(session: AsyncSession, ticket: Ticket) -> list[dict]:
     out = []
     for e in emails:
         flags = flag_list(e.flags)
-        if not ({"unknown_po_reference", "duplicate_invoice"} & set(flags)):
+        if not ({"unknown_po_reference", "duplicate_invoice", "replacement_delivery"} & set(flags)):
             continue                                          # still being read
         vendor = await session.get(Vendor, e.vendor_id) if e.vendor_id else None
         files = (await session.scalars(select(EmailAttachment).where(EmailAttachment.email_id == e.id))).all()
         out.append({"email_id": str(e.id), "received_at": e.created_at.isoformat() if e.created_at else None,
                     "vendor_code": vendor.vendor_code if vendor else None,
-                    "kind": "duplicate" if "duplicate_invoice" in flags else "unmatched",
+                    "kind": ("duplicate" if "duplicate_invoice" in flags else
+                             "replacement" if "replacement_delivery" in flags else "unmatched"),
+                    "dismissed": e.dismissed_at is not None, "dismiss_reason": e.dismiss_reason,
                     "flags": [f for f in flags if f not in INFO_FLAGS],
                     "flag_text": {f: FLAG_TEXT[f] for f in flags if f in FLAG_TEXT},
                     "attachments": [{"id": str(a.id), "file_name": a.file_name, "size_bytes": a.size_bytes,
@@ -869,7 +1017,8 @@ async def delivery_panel(session: AsyncSession, ticket: Ticket) -> dict | None:
     if not invoices and not others:
         return None
     confirmation = await DELIVERY.confirmation_for(session, ticket.id)
-    started = any(i["first"] for i in invoices)
+    rnd = await DELIVERY.current_round(session, ticket.id)        # P3.2: confirmation rounds
+    started = rnd is not None
     due = await session.scalar(select(func.min(Reminder.due_at)).where(
         Reminder.ticket_id == ticket.id, Reminder.status == "due", Reminder.kind.in_(DELIVERY.KINDS)))
     sent = await session.scalar(select(func.count()).select_from(Reminder).where(
@@ -880,6 +1029,8 @@ async def delivery_panel(session: AsyncSession, ticket: Ticket) -> dict | None:
     po_line = await session.scalar(select(PoLine).join(PurchaseOrder, PurchaseOrder.id == PoLine.po_id)
                                    .where(PurchaseOrder.ticket_id == ticket.id, PoLine.line_no == 1))
     return {"invoices": invoices, "other_emails": others, "confirmation": confirmation,
+            "round": rnd.round if rnd else None,
+            "earlier_confirmations": await DELIVERY.earlier_confirmations(session, ticket.id),
             "awaiting_confirmation": awaiting, "can_record": awaiting,
             "next_reminder": due.isoformat() if due else None, "reminders_sent": sent or 0,
             "agent_alerted": bool(alerted), "unconfirmed_after_alert": awaiting and bool(alerted),
@@ -897,11 +1048,14 @@ async def needs_review(session: AsyncSession, ids: list[uuid.UUID]) -> set[uuid.
             select(Invoice.ticket_id, Invoice.status, Invoice.flags, Invoice.reviewed_at, Invoice.created_at)
             .where(Invoice.ticket_id.in_(ids)))).all():
         latest[ticket_id] = max(latest.get(ticket_id, created), created)
+        if status in ("superseded", "set_aside"):            # P3.2: records only, never red
+            continue
         if status == "needs_review" or (reviewed_at is None and any((flags or {}).get(f) for f in NOTICE_FLAGS)):
             out.add(ticket_id)
     for ticket_id, flags, created in (await session.execute(
             select(EmailMessage.ticket_id, EmailMessage.flags, EmailMessage.created_at)
-            .where(EmailMessage.ticket_id.in_(ids), EmailMessage.kind == KIND))).all():
+            .where(EmailMessage.ticket_id.in_(ids), EmailMessage.kind == KIND,
+                   EmailMessage.dismissed_at.is_(None)))).all():   # P3.2: a dismissed email is no longer red
         if (flags or {}).get("unknown_po_reference") and created > latest.get(ticket_id, created - timedelta(1)):
             out.add(ticket_id)
     return out

@@ -27,6 +27,8 @@ export const ATTENTION_LABELS = {
   po_date_needs_review: "Vendor's PO reply needs review",
   invoice_needs_review: "Invoice needs review",                     // P3.1
   delivery_unconfirmed: "Delivery not confirmed by the requester",  // P3.1: after the day-4 email
+  exception_open: "Exception open: match failed",                   // P3.2
+  return_pending: "Return to record",                               // P3.2: damaged / wrong item
 };
 
 /** P3.1: the requester's "Please confirm delivery" card (P2P sends delivery.awaiting_confirmation). */

@@ -104,8 +104,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 
-Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 400, ff_auth 10, Docker files 51
-(`docker\tests`), frontend 107.
+Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 456, ff_auth 10, Docker files 51
+(`docker\tests`), frontend 122.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -637,3 +637,77 @@ Tests today: Identity 89, Knowledge 34, Chat 345, Human Support 6, P2P 400, ff_a
      from the amounts is enough (no data fix).
   5. `docker\tests` env-keys test runs powershell.exe with `-ExecutionPolicy Bypass` (it failed from Git Bash,
      where Windows blocks .ps1 files; unrelated to docker_up).
+
+## P3.2: Three-way match, FT and EX tickets, returns, stage 10 (owner decisions 28/29 Nov; P2P_DESIGN.md stage 10)
+- Not in P3.2: payment, penalty, UTR, vendor rating, budget committed -> spent (Phase 4), context builder (P4.2).
+- Migration p0013 (upgrade only):
+  - ft_ticket_seq, ex_ticket_seq; tickets.ticket_type finance_tracking | exception; UNIQUE (requisition_id,
+    ticket_type) became a partial unique index without 'exception'.
+  - delivery_rounds (round 1 rows inserted for every first invoice); delivery_confirmations.round, UNIQUE
+    (ticket_id, round).
+  - invoices status superseded | set_aside (+ superseded_by, set_aside_*); the duplicate index skips ONLY superseded
+    rows (owner change 1: a set-aside number is still a duplicate on any PO).
+  - email_messages.dismissed_*; match_results (never deleted; UNIQUE invoice + confirmation + basis); exceptions
+    (one per EX: kind mismatch | short | return, status open | resolved, one open per FT); reminder kind match_due.
+- Tickets (`app/tools/ticket.py`, `app/tickets/numbers.py`): `raise_child()` (FT under RT, EX under FT, the parent's
+  agent, in_progress, linked); load counts only RT tickets; reassigning the RT moves its open FT and EX (FT/EX are
+  never reassigned alone). FT/EX: work notes only (customer note -> 422), not in My requests or procurement scope.
+  `views.normalise_number()` and `lib/search.js ticketNumber()` accept FT/EX and a pasted link (last path part).
+- Rule `check.three_way_match()` + `difference_text()`: lines mapped by line_no; qty, unit price excl. GST and GST
+  exact; invoice qty = received qty; damaged / wrong item; grand total within MATCH_TOTAL_TOLERANCE_INR (₹1).
+  basis received_qty after "Close undelivered quantity" (the expected qty is the qty received).
+- `app/supervisor/match.py`:
+  - maybe_run() is called with the PO row locked: invoice read, Mark reviewed, a correction that makes the invoice
+    complete, the delivery answer, Set aside, Close undelivered. It waits while the invoice needs review or a second
+    invoice is not set aside; a stored result for the same invoice + answer + basis is returned (idempotent).
+  - Passed: RT closed ("Your order is delivered and matched; this request is now closed."), every due reminder of
+    the RT cancelled, open EX resolved (match_passed), FT note "Ready for payment on <due>", agent email
+    match_passed.
+  - Failed: one EX (return > short > mismatch); a later failure updates the open EX and its kind (owner change 3;
+    previous kind in note and p2p.exception_updated); fixed-template vendor email ex_<kind> (vendor To, agent CC,
+    "PO… / RT…", no bank details); RT Pending; customer note per kind.
+  - catch_up(): every worker tick (`app/worker.py`), open RTs whose latest answer was never matched. Needed because a
+    docker_up during the build ran p0013 with a half-built worker, which cancelled the 4 match_due timers (29 Nov).
+    At most MATCH_CATCH_UP_BATCH (50) per tick; PO -> ticket, both FOR UPDATE SKIP LOCKED (busy = next tick); a
+    ticket that cannot be matched yet writes nothing (test_the_sweep_writes_nothing_while_the_match_cannot_run).
+  - p0013 is applied (schema checked against the file, 29 Nov). Owner rule: never edit p0013 again; any further
+    schema change is a new migration, and ask the owner first.
+  - Views: match_view (RT: latest table PO / invoice / received with ok, earlier runs, waiting reason), exception_view
+    (EX), finance_view (FT: match_passed, closed_by_agent_decision, ready_for_payment), attention exception_open /
+    return_pending, requester_state (matched_closed | closed | vendor_correcting | short_waiting | return_replace).
+- `app/supervisor/exceptions.py` (the RT's assigned agent only): resolve (EX + RT closed, all RT timers cancelled,
+  FT note "Match not passed; closed by agent decision: <reason>. Ready for payment on <due>.", exception_resolved
+  match_passed=false, trace exception_resolved; owner changes 2 and 4), email_vendor, record_return, delivered
+  (replacement / rest -> new round), rest_coming, close_undelivered. start_round(): one round at a time.
+- `invoices.run_one` with an open EX: same number on this PO + return (or short with rest_expected) -> invoice
+  reused, flag replacement_delivery, new round; otherwise the corrected invoice supersedes the current one (savepoint)
+  and the match runs (a return also starts a round). Same number on another PO is still a duplicate. set_aside(),
+  dismiss_email(); superseded / set-aside invoices are records only (409 on corrections, never red).
+- `delivery.py`: start(round_no=…) writes delivery_rounds; _confirmation() is the current round's answer;
+  requester_views carries round and match_state; unconfirmed_after_alert per round.
+- APIs: GET /tickets?type=finance_tracking|exception; detail "match" (RT), "exception" (EX), "finance" (FT), finance
+  agents only; POST /tickets/{RT}/invoices/{id}/set-aside, /tickets/{RT}/emails/{id}/dismiss,
+  /tickets/{EX}/exception/resolve | email-vendor | return | delivered | rest-coming | close-undelivered.
+- Events: p2p.match_passed, match_failed, exception_raised, exception_updated, exception_resolved, return_recorded,
+  invoice_superseded, invoice_reused, invoice_set_aside, invoice_email_dismissed, delivery_round_started,
+  exception_vendor_emailed. Trace match_result. Metric ff_p2p_match_events_total{event}. Setting
+  MATCH_TOTAL_TOLERANCE_INR=1 (settings.py only).
+- Frontend: P2P tickets type filter RT/PT/FT/EX, MatchPanel (red rows), ExceptionPanel (actions with reasons),
+  FinancePanel, Set aside… / Dismiss… (ReasonAction), earlier rounds; a returned sourcing ticket shows "Finalise ·
+  previous round N · Closed"; My requests plain words + "What have you received now?" in round 2; Home labels
+  exception_open / return_pending. Tests `frontend/tests/p3_2.test.js`.
+- Tests: `services/p2p/tests/test_match_rules.py`, `test_match.py` (lock test + sequential one-result-one-EX test),
+  `test_exceptions.py`, `test_match_api.py` (helpers `match_data.py`); P3.1 delivery tests now expect the match.
+- Open for later: dismiss for unmatched emails without a ticket (Mail simulator); partial invoices; payment (Phase 4)
+  reads FT finance_view.match_passed / closed_by_agent_decision.
+- Display fixes after the manual test (29 Nov, no schema or data change):
+  1. EX panel `exceptionDifferences()`: open = red "Differences (latest run, round N)"; resolved by the match =
+     "Resolved: the match passed on <date>" + grey collapsed "Earlier runs" (exception_view.runs); closed by the
+     agent = grey "Differences when closed".
+  2. `check.difference_text(d, basis)`: with basis received_qty "Line 1 quantity: expected 1 (PO 2, 1 closed),
+     invoice 2, received 1" and "Grand total (incl. GST): expected ₹… (for the quantity received), invoice ₹…" in the
+     work note, the vendor email and the Match panel; table rows carry expected / closed (`matchValue`).
+  3. Superseded / set-aside invoices: every flag grey (`invoiceFlagLines`), listed under a collapsed "Earlier
+     invoices" (`splitInvoices`).
+  4. Linked chips are links with plain labels from the other ticket's type (`linkLabel`: Request, Finance tracking,
+     Exception, Procurement ticket); an EX detail also lists its RT (role grandparent). Tests `frontend/tests/p3_2b.test.js`.

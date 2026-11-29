@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { canCancelSourcing, canConfirmCost, canConfirmDelivery, poDate, requesterCostText, rupees, statusLabel,
-  ticketTone } from "../lib/p2p.js";
+import { canCancelSourcing, canConfirmCost, canConfirmDelivery, matchStateText, poDate, requesterCostText, rupees,
+  statusLabel, ticketTone } from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import ActionButton from "../components/ActionButton.jsx";
 import DeliveryAnswerForm from "../components/DeliveryAnswerForm.jsx";
@@ -81,6 +81,9 @@ export default function MyRequests({ ticket = null, go }) {
           </div>
           <div className="muted small">Raised {when(t.created_at)}</div>
           {(canConfirmCost(t) || canCancelSourcing(t)) && <CostActions t={t} onDone={load} />}
+          {t.delivery?.match_state && (
+            <div className="small"><b>{matchStateText(t.delivery.match_state)}</b></div>
+          )}
           {canConfirmDelivery(t) && <DeliveryActions t={t} onDone={load} />}
           {t.delivery?.answer && (
             <div className="small">Your delivery answer: <b>{t.delivery.answer_text}</b>
@@ -107,7 +110,9 @@ function DeliveryActions({ t, onDone }) {
   }
   return (
     <div>
-      <p className="small"><b>The vendor has confirmed delivery. Did you receive the item?</b></p>
+      <p className="small"><b>{(t.delivery.round ?? 1) > 1
+        ? "The replacement or the rest of your order is delivered. What have you received now?"
+        : "The vendor has confirmed delivery. Did you receive the item?"}</b></p>
       <DeliveryAnswerForm ordered={t.delivery.quantity_ordered} unit={t.delivery.unit} send={send} />
     </div>
   );

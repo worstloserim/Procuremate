@@ -47,6 +47,16 @@ export function ageText(hours) {
 
 const AGENT = "finance_support_agent";
 const PROCUREMENT = "procurement";
+const INTERNAL_TYPES = ["finance_tracking", "exception"];
+
+/** P3.2: the type filter of P2P tickets (finance agents). */
+export const TICKET_TYPES = [
+  { value: "", label: "All types" },
+  { value: "rt", label: "RT (requests)" },
+  { value: "procurement", label: "PT (procurement)" },
+  { value: "finance_tracking", label: "FT (finance tracking)" },
+  { value: "exception", label: "EX (exceptions)" },
+];
 
 /** Only finance agents reassign tickets. */
 export function canReassign(roles) {
@@ -55,6 +65,7 @@ export function canReassign(roles) {
 
 /** Customer notes: finance agents on every ticket; procurement only on the RTs it sources (P1.7). */
 export function canCustomerNote(roles, ticket) {
+  if (INTERNAL_TYPES.includes(ticket?.ticket_type)) return false;   // P3.2: FT and EX are internal
   if (roles.includes(AGENT)) return true;
   return roles.includes(PROCUREMENT) && ticket?.source === "non_catalogue";
 }
@@ -504,22 +515,26 @@ export function waitsForPo(ticket) {
 }
 
 // ---------------------------------------------------------------- delivery and invoice, stage 9 (Batch P3.1)
-const INVOICE_STATUS = { complete: "Complete", needs_review: "Needs review" };
+const INVOICE_STATUS = { complete: "Complete", needs_review: "Needs review",
+  superseded: "Superseded by a corrected invoice", set_aside: "Set aside" };   // P3.2: kept as records
 
 export function invoiceStatusLabel(status) {
   return INVOICE_STATUS[status] ?? status;
 }
 
 export function invoiceTone(status) {
+  if (status === "superseded" || status === "set_aside") return "";
   return status === "complete" ? "ok" : "bad";
 }
 
 /** The invoice's flags: red until the agent marks it reviewed, then grey "Reviewed: …" (like PO replies).
  *  P2P sends the text of each flag; "contains bank details" is always grey (owner decision Q2). */
 export function invoiceFlagLines(inv) {
+  const inactive = Boolean(inv?.superseded || inv?.set_aside);     // P3.2: a record only, never red
   const lines = (inv?.flags || []).map((f) => {
     const text = inv.flag_text?.[f] ?? quoteFlagText(f);
     const shown = text.charAt(0).toUpperCase() + text.slice(1);
+    if (inactive) return { flag: f, text: shown, className: "muted small" };
     return inv.reviewed
       ? { flag: f, text: `Reviewed: ${shown}`, className: "muted small" }
       : { flag: f, text: shown, className: "error-text small" };
@@ -721,6 +736,109 @@ export function round2Lines(r) {
     r.followed_recommendation ? "The finance agent took the recommended quote."
       : `Not the recommended quote (${r.recommended_vendor_code}). Reason: ${r.reason}`,
   ];
+}
+
+// ---------------------------------------------------------------- three-way match, stage 10 (Batch P3.2)
+const MATCH_WAITING = {
+  no_invoice: "Waiting for the vendor's invoice.",
+  invoice_needs_review: "Waiting: the invoice needs review (correct it or mark it reviewed).",
+  second_invoice: "Waiting: a second invoice for this PO must be set aside first.",
+  delivery_not_confirmed: "Waiting for the requester's delivery confirmation.",
+};
+
+/** Why the match has not run yet (P2P sends match.waiting), or "". */
+export function matchWaitingText(reason) {
+  return reason ? (MATCH_WAITING[reason] ?? reason) : "";
+}
+
+const MONEY_ROWS = ["unit_price", "grand_total"];
+
+/** A value of the Match table: money in ₹, GST with %, conditions in words, "–" when empty. */
+export function matchValue(row, key) {
+  const value = row?.[key];
+  if (value == null || value === "") return "–";
+  // After "Close undelivered quantity" the match expects the quantity received (same words as P2P's notes/emails)
+  if (key === "po" && row.expected != null) {
+    if (row.field === "quantity") return `expected ${row.expected} (PO ${value}, ${row.closed} closed)`;
+    if (row.field === "grand_total") return `expected ${rupees(row.expected)} (PO ${rupees(value)})`;
+  }
+  if (MONEY_ROWS.includes(row.field)) return rupees(value);
+  if (row.field === "gst_percent") return `${value}%`;
+  if (row.field === "condition") return String(value).replace("_", " ");
+  return String(value);
+}
+
+const EX_KINDS = { mismatch: "Invoice does not match", short: "Short quantity", return: "Return and replacement" };
+
+export function exceptionKindLabel(kind) {
+  return EX_KINDS[kind] ?? kind;
+}
+
+/** "Open" / "Resolved: match passed" / "Resolved by the agent". */
+export function exceptionStatusText(ex) {
+  if (!ex) return "";
+  if (ex.status === "open") return "Open";
+  return ex.resolution === "match_passed" ? "Resolved: match passed" : "Closed by the agent's decision";
+}
+
+/** My requests, plain words only (no amounts, no vendor): what the three-way match means for the requester. */
+const MATCH_STATES = {
+  matched_closed: "Delivered and matched; this request is closed.",
+  closed: "This request is closed.",
+  vendor_correcting: "The vendor is correcting the invoice.",
+  short_waiting: "We have asked the vendor about the missing quantity.",
+  return_replace: "The item will be returned and replaced.",
+};
+
+export function matchStateText(state) {
+  return state ? (MATCH_STATES[state] ?? "") : "";
+}
+
+/** P3.2 small item (a): a ticket that went back to procurement still shows its old, closed sourcing RFQ; its
+ *  Finalise box is the PREVIOUS round, not the current one. */
+export function isPreviousRound(ticket) {
+  return Boolean(ticket?.sourcing?.returned) && ticket?.rfq?.status === "closed";
+}
+
+/** How the EX panel shows its differences: red while open; resolved by the match -> a grey "Earlier runs" list
+ *  under "Resolved: the match passed on <date>"; closed by the agent -> grey "Differences when closed". */
+export function exceptionDifferences(ex, day = (iso) => iso) {
+  if (!ex || ex.status === "open") {
+    return { mode: "open", heading: `Differences (latest run, round ${ex?.last_match?.round ?? "–"})`,
+      className: "error-text small", resolvedText: null };
+  }
+  if (ex.resolution === "match_passed") {
+    return { mode: "passed", heading: "Earlier runs", className: "muted small",
+      resolvedText: `Resolved: the match passed on ${day(ex.resolved_at)}` };
+  }
+  return { mode: "agent", heading: "Differences when closed", className: "muted small", resolvedText: null };
+}
+
+/** P3.2: the current invoice(s) first; superseded and set-aside ones go under a collapsed "Earlier invoices". */
+export function splitInvoices(invoices) {
+  const inactive = (inv) => inv.superseded || inv.set_aside;
+  return { current: (invoices || []).filter((i) => !inactive(i)), earlier: (invoices || []).filter(inactive) };
+}
+
+const LINK_LABELS = { rt: "Request", procurement: "Procurement ticket", finance_tracking: "Finance tracking",
+  exception: "Exception" };
+
+/** A linked ticket in plain words, named by what the OTHER ticket is: "Finance tracking FT0000167". */
+export function linkLabel(link) {
+  return `${LINK_LABELS[link?.ticket_type] ?? "Ticket"} ${link?.ticket_number ?? ""}`.trim();
+}
+
+/** Problem with a reason typed for an EX action, Set aside or Dismiss, or null. */
+export function reasonProblem(reason) {
+  const text = (reason ?? "").trim();
+  if (!text) return "Give a reason.";
+  if (text.length > MAX_REASON) return `At most ${MAX_REASON} characters.`;
+  return null;
+}
+
+/** Path of an EX action ("resolve", "email-vendor", "return", "delivered", "rest-coming", "close-undelivered"). */
+export function exceptionPath(number, action) {
+  return `/tickets/${encodeURIComponent(number)}/exception/${action}`;
 }
 
 // ---------------------------------------------------------------- Approvals tab (Batch P1.6)

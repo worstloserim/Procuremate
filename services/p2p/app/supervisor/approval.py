@@ -443,6 +443,7 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
     from app.supervisor import po_replies as PO_REPLIES   # P2.5: the vendor's delivery date and the PO timers
     from app.supervisor import delivery as DELIVERY       # P3.1: the requester's delivery confirmation timers
     from app.supervisor import invoices as INVOICES       # P3.1: read the vendor's invoice
+    from app.supervisor import match as MATCH             # P3.2: the p0013 catch-up of the three-way match
 
     due = (await session.execute(select(Reminder.id, Reminder.kind, Reminder.approval_id, Reminder.sourcing_id,
                                         Reminder.rfq_id, Reminder.email_id, Reminder.po_id)
@@ -455,6 +456,8 @@ async def run_due(session: AsyncSession, now: datetime | None = None, settings: 
         try:
             if kind in INVOICES.KINDS:
                 ran += await INVOICES.run_one(session, reminder_id, now, settings, identity, reader=invoice_reader)
+            elif kind in MATCH.KINDS:
+                ran += await MATCH.run_one(session, reminder_id, now, settings, identity)
             elif kind in DELIVERY.KINDS:
                 ran += await DELIVERY.run_one(session, reminder_id, now, settings, identity)
             elif kind in PO_REPLIES.KINDS:

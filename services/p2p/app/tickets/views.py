@@ -22,12 +22,16 @@ from app.tools.ticket import CLOSED
 LIST_LIMIT = 200
 
 # U1 (owner 28 Nov): the ticket search. "RT0002534", "rt2534" and "2534" all mean RT0002534; "pt12" -> PT0000012.
-_NUMBER_RE = re.compile(r"^\s*(RT|PT)?\s*0*(\d{1,7})\s*$", re.IGNORECASE)
+# P3.2: FT and EX numbers too, and a pasted link ("…/#/p2p-tickets/RT0002534") counts as its last part.
+_NUMBER_RE = re.compile(r"^\s*(RT|PT|FT|EX)?\s*0*(\d{1,7})\s*$", re.IGNORECASE)
 
 
 def normalise_number(text: str | None) -> str | None:
     """A typed ticket number in its stored form, or None when it is not a ticket number (the list is then empty)."""
-    match = _NUMBER_RE.match(text or "")
+    text = (text or "").strip().split("?")[0].rstrip("/")
+    if "/" in text:
+        text = text.rsplit("/", 1)[-1]
+    match = _NUMBER_RE.match(text)
     if not match:
         return None
     return f"{(match.group(1) or 'RT').upper()}{int(match.group(2)):07d}"
@@ -197,7 +201,7 @@ async def list_tickets(session: AsyncSession, *, ticket_type: str | None, status
 
 
 ATTENTION = ("recommended", "po_on_hold", "quote_needs_review", "po_date_needs_review", "invoice_needs_review",
-             "delivery_unconfirmed")
+             "delivery_unconfirmed", "exception_open", "return_pending")
 
 
 async def attention(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.UUID, list[str]]:
@@ -239,6 +243,10 @@ async def attention(session: AsyncSession, tickets: list[Ticket]) -> dict[uuid.U
         out.setdefault(ticket_id, set()).add("invoice_needs_review")
     for ticket_id in await DELIVERY.unconfirmed_after_alert(session, ids):
         out.setdefault(ticket_id, set()).add("delivery_unconfirmed")
+    # P3.2: an open exception (on the RT and on the EX), and a return still to be recorded
+    from app.supervisor import match as MATCH
+    for ticket_id, flags in (await MATCH.attention(session, ids)).items():
+        out.setdefault(ticket_id, set()).update(flags)
     return {k: [f for f in ATTENTION if f in v] for k, v in out.items()}
 
 
@@ -364,6 +372,17 @@ async def ticket_detail(session: AsyncSession, ticket: Ticket) -> dict:
         select(TicketLink, other).join(other, or_(
             (TicketLink.child_ticket_id == other.id) & (TicketLink.parent_ticket_id == ticket.id),
             (TicketLink.parent_ticket_id == other.id) & (TicketLink.child_ticket_id == ticket.id))))).all()
+    link_rows = [{"ticket_number": o.ticket_number, "ticket_type": o.ticket_type, "link_type": link.link_type,
+                  "role": "child" if link.child_ticket_id == o.id else "parent"} for link, o in links]
+    if ticket.ticket_type == "exception":     # P3.2: an EX also names its request (the FT's parent RT)
+        for link, o in links:
+            if o.ticket_type != "finance_tracking":
+                continue
+            grand = (await session.execute(select(Ticket).join(TicketLink, TicketLink.parent_ticket_id == Ticket.id)
+                                           .where(TicketLink.child_ticket_id == o.id))).scalars().first()
+            if grand is not None:
+                link_rows.append({"ticket_number": grand.ticket_number, "ticket_type": grand.ticket_type,
+                                  "link_type": "finance_tracking", "role": "grandparent"})
     due = await next_due(session, [ticket.id])
     summary = _summary(*row)
     sourcing = row[-1]
@@ -382,5 +401,4 @@ async def ticket_detail(session: AsyncSession, ticket: Ticket) -> dict:
                                 "changed_by_type": h.changed_by_type,
                                 "on_behalf_of": str(h.on_behalf_of) if h.on_behalf_of else None,
                                 "reason": h.reason, "created_at": _iso(h.created_at)} for h in history],
-            "links": [{"ticket_number": o.ticket_number, "ticket_type": o.ticket_type, "link_type": link.link_type,
-                       "role": "child" if link.child_ticket_id == o.id else "parent"} for link, o in links]}
+            "links": link_rows}

@@ -16,7 +16,7 @@ from app.clients.identity import IdentityClient
 from app.context.traces import record_trace
 from app.events.publisher import publish
 from app.models import FinanceAgent, Requisition, Ticket, TicketLink, TicketNote, TicketStatusHistory
-from app.tickets.numbers import next_procurement_number, next_ticket_number
+from app.tickets.numbers import TYPE_PREFIX, next_ticket_number
 from app.tools.errors import PurchaseError
 
 log = logging.getLogger("p2p.tickets")
@@ -26,7 +26,9 @@ STATUSES = ("new", "awaiting_procurement", "awaiting_requester_confirmation",   
             "awaiting_partner_approval", "awaiting_vendor_details", "in_progress", "pending", "closed", "cancelled")
 CLOSED = ("closed", "cancelled")
 NOTE_TYPES = ("work", "customer")
-TICKET_TYPES = ("rt", "procurement")
+# P3.2: finance tracking (FT, child of the RT) and exception (EX, child of the FT) tickets
+TICKET_TYPES = ("rt", "procurement", "finance_tracking", "exception")
+CHILD_LINKS = {"finance_tracking": "finance_tracking", "exception": "exception"}
 ASSIGN_LOCK = 50_501   # pg_advisory_xact_lock key: one assignment at a time, so two tickets never race
 
 
@@ -43,7 +45,7 @@ async def raise_ticket(session: AsyncSession, *, ticket_type: str, requisition: 
     """A new ticket in status 'new', raised by the bot on behalf of the requester."""
     if ticket_type not in TICKET_TYPES:
         raise ValueError(f"ticket_type must be one of {TICKET_TYPES}")
-    number = await (next_ticket_number(session) if ticket_type == "rt" else next_procurement_number(session))
+    number = await next_ticket_number(session, TYPE_PREFIX[ticket_type])
     ticket = Ticket(ticket_number=number, ticket_type=ticket_type, requisition_id=requisition.id,
                     requester_id=requisition.requester_id, status="new")
     session.add(ticket)
@@ -98,12 +100,41 @@ async def link(session: AsyncSession, parent: Ticket, child: Ticket, link_type: 
             link_type=link_type)
 
 
+async def raise_child(session: AsyncSession, parent: Ticket, ticket_type: str, *, reason: str) -> Ticket:
+    """P3.2: an FT ticket under its RT, or an EX ticket under its FT. Same purchase (requisition, requester), the
+    parent's finance agent, status in_progress, linked to the parent. Nothing commits."""
+    if ticket_type not in CHILD_LINKS:
+        raise ValueError(f"child ticket_type must be one of {tuple(CHILD_LINKS)}")
+    requisition = await session.get(Requisition, parent.requisition_id)
+    child = await raise_ticket(session, ticket_type=ticket_type, requisition=requisition)
+    if parent.assigned_agent_id is not None:
+        child.assigned_agent_id, child.assigned_at = parent.assigned_agent_id, _now()
+        publish(session, "p2p.ticket_assigned", ticket_number=child.ticket_number, from_agent=None,
+                to_agent=str(parent.assigned_agent_id), reason=f"same agent as {parent.ticket_number}", by=BOT,
+                trace_id=None)
+    await set_status(session, child, "in_progress", by=BOT, by_type="bot", reason=reason,
+                     on_behalf_of=parent.requester_id)
+    await link(session, parent, child, CHILD_LINKS[ticket_type])
+    await session.flush()
+    return child
+
+
+async def children(session: AsyncSession, parent: Ticket, link_type: str | None = None) -> list[Ticket]:
+    query = (select(Ticket).join(TicketLink, TicketLink.child_ticket_id == Ticket.id)
+             .where(TicketLink.parent_ticket_id == parent.id).order_by(Ticket.created_at))
+    if link_type:
+        query = query.where(TicketLink.link_type == link_type)
+    return list((await session.scalars(query)).all())
+
+
 # ---------------------------------------------------------------- assignment by load (section 5)
 async def _agent_load(session: AsyncSession) -> list[dict]:
     """Active agents with the P2P skill, fewest open tickets first; a tie goes to the agent assigned least
-    recently (never assigned = first). user_id last, so the order is always the same."""
+    recently (never assigned = first). user_id last, so the order is always the same.
+    P3.2: only RT tickets count (FT tickets stay open until payment and EX tickets follow their RT)."""
     open_count = (select(func.count(Ticket.id))
-                  .where(Ticket.assigned_agent_id == FinanceAgent.user_id, Ticket.status.not_in(CLOSED))
+                  .where(Ticket.assigned_agent_id == FinanceAgent.user_id, Ticket.status.not_in(CLOSED),
+                         Ticket.ticket_type == "rt")
                   .correlate(FinanceAgent).scalar_subquery())
     last = (select(func.max(Ticket.assigned_at)).where(Ticket.assigned_agent_id == FinanceAgent.user_id)
             .correlate(FinanceAgent).scalar_subquery())
@@ -195,4 +226,16 @@ async def reassign(session: AsyncSession, identity: IdentityClient, ticket: Tick
     publish(session, "p2p.ticket_assigned", ticket_number=ticket.ticket_number, from_agent=_str(old),
             to_agent=str(to_agent), reason=reason, by=str(actor), trace_id=str(trace.id))
     log.info("ticket_assigned", extra={"ticket": ticket.ticket_number, "by": "person"})
+    # P3.2: the open FT and EX tickets of this purchase follow the RT (they are never reassigned on their own)
+    for ft in await children(session, ticket, "finance_tracking"):
+        for child in [ft, *await children(session, ft, "exception")]:
+            if child.status in CLOSED or child.assigned_agent_id == to_agent:
+                continue
+            was = child.assigned_agent_id
+            child.assigned_agent_id, child.assigned_at, child.updated_at = to_agent, _now(), _now()
+            await add_note(session, child, "work", f"Follows {ticket.ticket_number}: reassigned. Reason: {reason}",
+                           author_id=str(actor), author_type="person")
+            publish(session, "p2p.ticket_assigned", ticket_number=child.ticket_number, from_agent=_str(was),
+                    to_agent=str(to_agent), reason=f"follows {ticket.ticket_number}", by=str(actor),
+                    trace_id=str(trace.id))
     return True
