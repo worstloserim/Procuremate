@@ -15,17 +15,43 @@ COMPOSE = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8
 SERVICES = {"identity": 8001, "knowledge": 8002, "chat": 8003, "human_support": 8004, "p2p": 8005}
 WORKERS = {"p2p_worker"}
 CORE = {"postgres", "redis", "migrate", "nginx", *SERVICES, *WORKERS}
-FULL = {"rabbitmq", "minio", "minio-init", "prometheus", "grafana"}
+FULL = {"rabbitmq", "prometheus", "grafana", "pg-monitor-init", "postgres-exporter", "redis-exporter"}
+STORAGE = {"minio", "minio-init"}   # C1: MinIO images cannot be pulled, so they are not in "full" any more
 SECRET_NAME = re.compile(r"PASSWORD|SECRET|API_KEY|TOKEN|SERVICE_KEY|ACCESS_KEY|SECRET_KEY", re.I)
 
 
-def test_profiles_core_and_full():
+def test_profiles_core_full_and_storage():
     services = COMPOSE["services"]
-    assert set(services) == CORE | FULL
+    assert set(services) == CORE | FULL | STORAGE
     for name in CORE:
         assert "profiles" not in services[name], f"{name} must start with plain `docker compose up`"
     for name in FULL:
         assert services[name]["profiles"] == ["full"], name
+    for name in STORAGE:
+        assert services[name]["profiles"] == ["storage"], name
+
+
+def test_docker_up_knows_the_storage_profile_and_down_stops_it():
+    up = (ROOT / "scripts" / "docker_up.ps1").read_text(encoding="utf-8-sig")
+    assert '[ValidateSet("core", "full", "storage")]' in up
+    assert '@("--profile", "full", "--profile", "storage")' in up
+    down = (ROOT / "scripts" / "docker_down.ps1").read_text(encoding="utf-8-sig")
+    assert "--profile full --profile storage down" in down
+
+
+def test_exporters_are_internal_and_use_a_read_only_monitoring_user():
+    services = COMPOSE["services"]
+    pg, redis, init = services["postgres-exporter"], services["redis-exporter"], services["pg-monitor-init"]
+    for exporter in (pg, redis):
+        assert "ports" not in exporter and exporter["expose"]          # Prometheus only, no host port
+        assert ":latest" not in exporter["image"] and "@" not in exporter["image"]
+    assert pg["environment"]["DATA_SOURCE_USER"] == "ff_monitor"
+    assert pg["environment"]["DATA_SOURCE_PASS"].startswith("${MONITOR_DB_PASSWORD:?")
+    assert pg["depends_on"]["pg-monitor-init"]["condition"] == "service_completed_successfully"
+    script = " ".join(init["entrypoint"])
+    assert "GRANT pg_monitor TO ff_monitor" in script and "NOSUPERUSER" in script
+    assert "\getenv pw MONITOR_DB_PASSWORD" in script                  # the password never is a command argument
+    assert "MONITOR_DB_PASSWORD=CHANGE_ME" in (ROOT / ".env.example").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("name,port", SERVICES.items())

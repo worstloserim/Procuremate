@@ -12,7 +12,7 @@ import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import EmailMessage
@@ -31,7 +31,8 @@ class MailAdapter(ABC):
                    vendor_id: uuid.UUID | None = None) -> EmailMessage: ...
 
     @abstractmethod
-    async def inbox(self, session: AsyncSession, limit: int = INBOX_LIMIT) -> list[EmailMessage]: ...
+    async def inbox(self, session: AsyncSession, limit: int = INBOX_LIMIT,
+                    q: str | None = None) -> list[EmailMessage]: ...
 
 
 class SimulatorMailAdapter(MailAdapter):
@@ -50,9 +51,20 @@ class SimulatorMailAdapter(MailAdapter):
         await session.flush()
         return message
 
-    async def inbox(self, session, limit=INBOX_LIMIT) -> list[EmailMessage]:
-        return list((await session.scalars(select(EmailMessage).order_by(EmailMessage.created_at.desc(),
-                                                                         EmailMessage.id).limit(limit))).all())
+    async def inbox(self, session, limit=INBOX_LIMIT, q=None) -> list[EmailMessage]:
+        query = select(EmailMessage)
+        if q and q.strip():       # C1: the subject (RFQ / PO references), or the ticket's number ("rt12" works)
+            from app.models import Ticket
+            from app.tickets.views import normalise_number
+            words = q.strip()[:100]
+            like = "%" + words.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            match = EmailMessage.subject.ilike(like, escape="\\")
+            number = normalise_number(words)
+            if number:
+                match = or_(match, EmailMessage.ticket_id.in_(select(Ticket.id).where(Ticket.ticket_number == number)))
+            query = query.where(match)
+        return list((await session.scalars(query.order_by(EmailMessage.created_at.desc(),
+                                                          EmailMessage.id).limit(limit))).all())
 
 
 class GraphMailAdapter(MailAdapter):
@@ -61,5 +73,5 @@ class GraphMailAdapter(MailAdapter):
     async def send(self, session, **kwargs) -> EmailMessage:
         raise NotImplementedError("MAIL_MODE=graph (Microsoft Graph) is not built yet; use MAIL_MODE=simulator")
 
-    async def inbox(self, session, limit=INBOX_LIMIT) -> list[EmailMessage]:
+    async def inbox(self, session, limit=INBOX_LIMIT, q=None) -> list[EmailMessage]:
         raise NotImplementedError("MAIL_MODE=graph (Microsoft Graph) is not built yet; use MAIL_MODE=simulator")

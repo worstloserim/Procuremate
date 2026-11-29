@@ -929,6 +929,24 @@ async def dismiss_email(session: AsyncSession, agent_id: uuid.UUID, number: str,
     return {"email_id": str(email.id), "dismissed": True, "changed": True}
 
 
+async def dismiss_unlinked(session: AsyncSession, agent_id: uuid.UUID, email_id: uuid.UUID, reason: str) -> dict:
+    """C1: an inbound email that is linked to NO ticket (e.g. unknown_reference) is dismissed from the Mail simulator
+    with a reason. It stays as a record; nothing is attached anywhere. Any finance agent (there is no assigned one)."""
+    reason = _reason(reason)
+    email = await session.scalar(select(EmailMessage).where(EmailMessage.id == email_id).with_for_update()
+                                 .execution_options(populate_existing=True))
+    if email is None or email.direction != "in" or email.ticket_id is not None:
+        raise PurchaseError(404, "email_not_found", "No received email without a ticket has this id.")
+    if email.dismissed_at is not None:
+        return {"email_id": str(email.id), "dismissed": True, "changed": False}
+    email.dismissed_at, email.dismissed_by, email.dismiss_reason = _now(), str(agent_id), reason
+    publish(session, "p2p.invoice_email_dismissed", ticket_number=None, email_id=str(email.id), scope="no_ticket",
+            kind=email.kind, reason=F.mask_text(reason), by=str(agent_id))
+    log.info("unlinked_email_dismissed", extra={"kind": email.kind})
+    await session.flush()
+    return {"email_id": str(email.id), "dismissed": True, "changed": True}
+
+
 # ---------------------------------------------------------------- views (finance agents only)
 def _value_text(value) -> str | None:
     return None if value is None else _shown(value)

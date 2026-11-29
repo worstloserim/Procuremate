@@ -14,7 +14,7 @@ $services = @(
 foreach ($s in $services) {
     $folder = if ($s.folder) { $s.folder } else { $s.name }
     $run = if ($s.run) { $s.run } else { "uvicorn app.main:app --port $($s.port)" }
-    $title = if ($s.port) { "FinanceFlow $($s.name) :$($s.port)" } else { "FinanceFlow $($s.name)" }
+    $title = if ($s.port) { "ProcureMate $($s.name) :$($s.port)" } else { "ProcureMate $($s.name)" }
     $cmd = @"
 `$env:PYTHONUNBUFFERED = '1'
 & '$root\.venv\Scripts\Activate.ps1'

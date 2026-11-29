@@ -172,7 +172,7 @@ cannot be revoked while active users name that person as partner (`409 partner_i
 | `POST /versions/{id}/reprocess` | knowledge_admin | Process a failed version again |
 | `POST /search` | Signed-in user | Search within the caller's access |
 | `POST /citations/validate` | Signed-in user | Are these document versions still current and readable by the caller? |
-| `GET /admin/usage?from=&to=` | finance_admin or auditor (read only) | Exact embedding tokens from Knowledge's own `llm_usage` table (section 6.6) |
+| `GET /admin/usage?from=&to=` or `?all=true` | finance_admin, data_admin or auditor (read only) | Exact embedding tokens from Knowledge's own `llm_usage` table (section 6.6) |
 
 Embeddings call the `ollama` client's `embed()` directly (the same request LangChain's `OllamaEmbeddings` sends) because its reply carries `prompt_eval_count`. Every search query (`embed_query`) and every ingestion batch (`embed_document`) writes one `llm_usage` row; ingestion runs in the background with its own usage context (uploader, upload request id) and its own session. Readiness pings count in the metrics (`health_check`) but write no row.
 
@@ -241,7 +241,7 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 | `POST /v1/conversations/{id}/reopen` | Reopen an archived chat |
 | `POST /v1/messages/{id}/feedback` | Thumbs up or down |
 | `GET /admin/retention-policies` | finance_admin or auditor: current retention rules |
-| `GET /admin/usage?from=&to=` | finance_admin or auditor (read only): exact token usage, see 6.6 |
+| `GET /admin/usage?from=&to=` or `?all=true` | finance_admin, data_admin or auditor (read only): exact token usage, see 6.6 |
 
 ### 6.6 Token usage (added 24 Nov)
 
@@ -252,6 +252,8 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 - Steps: `contextualize`, `classify`, `generate`, `purchase`, `summarize`, `memory_embed`, `summary_embed`, `cache_hit` (Chat); `embed_query`, `embed_document` (Knowledge).
 - Rows are saved with the answer in the same commit (in a savepoint, so a usage problem never fails the answer); background work (summary, ingestion) has its own usage context and session.
 - `GET /admin/usage?from=&to=` (UTC days, both included, default today, at most 400 days): totals plus `by_day`, `by_step`, `by_model`, straight from the table. Chat adds Knowledge's own report as `knowledge` (or `"unavailable"`), because Chat cannot read Knowledge's database.
+- C0: `?all=true` reports from the first stored day. Totals and groups also carry `fallbacks` (successful calls after a failed attempt in the same request and step; calls without a request id are not counted). `price_missing` names the models of the fallback chains without an input/output price in `LLM_PRICES_INR`; Chat logs `llm_price_missing` (model names only) at startup. Their cost stays NULL, never a silent 0.
+- C0 Usage & cost page (frontend, finance admin and data admin): Today / This month / Date range / All time; tables by service, step (P2P steps shown "P2P (via Chat): …"), model and day; tokens, calls, failures, fallbacks, cache savings; CSV export built in the browser. A guard test (`services/chat/tests/test_usage_c0.py`) fails when code outside `app/llm/provider.py` names a model client (Groq SDK, ChatGroq, ChatOllama, Ollama `/api/chat`).
 
 ### 6.7 P2P Request agent (Batch P1.5, P2P_DESIGN sections 4, 8, 9, 10)
 
@@ -409,7 +411,10 @@ Details and commands: `README.md`, section "Run with Docker". The native scripts
 | Profile | Containers | RAM (about) |
 | --- | --- | --- |
 | `core` (default) | postgres (pgvector, PostgreSQL 18), redis, migrate (one-off `alembic upgrade head` for every service), identity, knowledge, chat, human_support, nginx | 2.5 GB |
-| `full` | core + rabbitmq (with management UI), minio (+ minio-init for the bucket), prometheus, grafana | 3 GB |
+| `full` | core + rabbitmq (with management UI), prometheus, grafana, postgres-exporter (+ pg-monitor-init), redis-exporter | 3 GB |
+| `storage` | minio (+ minio-init for the buckets). C1: separate because MinIO no longer publishes free images; `docker_up.ps1 -Profile storage` = full + storage once `MINIO_IMAGE` is set | +0.3 GB |
+
+- C1 exporters (full): `pg-monitor-init` creates or updates the user `ff_monitor` (role `pg_monitor` only: statistics, no table data; password from `MONITOR_DB_PASSWORD` in the root `.env`, read with psql `\getenv`, never a command argument). `postgres-exporter` (9187) and `redis-exporter` (9121) are reachable only inside the Docker network; Prometheus jobs `postgres` and `redis`; the ProcureMate "Service health" dashboard shows up, connections, database size, Redis memory, hits and misses; `docker_smoke` fails when either target is missing or down.
 
 - Same ports as native: services 8001-8004, bound to 127.0.0.1. Ollama stays on the Windows host (`http://host.docker.internal:11434`).
 - Mode of each service in Docker: Identity and Human Support only PostgreSQL. Knowledge: local folder on a Docker volume (`/data/files`) and in-process ingestion, as native; MinIO only with `STORAGE_BACKEND=s3`. Chat: Redis container for the cache, cold storage on a volume (`/data/cold`). RabbitMQ runs in `full` but no service uses it yet (section 13).

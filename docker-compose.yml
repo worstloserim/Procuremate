@@ -1,7 +1,9 @@
 # FinanceFlow AI in Docker (docs/P2P_DESIGN.md section 11; DESIGN.md section 3 "Run with Docker").
 #
 #   core (default):  postgres, redis, migrate, identity, knowledge, chat, human_support, p2p, p2p_worker, nginx
-#   full:            core + rabbitmq, minio (+ minio-init), prometheus, grafana
+#   full:            core + rabbitmq, prometheus, grafana, postgres-exporter (+ pg-monitor-init), redis-exporter
+#   storage:         minio (+ minio-init); C1: separate, because MinIO no longer publishes free images
+#                    (docker_up.ps1 -Profile storage = full + storage, once MINIO_IMAGE is set)
 #
 #   .\scripts\docker_up.ps1                 # core
 #   .\scripts\docker_up.ps1 -Profile full   # everything
@@ -25,7 +27,7 @@ x-python-service: &python-service
     redis:        { condition: service_healthy }
     migrate:      { condition: service_completed_successfully }
     rabbitmq:     { condition: service_healthy, required: false }   # only in the "full" profile
-    minio:        { condition: service_healthy, required: false }   # only in the "full" profile
+    minio:        { condition: service_healthy, required: false }   # only in the "storage" profile
 
 x-common-env: &common-env
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -246,7 +248,7 @@ services:
     # NOTE (Nov 2026): MinIO no longer publishes free images on Docker Hub / quay.io, so the default
     # cannot be pulled. Set MINIO_IMAGE / MINIO_MC_IMAGE in the root .env once an image is chosen.
     image: ${MINIO_IMAGE:-minio/minio:latest}
-    profiles: [full]
+    profiles: [storage]
     restart: unless-stopped
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
@@ -265,7 +267,7 @@ services:
 
   minio-init:   # creates the documents bucket once MinIO is up, then exits
     image: ${MINIO_MC_IMAGE:-minio/mc:latest}
-    profiles: [full]
+    profiles: [storage]
     restart: "no"
     depends_on:
       minio: { condition: service_healthy }
@@ -279,6 +281,52 @@ services:
         mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null &&
         mc mb --ignore-existing local/financeflow-documents &&
         mc mb --ignore-existing local/financeflow-p2p
+
+  # ---------------------------------------------------------------- C1: Redis and PostgreSQL exporters (full)
+  pg-monitor-init:   # creates / updates the read-only monitoring user ff_monitor (init.sh runs only on a new volume)
+    image: pgvector/pgvector:pg18
+    profiles: [full]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGPASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?add POSTGRES_SUPERUSER_PASSWORD to the root .env}
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:?add MONITOR_DB_PASSWORD to the root .env (read-only monitoring user ff_monitor)}
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        psql -v ON_ERROR_STOP=1 -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'ff_monitor'" | grep -q 1 ||
+        psql -v ON_ERROR_STOP=1 -qc "CREATE ROLE ff_monitor LOGIN" &&
+        printf '%s\n' '\getenv pw MONITOR_DB_PASSWORD'
+        "ALTER ROLE ff_monitor WITH LOGIN PASSWORD :'pw' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 5;"
+        "GRANT pg_monitor TO ff_monitor;" | psql -v ON_ERROR_STOP=1 -q &&
+        echo "ff_monitor ready (pg_monitor only: statistics, no table data)"
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    profiles: [full]
+    restart: unless-stopped
+    depends_on:
+      pg-monitor-init: { condition: service_completed_successfully }
+    environment:
+      DATA_SOURCE_URI: postgres:5432/postgres?sslmode=disable
+      DATA_SOURCE_USER: ff_monitor
+      DATA_SOURCE_PASS: ${MONITOR_DB_PASSWORD:?add MONITOR_DB_PASSWORD to the root .env}
+    expose: ["9187"]           # Prometheus only, inside the Docker network (no host port)
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.74.0
+    profiles: [full]
+    restart: unless-stopped
+    depends_on:
+      redis: { condition: service_healthy }
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    expose: ["9121"]
 
   prometheus:
     image: prom/prometheus:v3.5.0

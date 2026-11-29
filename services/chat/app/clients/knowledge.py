@@ -39,14 +39,15 @@ class KnowledgeClient:
     async def search(self, token: str, query: str, k: int) -> list[dict]:
         return (await self._post("/search", token, {"query": query, "k": k}))["chunks"]
 
-    async def usage(self, token: str, start, end) -> dict | None:
+    async def usage(self, token: str, start, end, *, all_time: bool = False) -> dict | None:
         """Knowledge's own /admin/usage (embedding tokens). Any problem -> None ("unavailable")."""
         try:
             async with httpx.AsyncClient(
                 base_url=self._base, timeout=self._timeout, transport=self._transport
             ) as client:
                 response = await client.get("/admin/usage", headers=self._headers(token),
-                                            params={"from": start.isoformat(), "to": end.isoformat()})
+                                            params={"all": "true"} if all_time else
+                                            {"from": start.isoformat(), "to": end.isoformat()})
             response.raise_for_status()
             return response.json()
         except Exception:

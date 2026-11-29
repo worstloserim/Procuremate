@@ -32,9 +32,9 @@ if (-not (Test-DockerRunning)) { Bad "Docker Desktop is not running."; exit 1 }
 # ---------- 1. Containers ----------
 Write-Host "`n1. Containers" -ForegroundColor Cyan
 $rows = Compose ps --all --format json | Where-Object { $_ -match "^\s*[\[{]" } | ForEach-Object { $_ | ConvertFrom-Json } | ForEach-Object { $_ }
-if (-not $rows) { Bad "no FinanceFlow containers. Start them: .\scripts\docker_up.ps1"; exit 1 }
+if (-not $rows) { Bad "no ProcureMate containers. Start them: .\scripts\docker_up.ps1"; exit 1 }
 foreach ($c in $rows) {
-    if ($c.Service -in "migrate", "minio-init") {
+    if ($c.Service -in "migrate", "minio-init", "pg-monitor-init") {   # one-off containers: exit 0 is fine
         if ($c.State -eq "exited" -and $c.ExitCode -eq 0) { Ok "$($c.Service): finished" }
         else { Bad "$($c.Service): $($c.State) (exit $($c.ExitCode)). Logs: docker compose logs $($c.Service)"; $script:failed++ }
     } elseif ($c.State -ne "running") {
@@ -144,6 +144,11 @@ if (-not $promPort -and -not $grafPort) {
         $t = Expect "Prometheus /api/v1/targets" GET "$prom/api/v1/targets?state=active" 200
         try { $targets = ($t.body | ConvertFrom-Json).data.activeTargets } catch { $targets = @() }
         if (-not $targets) { Bad "Prometheus has no active targets"; $script:failed++ }
+        # C1: the Redis and PostgreSQL exporters must be scraped too (full profile)
+        $jobs = @($targets | ForEach-Object { $_.labels.job })
+        foreach ($needed in @("postgres", "redis")) {
+            if ($jobs -notcontains $needed) { Bad "Prometheus has no $needed target (exporter missing)"; $script:failed++ }
+        }
         foreach ($target in $targets) {
             $job = $target.labels.job
             if ($target.health -eq "up") { Ok "Prometheus target $job is up" }

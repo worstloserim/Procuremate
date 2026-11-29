@@ -242,7 +242,7 @@ def _build(doc: PoDocument) -> list[list[bytes]]:
         p.paragraph(note, size=9.5, gap=2)
     p.paragraph(f"Please confirm the delivery date by replying to the purchase order email with the reference "
                 f"\"{doc.reference}\" in the subject. We never accept bank details by email.", size=9.5, gap=10)
-    p.paragraph(f"For {c.get('legal_name') or ''}. This purchase order was issued through FinanceFlow.", size=8.5)
+    p.paragraph(f"For {c.get('legal_name') or ''}. This purchase order was issued through ProcureMate.", size=8.5)
     return p.pages
 
 
@@ -254,7 +254,7 @@ def _assemble(pages: list[list[bytes]], title: str) -> bytes:
     objects.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode())
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
-    objects.append(b"<< /Title (%s) /Producer (FinanceFlow P2P) >>" % _pdf_text(title))
+    objects.append(b"<< /Title (%s) /Producer (ProcureMate P2P) >>" % _pdf_text(title))
     for i, commands in enumerate(pages):
         content = b"\n".join(commands)
         objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W} {PAGE_H}] "

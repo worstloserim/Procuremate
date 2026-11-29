@@ -23,6 +23,7 @@ export const SCREENS = [
   { id: "documents", label: "Documents", roles: ["knowledge_admin"] },
   { id: "users", label: "User admin", roles: ["finance_admin"] },
   { id: "retention", label: "Retention", roles: ["finance_admin", "auditor"] },
+  { id: "usage", label: "Usage & cost", roles: ["finance_admin", "data_admin"] },   // C0
   { id: "dataadmin", label: "Data admin", roles: ["data_admin", "procurement"] },
   { id: "myprojects", label: "My projects", roles: ["partner"] },
   { id: "approvals", label: "Approvals", roles: ["partner"] },

@@ -324,7 +324,19 @@ export function mailFlagText(flag, message) {
 
 /** P3.1: a delivery + invoice email that was not attached to any PO (red pill in the Mail simulator). */
 export function isUnmatched(message) {
+  if (message?.dismissed) return false;     // C1: a dismissed email is a record, no longer red
   return (message?.flags || []).some((f) => f === "unknown_reference" || f === "unknown_po_reference");
+}
+
+/** C1: the Mail simulator search query ("" -> no filter). */
+export function mailSearchPath(text) {
+  const q = String(text ?? "").trim().slice(0, 100);
+  return q ? `/mail/simulator/messages?limit=100&q=${encodeURIComponent(q)}` : "/mail/simulator/messages?limit=100";
+}
+
+/** C1: finance agents dismiss a received email with no ticket. */
+export function canDismissMail(roles, message) {
+  return (roles || []).includes("finance_support_agent") && Boolean(message?.can_dismiss);
 }
 
 export function quoteFlagText(flag) {

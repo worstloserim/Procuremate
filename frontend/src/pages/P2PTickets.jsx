@@ -168,6 +168,9 @@ export default function P2PTickets({ user, ticket = null, go }) {
               <SelectionBox key={detail.rfq.selection?.recommended_quote_id ?? "none"} t={detail} userId={user.id}
                 agents={agents} onSaved={changed} failed={failed} />
             )}
+            {agent && detail.fresh_rfq && (detail.fresh_rfq.can_stop || detail.fresh_rfq.awaiting_extension) && (
+              <FreshRfqPanel t={detail} userId={user.id} onSaved={changed} failed={failed} />
+            )}
             {agent && detail.exception && <ExceptionPanel t={detail} onSaved={changed} failed={failed} />}
             {agent && detail.finance && <FinancePanel t={detail} onSaved={changed} failed={failed} />}
             {agent && detail.match && <MatchPanel t={detail} />}
@@ -451,6 +454,62 @@ function ReasonAction({ label, placeholder = "Reason (kept in the audit trail)",
       <ActionButton disabled={Boolean(problem)} onClick={go}>{submit || label.replace("…", "")}</ActionButton>
       <button type="button" className="ghost small" onClick={() => setOpen(false)}>Cancel</button>
       <ErrorNote error={error} />
+    </div>
+  );
+}
+
+/** C1: the assigned agent stops a fresh RFQ (a reason), then asks the old vendor to extend its quote or closes the
+ *  ticket. After "extend", the agent enters the vendor's new validity date and the PO is raised. */
+function FreshRfqPanel({ t, userId, onSaved, failed }) {
+  const f = t.fresh_rfq;
+  const n = t.ticket_number;
+  const mine = t.assigned_agent_id === userId;
+  const [until, setUntil] = useState("");
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState(null);
+  const stop = (next) => (why) => call("p2p", `/tickets/${n}/rfq/stop-fresh`, { method: "POST", json: { reason: why, next } });
+  async function extend() {
+    setError(null);
+    try {
+      await call("p2p", `/tickets/${n}/rfq/extend-quote`, { method: "POST", json: { valid_until: until, reason: reason.trim() } });
+      await onSaved();
+    } catch (err) {
+      await failed(setError)(err);
+    }
+  }
+  return (
+    <div className="card">
+      <h4>Fresh RFQ <span className="pill">round {f.round}</span></h4>
+      {!mine && <p className="muted small">Only the assigned finance agent can stop the fresh RFQ or extend the quote.</p>}
+      {mine && f.can_stop && (
+        <>
+          <p className="muted small">
+            Stop asking for fresh quotes, then either ask the old vendor to extend its expired quote or close the ticket.
+            Every timer of this RFQ stops.
+          </p>
+          <div className="row">
+            <ReasonAction label="Stop and ask to extend the quote…" send={stop("extend_quote")} onSaved={onSaved}
+              failed={failed} submit="Stop and ask vendor" />
+            <ReasonAction label="Stop and close the ticket…" send={stop("close")} onSaved={onSaved} failed={failed}
+              submit="Stop and close" />
+          </div>
+        </>
+      )}
+      {mine && f.awaiting_extension && (
+        <>
+          <p className="muted small">
+            The old vendor was asked to extend its quote. Enter the new validity date from the vendor's reply; the
+            purchase order is then raised (every PO check and the budget run again).
+          </p>
+          <div className="row tight">
+            <label>Valid until <input type="date" value={until} onChange={(e) => setUntil(e.target.value)} /></label>
+            <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={MAX_REASON}
+              placeholder="Reason (e.g. vendor email of today)" aria-label="Extend quote reason" />
+            <ActionButton disabled={!until || !reason.trim()} onClick={extend}>Extend quote and raise PO</ActionButton>
+          </div>
+          <ErrorNote error={error} />
+        </>
+      )}
     </div>
   );
 }

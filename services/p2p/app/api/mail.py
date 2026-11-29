@@ -1,6 +1,8 @@
 """Mail simulator page (owner decision Q3, 25 Nov; docs/P2P_DESIGN.md section 11).
 
   GET  /mail/simulator/messages         the latest emails, sent and received (newest first). Read only.
+                                        C1: q= searches subject and ticket number.
+  POST /mail/simulator/messages/{id}/dismiss  C1: a received email with no ticket, with a reason (finance agents).
                                         Roles: finance agents, data admin, finance admin and auditor.
   POST /mail/simulator/vendor-replies   P2.2: add a simulated vendor reply to an RFQ (multipart form: reference
                                         "RT0000012 / V0003", from_address, text and/or one PDF). Roles: finance
@@ -19,6 +21,7 @@ import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
 from ff_auth import UserPrincipal
 from ff_observability.request_id import get_request_id
 from sqlalchemy import select
@@ -45,14 +48,17 @@ MAX_REPLY_TEXT = 50_000
 
 
 def message_view(m: EmailMessage, ticket_numbers: dict, files: dict) -> dict:
-    return {"message_id": m.message_id, "kind": m.kind, "status": m.status, "mail_mode": m.mail_mode,
+    return {"id": str(m.id), "message_id": m.message_id, "kind": m.kind, "status": m.status, "mail_mode": m.mail_mode,
             "direction": m.direction, "ticket_number": ticket_numbers.get(m.ticket_id), "from": m.from_address,
             "to": m.to_addresses, "cc": m.cc_addresses, "subject": m.subject, "body": m.body,
             "flags": sorted(k for k, v in (m.flags or {}).items() if v),
             "attachments": [{"file_name": a.file_name, "size_bytes": a.size_bytes, "stored": a.stored,
                              "problem": a.problem} for a in files.get(m.id, [])],
             "created_at": m.created_at.isoformat() if m.created_at else None,
-            "sent_at": m.sent_at.isoformat() if m.sent_at else None}
+            "sent_at": m.sent_at.isoformat() if m.sent_at else None,
+            # C1: an inbound email with no ticket can be dismissed with a reason (finance agents)
+            "dismissed": m.dismissed_at is not None, "dismiss_reason": m.dismiss_reason,
+            "can_dismiss": m.direction == "in" and m.ticket_id is None and m.dismissed_at is None}
 
 
 def _simulator_only() -> None:
@@ -62,10 +68,12 @@ def _simulator_only() -> None:
 
 @router.get("/simulator/messages")
 async def simulator_messages(limit: int = Query(default=50, ge=1, le=INBOX_LIMIT),
+                             q: str | None = Query(default=None, max_length=100),
                              user: UserPrincipal = Depends(auth.require_role(*MAIL_READERS)),
                              session: AsyncSession = Depends(get_session)) -> dict:
+    """C1: q= searches the subject (RFQ and PO references, e.g. "PO/2026-27/00001") and the ticket number."""
     _simulator_only()
-    messages = await get_mail_adapter().inbox(session, limit)
+    messages = await get_mail_adapter().inbox(session, limit, q)
     ids = {m.ticket_id for m in messages if m.ticket_id}
     numbers = {}
     if ids:
@@ -77,6 +85,19 @@ async def simulator_messages(limit: int = Query(default=50, ge=1, le=INBOX_LIMIT
         for a in (await session.scalars(select(EmailAttachment).where(EmailAttachment.email_id.in_(with_files)))).all():
             files.setdefault(a.email_id, []).append(a)
     return {"messages": [message_view(m, numbers, files) for m in messages]}
+
+
+class DismissBody(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/simulator/messages/{email_id}/dismiss")
+async def dismiss_message(email_id: uuid.UUID, body: DismissBody,
+                          user: UserPrincipal = Depends(auth.require_role("finance_support_agent")),
+                          session: AsyncSession = Depends(get_session)) -> dict:
+    """C1: dismiss a received email that belongs to no ticket (with a reason). The email is kept."""
+    _simulator_only()
+    return await commit_or_keep(session, INVOICES.dismiss_unlinked(session, user.user_id, email_id, body.reason))
 
 
 def get_quote_reader():

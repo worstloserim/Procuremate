@@ -10,4 +10,4 @@ function Get-FFToken($email) {
 
 function FF-Auth($token) { @{ Authorization = "Bearer $token" } }
 
-"FinanceFlow helpers ready: Get-FFToken, FF-Auth"
+"ProcureMate helpers ready: Get-FFToken, FF-Auth"

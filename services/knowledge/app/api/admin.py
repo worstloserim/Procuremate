@@ -18,10 +18,14 @@ MAX_DAYS = 400
 async def usage_report(
     start: date | None = Query(default=None, alias="from", description="first day (UTC), default today"),
     end: date | None = Query(default=None, alias="to", description="last day (UTC, included), default today"),
-    user: UserPrincipal = Depends(auth.require_role("finance_admin", "auditor")),  # read-only view
+    all_time: bool = Query(default=False, alias="all", description="C0: every stored row (from the first day)"),
+    # C0: the Usage & cost page is for finance admins and data admins; auditors keep their read-only view
+    user: UserPrincipal = Depends(auth.require_role("finance_admin", "data_admin", "auditor")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     today = datetime.now(timezone.utc).date()
+    if all_time:
+        return await usage.report(session, await usage.earliest_day(session) or today, today)
     start, end = start or today, end or today
     if end < start:
         raise HTTPException(422, "'to' must not be before 'from'.")

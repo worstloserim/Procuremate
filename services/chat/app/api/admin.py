@@ -48,17 +48,33 @@ def _period(start: date | None, end: date | None) -> tuple[date, date]:
     return start, end
 
 
+def chain_models() -> list[tuple[str, str]]:
+    """Every model the provider may call (light and heavy chains, plus the local fallback)."""
+    s = get_settings()
+    chain = [("groq", s.groq_light_model), ("groq", s.groq_heavy_model)]
+    return chain + ([("ollama", s.ollama_chat_model)] if s.ollama_chat_model else [])
+
+
 @router.get("/admin/usage")
 async def usage_report(
     start: date | None = Query(default=None, alias="from", description="first day (UTC), default today"),
     end: date | None = Query(default=None, alias="to", description="last day (UTC, included), default today"),
-    user: UserPrincipal = Depends(auth.require_role("finance_admin", "auditor")),  # read-only view
+    all_time: bool = Query(default=False, alias="all", description="C0: every stored row (from the first day)"),
+    # C0: the Usage & cost page is for finance admins and data admins; auditors keep their read-only view
+    user: UserPrincipal = Depends(auth.require_role("finance_admin", "data_admin", "auditor")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    """Exact totals from the llm_usage table (not from Prometheus): calls, tokens, saved, cost,
-    by day, step and model. Knowledge's own numbers (embeddings) come from Knowledge's /admin/usage."""
-    start, end = _period(start, end)
+    """Exact totals from the llm_usage table (not from Prometheus): calls, failures, fallbacks, tokens, saved,
+    cost, by day, step and model. Knowledge's own numbers (embeddings) come from Knowledge's /admin/usage.
+    price_missing (C0): models of the fallback chains with no price in LLM_PRICES_INR (their cost is NULL)."""
+    if all_time:
+        today = datetime.now(timezone.utc).date()
+        start, end = await usage.earliest_day(session) or today, today
+    else:
+        start, end = _period(start, end)
     result = await usage.report(session, start, end)
-    knowledge = await wiring.pipeline.knowledge.usage(user.token, start, end)
+    result["all_time"] = all_time
+    result["price_missing"] = usage.missing_prices(chain_models())
+    knowledge = await wiring.pipeline.knowledge.usage(user.token, start, end, all_time=all_time)
     result["knowledge"] = knowledge if knowledge is not None else "unavailable"
     return result

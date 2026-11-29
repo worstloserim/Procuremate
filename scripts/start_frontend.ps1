@@ -9,7 +9,7 @@ if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
 }
 $cmd = @"
 Set-Location '$frontend'
-`$Host.UI.RawUI.WindowTitle = 'FinanceFlow frontend :5173'
+`$Host.UI.RawUI.WindowTitle = 'ProcureMate frontend :5173'
 npm run dev
 "@
 Start-Process powershell -ArgumentList "-NoExit", "-Command", $cmd

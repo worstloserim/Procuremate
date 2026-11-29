@@ -20,11 +20,23 @@ async def check_database() -> None:
     await ping_database(engine)
 
 
+def warn_missing_prices() -> list[str]:
+    """C0: a model in a fallback chain without a price in LLM_PRICES_INR is never a silent 0 (its cost is NULL);
+    the startup log names it (model names only) and the Usage & cost page shows the same list."""
+    from app.api.admin import chain_models
+    from app.llm import usage
+    missing = usage.missing_prices(chain_models())
+    if missing:
+        log.warning("llm_price_missing", extra={"models": missing})
+    return missing
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("chat_starting", extra={"light_model": settings.groq_light_model,
                                      "heavy_model": settings.groq_heavy_model,
                                      "cache": settings.cache_enabled})
+    warn_missing_prices()
     yield
     await engine.dispose()
     log.info("chat_stopped")

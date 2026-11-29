@@ -195,7 +195,7 @@ async def raise_sourcing_ticket(session: AsyncSession, identity: IdentityClient,
                         f"Ticket: {rt.ticket_number}", f"Item: {what}", f"Specification: {spec}",
                         f"Wanted by: {req.need_by.isoformat()} (noted, not promised)",
                         f"Project / task: {project.project_code} / {task.task_code}", "",
-                        "Please open FinanceFlow > P2P tickets > Sourcing and add an update, a wait-until date, "
+                        "Please open ProcureMate > P2P tickets > Sourcing and add an update, a wait-until date, "
                         "Not available (with a reason) or Vendor found (vendor, unit price, lead time)."]))
 
     req.status, req.manager_id, req.updated_at = "submitted", P._manager_id(person), now

@@ -23,14 +23,14 @@ test("menu follows the roles", () => {
   // P1.6: the read-only Mail simulator for finance agents, data admin, finance admin and auditor
   assert.deepEqual(ids(["finance_support_agent"]), ["chat", "myrequests", "desk", "p2ptickets", "mailsim", "account"]);
   assert.deepEqual(ids(["knowledge_admin"]), ["chat", "myrequests", "documents", "account"]);
-  assert.deepEqual(ids(["finance_admin"]), ["chat", "myrequests", "users", "retention", "mailsim", "account"]);
+  assert.deepEqual(ids(["finance_admin"]), ["chat", "myrequests", "users", "retention", "usage", "mailsim", "account"]);
   assert.deepEqual(ids(["auditor"]), ["chat", "myrequests", "retention", "mailsim", "account"]);
 });
 
 test("the P2P roles get their pages: Data admin for data_admin and procurement, My projects for partners", () => {
   for (const role of ["data_admin", "procurement", "partner"]) assert.ok(ALL_ROLES.includes(role));
   const ids = (roles) => screensFor(roles).map((s) => s.id);
-  assert.deepEqual(ids(["data_admin"]), ["chat", "myrequests", "dataadmin", "mailsim", "account"]);   // P1.6
+  assert.deepEqual(ids(["data_admin"]), ["chat", "myrequests", "usage", "dataadmin", "mailsim", "account"]);   // P1.6, C0
   // P2.2 (owner decision B3): procurement adds vendor replies on the Mail simulator page
   assert.deepEqual(ids(["procurement"]), ["chat", "myrequests", "p2ptickets", "dataadmin", "mailsim", "account"]);
   assert.deepEqual(ids(["employee", "partner"]), ["chat", "myrequests", "myprojects", "approvals", "account"]);

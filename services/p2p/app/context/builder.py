@@ -13,11 +13,14 @@ outbox event), and nothing is sent to a model (no prompt change; middleware step
 """
 import uuid
 from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.identity import IdentityClient, IdentityUnavailable
+from app.tools import check as CHECK
 from app.models import (DecisionTrace, PurchaseOrder, Requisition, RequisitionLine, Ticket, TicketLink, TraceLink,
                         Vendor)
 
@@ -137,7 +140,21 @@ async def people_names(identity: IdentityClient | None) -> dict[str, str]:
 
 
 def _money(value) -> str:
-    return f"₹{value}" if value not in (None, "") else "an amount"
+    """C1: Indian grouping in plain text, "Rs 1,67,000" (paise only when not .00)."""
+    if value in (None, ""):
+        return "an amount"
+    try:
+        return "Rs " + CHECK.inr(Decimal(str(value))).removeprefix("₹")
+    except (InvalidOperation, ValueError):
+        return "an amount"
+
+
+def _day(value) -> str:
+    """C1: "2026-11-29" -> "29 Nov 2026" (anything else as it is)."""
+    try:
+        return date.fromisoformat(str(value)[:10]).strftime("%d %b %Y").lstrip("0")
+    except ValueError:
+        return str(value) if value else "a date"
 
 
 def what_text(kind: str, proposal: dict, resolution: dict, names: dict[str, str]) -> str:
@@ -173,7 +190,7 @@ def what_text(kind: str, proposal: dict, resolution: dict, names: dict[str, str]
     if kind == "penalty_waived":
         return f"Late-delivery penalty waived: {_money(r.get('waived'))}"
     if kind == "payment_recorded":
-        return f"Payment recorded: {_money(r.get('paid'))} paid on {r.get('paid_on')}"
+        return f"Payment recorded: {_money(r.get('paid'))} paid on {_day(r.get('paid_on'))}"
     if kind == "payment_reversed":
         return "Payment reversed"
     return kind.replace("_", " ").capitalize()

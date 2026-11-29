@@ -53,7 +53,7 @@ test("sidebar sections and items follow the old tab rules; My profile is in the 
   assert.deepEqual(navIds(["procurement"]),
     [["main", ["home", "chat", "myrequests"]], ["work", ["p2ptickets", "mailsim"]], ["admin", ["dataadmin"]]]);
   assert.deepEqual(navIds(["finance_admin"]),
-    [["main", ["home", "chat", "myrequests"]], ["work", ["mailsim"]], ["admin", ["users", "retention"]]]);
+    [["main", ["home", "chat", "myrequests"]], ["work", ["mailsim"]], ["admin", ["users", "retention", "usage"]]]);
   assert.deepEqual(navIds(["knowledge_admin"]), [["main", ["home", "chat", "myrequests"]], ["admin", ["documents"]]]);
   for (const role of ALL_ROLES) {
     const items = navFor([role]).flatMap((s) => s.items);

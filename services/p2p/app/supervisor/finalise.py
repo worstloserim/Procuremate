@@ -238,7 +238,7 @@ async def recommend(session: AsyncSession, identity: IdentityClient, rfq: Rfq, t
         lines.append(f"This is below the minimum of {rfq.min_quotes} quotes: go ahead with fewer, or add vendors.")
     if result.meets_need_by is False:
         lines.append(f"No quote can deliver by the need-by date {req.need_by.isoformat()}.")
-    lines += ["", "Finalise it, or pick another quote with a reason, in FinanceFlow > P2P tickets > RFQ."]
+    lines += ["", "Finalise it, or pick another quote with a reason, in ProcureMate > P2P tickets > RFQ."]
     await T.add_note(session, ticket, "work", " ".join(x for x in lines if x and "|" not in x),
                      author_id=T.BOT, author_type="bot", on_behalf_of=ticket.requester_id)
     if agent:

@@ -1,7 +1,7 @@
 {
   "uid": "procuremate-llm",
   "title": "ProcureMate - LLM tokens and cost",
-  "description": "Tokens and cost per day by tier, model and step; model speed, fallbacks, failures, guard blocks.",
+  "description": "Tokens and cost per day by tier, model and step; model speed, fallbacks, failures, guard blocks. Exact totals: Usage & cost page.",
   "tags": [
     "procuremate",
     "llm"
@@ -118,7 +118,7 @@
       "id": 3,
       "type": "stat",
       "title": "Cost in the period (INR)",
-      "description": "From LLM_PRICES_INR. 0 when no prices are set. Exact numbers: GET /admin/usage.",
+      "description": "From LLM_PRICES_INR. A model without a price adds nothing here; the Usage & cost page names it. Exact totals: Usage & cost page.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -997,7 +997,7 @@
       "targets": [],
       "options": {
         "mode": "markdown",
-        "content": "Prometheus numbers are close, not exact (a restart or a scrape gap can lose a few). The exact token and cost numbers are in `llm_usage`: `GET /admin/usage` (finance admin, auditor). Days are 24-hour windows."
+        "content": "**Exact totals: Usage & cost page** (ProcureMate > Admin > Usage & cost, finance admin and data admin). Prometheus numbers are close, not exact (a restart or a scrape gap can lose a few); the page reads `llm_usage` through `GET /admin/usage`. Days are 24-hour windows."
       }
     }
   ]

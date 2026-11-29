@@ -271,7 +271,7 @@ async def _alert_agent(session: AsyncSession, ticket: Ticket, line: RequisitionL
     lines.append("Asked: " + (", ".join(_vendor_text(v) for v in asked) if asked else "nobody"))
     if skipped:
         lines.append("Not sent, no quote email in master data: " + ", ".join(_vendor_text(v) for v in skipped))
-    lines += ["", "Please add vendors and their item mapping in FinanceFlow > Data admin, or go ahead with fewer "
+    lines += ["", "Please add vendors and their item mapping in ProcureMate > Data admin, or go ahead with fewer "
                   "quotes. Your decision is noted on the ticket as a work note."]
     await MAIL.send(session, kind="rfq_agent_alert", to=[agent],
                     subject=f"RFQ {ticket.ticket_number}: only {len(asked)} of {minimum} vendors asked",
@@ -359,7 +359,7 @@ async def _agent_check(session: AsyncSession, ticket: Ticket, rfq: Rfq, rows: li
                             *([f"Declined: {declined_text}"] if declined else []),
                             f"No reply yet: {missing_text}", "",
                             "Can we go ahead with the quotes received? Please answer with a work note on the "
-                            "ticket in FinanceFlow > P2P tickets."]),
+                            "ticket in ProcureMate > P2P tickets."]),
                         ticket=ticket)
     publish(session, "p2p.rfq_agent_check_sent", ticket_number=ticket.ticket_number, rfq_id=str(rfq.id),
             received=len(arrived), asked=len(asked), declined=len(declined),

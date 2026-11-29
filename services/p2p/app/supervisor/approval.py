@@ -123,7 +123,7 @@ def approval_email(*, ticket: Ticket, requester: dict, line: RequisitionLine, it
         f"Project / task: {project.project_code} / {task.task_code}",
         f"Need by: {req.need_by.isoformat()}", "",
         *([*extra_lines, ""] if extra_lines else []),     # P2.3: round 2 (final quote > 10% above the approval)
-        "Please open FinanceFlow and approve or reject it in the Approvals tab. A rejection needs a reason, which "
+        "Please open ProcureMate and approve or reject it in the Approvals tab. A rejection needs a reason, which "
         "is shared with the requester.",
         f"This is the only email for this request. Without a decision the ticket closes on day {wait_days}.",
     ])

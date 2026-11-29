@@ -197,7 +197,11 @@ _TOTALS = """
     coalesce(sum(cost_inr), 0)                                           AS cost_inr,
     coalesce(sum(cost_saved_inr), 0)                                     AS cost_saved_inr,
     count(*) FILTER (WHERE provider <> 'cache' AND success AND prompt_tokens IS NULL) AS usage_missing,
-    count(*) FILTER (WHERE provider <> 'cache' AND prompt_tokens IS NOT NULL AND cost_inr IS NULL) AS cost_missing
+    count(*) FILTER (WHERE provider <> 'cache' AND prompt_tokens IS NOT NULL AND cost_inr IS NULL) AS cost_missing,
+    count(*) FILTER (WHERE provider <> 'cache' AND success AND request_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM llm_usage f WHERE f.request_id = llm_usage.request_id AND f.step = llm_usage.step
+          AND NOT f.success AND f.provider <> 'cache' AND f.created_at <= llm_usage.created_at
+          AND f.id <> llm_usage.id))                                     AS fallbacks
 """
 _WHERE = "WHERE created_at >= :start AND created_at < :end"
 _GROUPS = {  # name: (columns to select, columns to group by)
@@ -212,6 +216,24 @@ def _clean(row) -> dict:
     for key, value in dict(row).items():
         out[key] = round(float(value), 6) if isinstance(value, Decimal) else value
     return out
+
+
+def missing_prices(chain: list[tuple[str, str]]) -> list[str]:
+    """C0: hosted models in a fallback chain with no input/output price in LLM_PRICES_INR. Their cost would be
+    NULL (never a silent 0), so the startup log and the Usage & cost page name them. Ollama is free."""
+    prices = get_settings().llm_prices_inr
+    out = []
+    for provider, model in chain:
+        price = prices.get(model) or {}
+        if provider != "ollama" and (price.get("input") is None or price.get("output") is None) and model not in out:
+            out.append(model)
+    return out
+
+
+async def earliest_day(session: AsyncSession) -> date | None:
+    """C0 "all time": the first UTC day with a usage row (None = no rows)."""
+    first = await session.scalar(text("SELECT min(created_at) FROM llm_usage"))
+    return first.astimezone(timezone.utc).date() if first else None
 
 
 async def report(session: AsyncSession, start: date, end: date) -> dict:

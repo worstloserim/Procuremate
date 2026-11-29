@@ -76,7 +76,7 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - Installed natively: PostgreSQL 18 + pgvector, Memurai, Ollama, Prometheus (`C:\financeflow\tools\prometheus`),
   Grafana. Groq API key only in `services\chat\.env`. JWT private key in `C:\Users\dhire\.financeflow\`.
 - Docker (added 23 Nov, see README "Run with Docker" and DESIGN.md 12.1): `docker-compose.yml`, profiles `core`
-  (default) and `full`. Scripts: `docker_up.ps1 -Profile core|full`, `docker_down.ps1`, `docker_smoke.ps1`,
+  (default), `full` (monitoring, RabbitMQ, Redis/PostgreSQL exporters) and `storage` (MinIO, C1). Scripts: `docker_up.ps1 -Profile core|full`, `docker_down.ps1`, `docker_smoke.ps1`,
   `docker_seed.ps1`, `use_docker.ps1` / `use_native.ps1` (as Administrator; switch between the two setups).
   Native and Docker use the same ports, so only one runs at a time. Ollama stays on the host.
   Python images install `docker/requirements.lock.txt` (exact .venv versions); regenerate it after changing
@@ -105,8 +105,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 34, Chat 350, Human Support 6, P2P 507, ff_auth 10, Docker files 70
-(`docker\tests`), frontend 139.
+Tests today: Identity 89, Knowledge 34, Chat 356, Human Support 6, P2P 517, ff_auth 10, Docker files 72
+(`docker\tests`), frontend 145.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -117,7 +117,8 @@ Tests today: Identity 89, Knowledge 34, Chat 350, Human Support 6, P2P 507, ff_a
 - `MIN_SCORE` (0.60) and `MEMORY_MIN_SIMILARITY` (0.60) values, from an evaluation set.
 - When to move from the demo setup (local folder, in-process ingestion, Chat reading support replies) to MinIO and RabbitMQ.
 - Which S3 image to run in Docker: MinIO no longer publishes free images (`minio/minio`, `minio/mc` cannot be pulled);
-  set `MINIO_IMAGE` / `MINIO_MC_IMAGE` in the root `.env` once chosen.
+  set `MINIO_IMAGE` / `MINIO_MC_IMAGE` in the root `.env` once chosen, then `docker_up.ps1 -Profile storage`
+  (C1: minio and minio-init moved to the `storage` profile, so `-Profile full` works without them).
 
 ## Working rules (all batches)
 - Read CLAUDE.md, DESIGN.md and docs/P2P_DESIGN.md before any change.
@@ -495,19 +496,17 @@ Tests today: Identity 89, Knowledge 34, Chat 350, Human Support 6, P2P 507, ff_a
     and price as history; Vendor found again replaces them.
 
 ## P2P open items for later batches
-- C1 cleanup batch, SECURITY FIX (owner decision 29 Nov): GET /tickets/{n} returns "rfq" (vendor ratings, quote
-  prices) to procurement readers on sourcing RTs; only the frontend hides it. Make it finance-agent only in the API.
-- P4.2 follow-ups: Redis and PostgreSQL exporters (new images; Grafana has text panels today); the context builder
+- P4.2 follow-ups: the context builder
   feeding AI steps (middleware step 3, e.g. the quote reason "this vendor delivered late twice"; needs a prompt change
   and an owner decision); exact per-day paid amounts (today: today / 7d / 30d gauges); delivery and deduction traces;
   trace outcomes (on time?) are never filled in yet; alert rules on the new metrics (worker heartbeat, overdue timers).
 - P4.1 follow-ups: TDS rates per vendor (section 14; today the agent enters TDS as a deduction); real bank / ERP
   link (the bot never pays). (Done 29 Nov: an FT of a closed RT can be reassigned, see the P4.1 section.)
 - Send to procurement when all vendors decline (today the ticket closes, owner decision 28 Nov, P2.3a).
-- Fresh RFQ "the agent can stop it" (section 6; owner decision Q8, 28 Nov): what happens after a stop is open.
 - PO amendments (po_versions) come later; one PO per ticket today.
 - P2.3 follow-ups: round-2 rejection: allow the agent to pick another quote instead of closing the ticket (owner
   to decide later).
+- Mail simulator: dismiss is for received emails with no ticket (C1); a "link to ticket" button is still open.
 - P2.2 follow-ups: real inbound mail (Graph) reuses `inbound.find_reference()` on the subject; an agent button
   "ask the vendor again" for missing fields after the one automatic email; OCR for scanned PDFs; quote validity
   expiry (section 6 "Quote expires before PO") comes with the 48 h finalise batch.
@@ -874,3 +873,58 @@ Tests today: Identity 89, Knowledge 34, Chat 350, Human Support 6, P2P 507, ff_a
   - Docker: `docker/tests/test_monitoring_files.py`.
 - docker_up -Profile full still fails on the MinIO image (open decision). P4.2 ran core, then `docker compose
   --profile full up -d --no-build prometheus grafana`.
+
+## C0 + C1: usage and cost page, cleanup (owner decisions 29 Nov; DESIGN.md 6.6 and 12.1, P2P_DESIGN.md sections 4, 6)
+- No migration, no new library. One new root `.env` key the owner adds: `MONITOR_DB_PASSWORD` (placeholder in
+  `.env.example`).
+- C0 usage and cost:
+  - Chat and Knowledge `usage.py` (still identical apart from SERVICE): `fallbacks` in totals and groups (a success
+    after a failed attempt in the same request and step; no request id = not counted), `earliest_day()` for
+    `?all=true`, `missing_prices(chain)`.
+  - `/admin/usage` (Chat, Knowledge): finance_admin, data_admin, auditor; Chat returns `price_missing` and
+    `all_time`.
+  - Chat startup logs `llm_price_missing {models}` (`main.warn_missing_prices`).
+  - Frontend `pages/Usage.jsx` + `lib/usage.js` (screen `usage`, #/usage, finance admin and data admin):
+    - periods Today, This month, Range, All time;
+    - tables by service, step, model and day; P2P steps read "P2P (via Chat): …";
+    - a red note for models with no price; CSV export built in the browser.
+  - Guard test `services/chat/tests/test_usage_c0.py`: an AST scan of services/*/app for Groq/ChatGroq/ChatOllama
+    names and Ollama /api/chat outside `app/llm/provider.py`.
+  - Grafana LLM dashboard: "Exact totals: Usage & cost page".
+- C1 cleanup:
+  - User-facing "FinanceFlow" -> "ProcureMate":
+    - PO PDF footer and Producer, emails (approval, finalise, rfq, sourcing), Identity's internal 403 text, script
+      messages and window titles;
+    - internal names, image names, the scheduled task name and the seed admin name stay;
+    - `test_c1.py` checks P2P string constants.
+  - Security: GET /tickets/{n} sets `rfq` to None for non-agents; procurement keeps `sourcing`. Tests `test_c1.py`.
+  - Mail simulator:
+    - GET /mail/simulator/messages?q= (subject ILIKE, escaped; or the ticket number via `normalise_number`);
+    - POST /mail/simulator/messages/{id}/dismiss {reason} (finance agents; inbound emails with no ticket;
+      `invoices.dismiss_unlinked`, event p2p.invoice_email_dismissed scope no_ticket, reason masked);
+    - the view carries id, dismissed, dismiss_reason, can_dismiss;
+    - frontend search box, Dismiss…, a grey "Dismissed" pill.
+  - Stop fresh RFQ (`fresh_rfq.stop / extend / state`; closes open item Q8):
+    - POST /tickets/{RT}/rfq/stop-fresh {reason, next extend_quote|close} and /rfq/extend-quote {valid_until,
+      reason}, assigned agent only;
+    - stop: the fresh RFQ is closed, its reminders cancelled, sent vendors set to no_reply, its selection closed;
+    - extend_quote: the old selection goes back to po_on_hold/quote_expired and the vendor gets email
+      quote_extension_request ("Quote extension RT… / V…");
+    - extend: quote_expires_at = end of that day IST, then raise_po;
+    - close: all timers cancelled, the ticket closed and a customer note with the masked reason;
+    - events p2p.fresh_rfq_stopped, p2p.rfq_closed, p2p.quote_validity_extended;
+    - detail["fresh_rfq"] {round, can_stop, awaiting_extension} (agents);
+    - frontend FreshRfqPanel;
+    - tests `test_fresh_rfq_stop.py`.
+  - Decision history: `builder._money` -> "Rs 1,67,000" (check.inr), `_day` -> "29 Nov 2026".
+  - Docker:
+    - minio and minio-init in profile `storage`; docker_up `-Profile storage` = full + storage; docker_down stops
+      all profiles.
+    - Full profile: `pg-monitor-init` (user ff_monitor, pg_monitor only, password through psql \getenv),
+      postgres-exporter v0.17.1 and redis_exporter v1.74.0 (expose only); Prometheus jobs postgres and redis.
+    - Service health dashboard: real Redis/PostgreSQL panels. docker_smoke fails without the postgres and redis
+      targets.
+    - docker_up restarts prometheus after start (full/storage) because it reads its mounted config only at start.
+      docker_smoke treats pg-monitor-init like migrate (one-off; exit 0 = ok).
+- Line endings: the working copy is CRLF except the `eol=lf` files (compose, prometheus.docker.yml) and the
+  Grafana JSONs (LF, checked by docker	ests).

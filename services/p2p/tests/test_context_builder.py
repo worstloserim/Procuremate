@@ -72,7 +72,7 @@ async def test_decision_history_of_the_rt_and_its_ft(session, identity, tmp_path
     paid = next(r for r in rt_rows if r["kind"] == "payment_recorded")
     agent_name = identity.people[w.agent]["full_name"]
     assert paid["who"] == agent_name and paid["by_type"] == "person"
-    assert paid["what"].startswith("Payment recorded: ₹177000.00 paid on") and "UTR" not in paid["what"]
+    assert paid["what"].startswith("Payment recorded: Rs 1,77,000 paid on") and "UTR" not in paid["what"]
     assert next(r for r in rt_rows if r["kind"] == "match_result")["who"] == "Bot"
     assert next(r for r in rt_rows if r["kind"] == "partner_decision")["what"] == "Partner approved"
     # the FT shows the same family of decisions
@@ -125,3 +125,11 @@ async def test_the_delivery_warning_names_other_requests_mismatches(session, ide
     warning = context["vendor_warning"]
     assert warning["vendor_code"] == vendor.vendor_code and warning["mismatches_6m"] == 1 and warning["months"] == 6
     assert warning["last_mismatch_at"] is not None
+
+
+def test_decision_lines_use_indian_amounts_and_dates():
+    """C1: "Rs 1,67,000" and "29 Nov 2026" (no raw decimals, no ISO dates)."""
+    text = B.what_text("payment_recorded", {}, {"paid": "167000.00", "paid_on": "2026-11-29"}, {})
+    assert text == "Payment recorded: Rs 1,67,000 paid on 29 Nov 2026"
+    assert B.what_text("estimate_shown", {"estimate_total": "80000.5"}, {}, {}) ==         "Estimate shown: Rs 80,000.50 (excl. GST)"
+    assert B.what_text("penalty_waived", {}, {"waived": None}, {}) == "Late-delivery penalty waived: an amount"

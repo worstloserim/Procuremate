@@ -21,7 +21,7 @@ router = APIRouter(prefix="/internal", tags=["internal"])
 def services_only(x_service_key: str | None = Header(default=None)) -> None:
     expected = get_settings().internal_service_key.get_secret_value()
     if not x_service_key or not hmac.compare_digest(x_service_key, expected):
-        raise AdminError(403, "forbidden", "Only FinanceFlow services can call this.")
+        raise AdminError(403, "forbidden", "Only ProcureMate services can call this.")
 
 
 @router.get("/partners", dependencies=[Depends(services_only)])

@@ -2,16 +2,19 @@
 # Run from the project folder:
 #   .\scripts\docker_up.ps1                  # core: postgres, redis, migrate, 5 services, p2p_worker, nginx (~2.7 GB RAM)
 # First time after P2P was added, on an old postgres volume: .\scripts\setup_p2p.ps1 -Target docker
-#   .\scripts\docker_up.ps1 -Profile full    # core + rabbitmq, minio, prometheus, grafana (~3 GB RAM)
+#   .\scripts\docker_up.ps1 -Profile full    # core + rabbitmq, prometheus, grafana, Redis/PostgreSQL exporters (~3 GB RAM)
+#   .\scripts\docker_up.ps1 -Profile storage # full + minio (C1: only once MINIO_IMAGE / MINIO_MC_IMAGE are set in .env)
 #   -NoBuild   start without rebuilding the images
 # The native services must be stopped first (they use the same ports): .\scripts\use_docker.ps1 does both.
 param(
-    [ValidateSet("core", "full")][string]$Profile = "core",
+    [ValidateSet("core", "full", "storage")][string]$Profile = "core",
     [switch]$NoBuild
 )
 
 . (Join-Path $PSScriptRoot "docker_common.ps1")
-$profileArgs = @(); if ($Profile -eq "full") { $profileArgs = @("--profile", "full") }
+$profileArgs = @()
+if ($Profile -eq "full")    { $profileArgs = @("--profile", "full") }
+if ($Profile -eq "storage") { $profileArgs = @("--profile", "full", "--profile", "storage") }   # C1: MinIO separate
 
 # ---------- 1. Checks ----------
 Write-Host "`n1. Checks" -ForegroundColor Cyan
@@ -63,7 +66,7 @@ $needed = @{ $gatewayPort = "nginx" }
 foreach ($name in $services.Keys) { $needed[$services[$name]] = $name }
 if (-not $env:DOCKER_PG_PORT)    { $needed[5432] = "postgres (native PostgreSQL?)" }
 if (-not $env:DOCKER_REDIS_PORT) { $needed[6379] = "redis (Memurai?)" }
-if ($Profile -eq "full") {
+if ($Profile -ne "core") {
     if (-not $env:DOCKER_GRAFANA_PORT)    { $needed[3000] = "grafana (native Grafana?)" }
     if (-not $env:DOCKER_PROMETHEUS_PORT) { $needed[9090] = "prometheus (native Prometheus?)" }
 }
@@ -121,6 +124,12 @@ for ($i = 0; $i -lt 30; $i++) {
 }
 if ($nginxHealth -eq "healthy") { Ok "nginx restarted (fresh service addresses) and healthy" }
 else { Bad "nginx is $nginxHealth after the restart. Logs: docker compose logs nginx"; exit 1 }
+# C1: Prometheus reads its mounted config only at start; a restart picks up new scrape jobs (exporters)
+if ($Profile -ne "core") {
+    Compose restart prometheus
+    if ($LASTEXITCODE -ne 0) { Bad "prometheus restart failed. Logs: docker compose logs prometheus"; exit 1 }
+    Ok "prometheus restarted (current scrape jobs)"
+}
 
 # ---------- 3. Wait until healthy ----------
 Write-Host "`n3. Health" -ForegroundColor Cyan
@@ -155,14 +164,15 @@ try { Invoke-WebRequest "http://127.0.0.1:$gatewayPort/" -UseBasicParsing -Timeo
 catch { Bad "nginx gateway is not answering on $gatewayPort. Logs: docker compose logs nginx"; $allOk = $false }
 
 Write-Host ""
-if ($allOk) { Write-Host "FinanceFlow is running in Docker ($Profile)." -ForegroundColor Green }
+if ($allOk) { Write-Host "ProcureMate is running in Docker ($Profile)." -ForegroundColor Green }
 else { Write-Host "Some checks failed (see above). Details: .\scripts\docker_smoke.ps1" -ForegroundColor Red }
 Write-Host "  App (React)   : http://localhost:$gatewayPort"
 Write-Host "  API docs      : http://127.0.0.1:8001/docs  8002/docs  8003/docs  8004/docs  8005/docs"
-if ($Profile -eq "full") {
+if ($Profile -ne "core") {
     Write-Host "  Grafana       : http://localhost:3000      Prometheus : http://127.0.0.1:9090"
-    Write-Host "  RabbitMQ UI   : http://localhost:15672     MinIO      : http://localhost:9001"
+    Write-Host "  RabbitMQ UI   : http://localhost:15672"
 }
+if ($Profile -eq "storage") { Write-Host "  MinIO         : http://localhost:9001" }
 Write-Host "  Empty database? Create the admin and test policies: .\scripts\docker_seed.ps1 -AdminEmail you@company.com"
 if (-not $allOk) { exit 1 }
 # Success. Without this the script returns the exit code of its last docker call, which is -1

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { call } from "../lib/api.js";
 import { when } from "../lib/format.js";
-import { REPLY_KINDS, canAddVendorReply, canReadMail, canReplyTo, isUnmatched, mailFlagText, replyReference,
+import { REPLY_KINDS, canAddVendorReply, canDismissMail, canReadMail, mailSearchPath, canReplyTo, isUnmatched, mailFlagText, replyReference,
   savedReplyPlace,
   savedReplyRef, vendorReplyProblem }
   from "../lib/p2p.js";
 import ErrorNote from "../components/ErrorNote.jsx";
+import ActionButton from "../components/ActionButton.jsx";
 
 /** Inbox of the P2P mail simulator (MAIL_MODE=simulator; owner decision Q3, 25 Nov): what P2P "sent", newest first.
  *  Batch P2.2: finance agents and procurement add a simulated vendor reply to an RFQ (text and/or one PDF).
@@ -17,16 +18,18 @@ export default function MailSimulator({ user }) {
   const [open, setOpen] = useState(null);
   const [error, setError] = useState(null);
   const [prefill, setPrefill] = useState(null);
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
 
   const load = useCallback(async () => {
     if (!reader) return;
     setError(null);
     try {
-      setMessages((await call("p2p", "/mail/simulator/messages?limit=100")).messages);
+      setMessages((await call("p2p", mailSearchPath(query))).messages);
     } catch (err) {
       setError(err);
     }
-  }, [reader]);
+  }, [reader, query]);
 
   useEffect(() => {
     load();
@@ -48,6 +51,12 @@ export default function MailSimulator({ user }) {
               <button className="ghost small" onClick={load}>Refresh</button>
             </div>
             <p className="muted small">Emails P2P would send and receive through Outlook. They are not really sent.</p>
+            <form className="row" onSubmit={(e) => { e.preventDefault(); setQuery(search); }}>
+              <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} maxLength={100}
+                     placeholder="Search subject, ticket (RT…) or PO number" aria-label="Search emails" />
+              <button type="submit">Search</button>
+              {query && <button type="button" className="ghost small" onClick={() => { setSearch(""); setQuery(""); }}>Clear</button>}
+            </form>
             <ErrorNote error={error} />
             {messages === null && !error && <p className="muted">Loading…</p>}
             {messages?.length === 0 && <p className="empty">No emails yet.</p>}
@@ -57,7 +66,8 @@ export default function MailSimulator({ user }) {
               <button className="conv" onClick={() => setOpen(open === m.message_id ? null : m.message_id)}>
                 <span>
                   {m.direction === "in" && <span className="pill info">Received</span>}
-                  {isUnmatched(m) && <span className="pill bad">Not attached to a PO</span>} <b>{m.subject}</b>
+                  {isUnmatched(m) && <span className="pill bad">Not attached to a PO</span>}
+                  {m.dismissed && <span className="pill">Dismissed</span>} <b>{m.subject}</b>
                 </span>
                 <small>
                   {m.kind} · {m.direction === "in" ? `from ${m.from ?? "–"}` : `to ${m.to.join(", ") || "–"}`}
@@ -73,6 +83,8 @@ export default function MailSimulator({ user }) {
                     {"\n\n"}{m.body}
                   </pre>
                   {m.flags.map((f) => <p key={f} className="error-text small">{mailFlagText(f, m)}</p>)}
+                  {m.dismissed && <p className="muted small">Dismissed: {m.dismiss_reason}</p>}
+                  {canDismissMail(user.roles, m) && <DismissMail message={m} onSaved={load} />}
                   {writer && canReplyTo(m) && (
                     <button className="ghost small" onClick={() => replyTo(m)}>Add vendor reply…</button>
                   )}
@@ -82,6 +94,32 @@ export default function MailSimulator({ user }) {
           ))}
         </>
       )}
+    </div>
+  );
+}
+
+/** C1: dismiss a received email that belongs to no ticket, with a reason (kept in the audit trail). */
+function DismissMail({ message, onSaved }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState(null);
+  if (!open) return <button className="ghost small" onClick={() => setOpen(true)}>Dismiss…</button>;
+  async function send() {
+    setError(null);
+    try {
+      await call("p2p", `/mail/simulator/messages/${message.id}/dismiss`, { method: "POST", json: { reason } });
+      onSaved();
+    } catch (err) {
+      setError(err);
+    }
+  }
+  return (
+    <div className="row">
+      <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength={500}
+             placeholder="Reason (kept in the audit trail)" aria-label="Reason" />
+      <ActionButton onClick={send} disabled={!reason.trim()}>Dismiss</ActionButton>
+      <button className="ghost small" onClick={() => setOpen(false)}>Cancel</button>
+      <ErrorNote error={error} />
     </div>
   );
 }

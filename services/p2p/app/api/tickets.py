@@ -32,6 +32,7 @@ Through the gateway the path is /api/p2p/tickets/... A ticket the caller may not
 """
 import logging
 import uuid
+from datetime import date, datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -46,10 +47,12 @@ from app.context import builder as CONTEXT
 from app.core.auth import auth
 from app.core.wiring import get_store
 from app.db import get_session
+from app.settings import get_settings
 from app.models import EmailAttachment, EmailMessage, FinanceAgent, Requisition, Ticket
 from app.supervisor import delivery as DELIVERY
 from app.supervisor import exceptions as EXC
 from app.supervisor import finalise as FIN
+from app.supervisor import fresh_rfq as FRESH
 from app.supervisor import invoices as INVOICES
 from app.supervisor import match as MATCH
 from app.supervisor import payments as PAYMENTS
@@ -166,12 +169,16 @@ async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
                         identity: IdentityClient = Depends(get_identity)) -> dict:
     ticket = await _visible(session, user, number)
     detail = await V.ticket_detail(session, ticket)
+    agent = _is_agent(user)
+    # C1 security fix (owner decision 29 Nov): the RFQ view (vendor ratings, quote prices, the selection) is for
+    # finance agents only. Procurement readers of a sourcing RT keep "sourcing" (their own panel), never "rfq".
+    if not agent:
+        detail["rfq"] = None
     # P2.4: the PO panel is for finance agents only (procurement and the requester never get it)
     detail["po"] = await PO.po_view(session, ticket) if _is_agent(user) else None
     # P3.1: the "Delivery and invoice" panel, finance agents only (invoices may hold bank details in the PDF)
     detail["delivery"] = await INVOICES.delivery_panel(session, ticket) if _is_agent(user) else None
     # P3.2 (finance agents only): the Match panel of an RT, the exception of an EX, the payment view of an FT
-    agent = _is_agent(user)
     detail["match"] = await MATCH.match_view(session, ticket) if agent and ticket.ticket_type == "rt" else None
     detail["exception"] = (await MATCH.exception_view(session, ticket, user.user_id)
                            if agent and ticket.ticket_type == "exception" else None)
@@ -181,6 +188,8 @@ async def ticket_detail(number: str, user: UserPrincipal = Depends(reader),
         detail["finance"].update(await PAYMENTS.panel(session, ticket, user.user_id))
     # an open RT, or an open FT of a closed / cancelled RT (owner decision 29 Nov): the Reassign box is shown
     detail["reassignable"] = agent and await T.reassignable(session, ticket)
+    # C1: Stop fresh RFQ / Extend quote in the RFQ panel (finance agents only)
+    detail["fresh_rfq"] = await FRESH.state(session, ticket) if agent else None
     # P4.2 context builder (finance agents only; advice only, read only): vendor history for the Finalise box, a
     # past-mismatch warning for the Delivery panel, the last paid price, and the decision history (RT and FT).
     detail["context"], detail["decisions"] = (await CONTEXT.ticket_context(session, ticket, detail, identity)
@@ -348,6 +357,35 @@ async def rfq_budget_recheck(number: str, user: UserPrincipal = Depends(agent_on
                              session: AsyncSession = Depends(get_session),
                              identity: IdentityClient = Depends(get_identity)) -> dict:
     return await commit_or_keep(session, FIN.budget_recheck(session, identity, user.user_id, number))
+
+
+# ---------------------------------------------------------------- C1: stop a fresh RFQ (assigned agent only)
+class StopFreshBody(Body):
+    reason: str = Field(min_length=1, max_length=FRESH.MAX_REASON)
+    next: Literal["extend_quote", "close"]
+
+
+class ExtendQuoteBody(Body):
+    valid_until: date
+    reason: str = Field(min_length=1, max_length=FRESH.MAX_REASON)
+
+
+@router.post("/{number}/rfq/stop-fresh")
+async def rfq_stop_fresh(number: str, body: StopFreshBody, user: UserPrincipal = Depends(agent_only),
+                         session: AsyncSession = Depends(get_session),
+                         identity: IdentityClient = Depends(get_identity)) -> dict:
+    """Stop the open fresh RFQ with a reason; then ask the old vendor to extend its quote, or close the ticket."""
+    return await commit_or_keep(session, FRESH.stop(session, identity, user.user_id, number, body.reason, body.next,
+                                                    datetime.now(timezone.utc)))
+
+
+@router.post("/{number}/rfq/extend-quote")
+async def rfq_extend_quote(number: str, body: ExtendQuoteBody, user: UserPrincipal = Depends(agent_only),
+                           session: AsyncSession = Depends(get_session),
+                           identity: IdentityClient = Depends(get_identity)) -> dict:
+    """The vendor extended the expired quote: the new validity date (and a reason), then the PO is raised."""
+    return await commit_or_keep(session, FRESH.extend(session, identity, user.user_id, number, body.valid_until,
+                                                      body.reason, datetime.now(timezone.utc), get_settings()))
 
 
 # ---------------------------------------------------------------- P2.4: purchase order (finance agents)
