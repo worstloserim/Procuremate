@@ -25,6 +25,8 @@ export const SCREENS = [
   { id: "retention", label: "Retention", roles: ["finance_admin", "auditor"] },
   { id: "usage", label: "Usage & cost", roles: ["finance_admin", "data_admin"] },   // C0
   { id: "audit", label: "Audit trail", roles: ["auditor"] },                         // C2: read only
+  // P5 (demo only): live pipeline steps; Chat answers 404 while PIPELINE_VIEW_ENABLED is off (owner decision 3)
+  { id: "pipeline", label: "Pipeline monitor", roles: ["finance_admin", "data_admin", "finance_support_agent"] },
   { id: "dataadmin", label: "Data admin", roles: ["data_admin", "procurement"] },
   { id: "myprojects", label: "My projects", roles: ["partner"] },
   { id: "approvals", label: "Approvals", roles: ["partner"] },

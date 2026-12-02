@@ -105,8 +105,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 34, Chat 362, Human Support 6, P2P 548, ff_auth 10, Docker files 72
-(`docker\tests`), frontend 155.
+Tests today: Identity 89, Knowledge 47, Chat 378, Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
+Docker files 73 (`docker\tests`), frontend 170.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -1008,3 +1008,34 @@ Tests today: Identity 89, Knowledge 34, Chat 362, Human Support 6, P2P 548, ff_a
   size cap; injection in the facts blocked; PII masked); P2P `test_quote_explain.py` (facts content, check, stored
   once, plain fallbacks, Chat down, stale recommendation, API roles, readers send no context). `C4_PRINT_FACTS=1
   pytest -s -k personal tests/test_quote_explain.py` prints the facts the model gets.
+
+## P5: Pipeline monitor (demo only; owner decisions 2 Dec; DESIGN.md section 11 "Pipeline monitor")
+- No migration, no new library, no .env read or change. Off unless the owner sets `PIPELINE_VIEW_ENABLED=true` in the
+  root `.env` (compose `x-common-env` passes it, default false; placeholder in `.env.example`).
+- Shared publisher `packages/ff_observability/ff_observability/pipeline_events.py` (tests in
+  `packages/ff_observability/tests`): `start/stop` in the lifespans of Chat, Knowledge and the P2P API (not the worker:
+  only the API explains). Channel `ff:pipeline:events`, bounded queue, one sender task, allow-listed detail keys,
+  `capture()` for tests. run_id = the request id.
+- Chat: `app/pipeline/monitor.py` (step_detail, note, exact tokens from the request's llm_usage rows, graph_shape,
+  for_viewer), `_timed` in graph.py sends chat events (and rag evidence_check / output_validate); generate sends
+  answer_prompt and groq_generate; `app/api/pipeline.py` GET /admin/pipeline/graph and /stream (404 when off, before
+  the token; roles finance_admin, data_admin, finance_support_agent; 429 over PIPELINE_STREAM_MAX=5; 503 Redis down;
+  heartbeat; ends at token expiry). Settings pipeline_view_enabled, pipeline_stream_max, pipeline_stream_heartbeat_s.
+- Knowledge `search_service.py` (owner decision 1, option b): the embedding and the keyword SQL run together; vector
+  SQL after the embedding; similarity of keyword-only chunks read afterwards. `tests/test_search_parallel.py` keeps the
+  pre-P5 search as a copy and proves identical results, ranks and tie order; one query at a time on the session; an
+  embedding failure raises the same error even when the keyword SQL fails. RAG events: question (length only),
+  embed_query, keyword_search, vector_search, rrf_fusion (title, section, ranks, cosine, RRF, access roles; the
+  access query runs only when on, inside a savepoint). Settings pipeline_view_enabled, redis_url (compose REDIS_URL).
+- P2P: `app/context/monitor.py` context_graph() (RT family and trace_links codes, decision kinds; savepoint, only when
+  on) and quote_explainer events (paid_orders, mismatches_6m, vendor_history, facts_json with the masked facts,
+  mask_and_cap, explain_prompt, light_model, output_parser, check_text, save_once or cached, run_end). Settings
+  pipeline_view_enabled, redis_url (compose REDIS_URL).
+- Viewer rules (owner decisions 2 and 3): "Document (no access)" when the viewer has none of the document's roles;
+  facts values only for finance_admin and finance_support_agent (data_admin: keys with "•••" and the size).
+- Frontend: screen `pipeline` (#/pipeline, Admin section, icon flow), `pages/PipelineMonitor.jsx`,
+  `components/pipeline/GraphView.jsx` and `Timeline.jsx`, `lib/pipeline.js` (layouts with the mock's chat positions,
+  planGroups, fromNodes, stats, texts), `.pm-*` styles. `call()` takes `signal`. Node type strips follow the code, not
+  the mock: classify, contextualize and generate are "AI model" (plain message lists); purchase, explain_prompt and
+  output_parser are "AI + LangChain"; answer_prompt is plain code. Tests `frontend/tests/p5.test.js`.
+- Design reference: `C:\pm_design\pipeline_monitor_mock.html` (read only, outside the repo).

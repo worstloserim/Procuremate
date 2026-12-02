@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit.search import mask_value
 from app.clients.chat import ChatBlocked, ChatClient, ChatUnavailable
 from app.context import builder as CONTEXT
+from app.context import monitor as MONITOR
 from app.events.publisher import publish
 from app.models import Requisition, Rfq, Selection, Ticket, Vendor
 from app.tools import check as CHECK
@@ -97,7 +98,12 @@ async def facts(session: AsyncSession, ticket: Ticket, selection: Selection) -> 
     day = (selection.recommended_at or datetime.now(timezone.utc)).date()
     vendors = (await session.scalars(select(Vendor).where(Vendor.vendor_code.in_([c["vendor_code"] for c in shown]))
                                      )).all()
+    for step in ("paid_orders", "mismatches_6m"):                         # P5 monitor (no-op when off)
+        MONITOR.emit(step, "running")
+    started = time.perf_counter()
     history = await CONTEXT.vendor_history(session, list(vendors), exclude_ticket=ticket.id)
+    _monitor_history(history, pick["vendor_code"], MONITOR.ms_since(started))
+    started = time.perf_counter()
 
     def quote(c: dict) -> dict:
         arrives = day + timedelta(days=int(c["delivery_days"]))
@@ -119,15 +125,43 @@ async def facts(session: AsyncSession, ticket: Ticket, selection: Selection) -> 
             "usable_quotes": len(quotes), "recommended": quote(pick),
             "other_quotes": [quote(c) for c in shown[1:]],
             "vendor_history": {c["vendor_code"]: past(c["vendor_code"]) for c in shown}}
+    built_ms, started = MONITOR.ms_since(started), time.perf_counter()
     # safety net (C2 masker) on the free-text fields only: dates and numbers are made by code, and the phone rule
     # would mistake an ISO date ("2026-12-20") for a phone number
     data["rule"] = mask_value("rule", data["rule"])
     for q in [data["recommended"], *data["other_quotes"]]:
         q["vendor_name"] = mask_value("vendor_name", q["vendor_name"])
+    trimmed = 0
     while len(json.dumps(data, ensure_ascii=False)) > MAX_FACTS_CHARS and data["other_quotes"]:
         dropped = data["other_quotes"].pop()
         data["vendor_history"].pop(dropped["vendor_code"], None)
+        trimmed += 1
+    if MONITOR.enabled():          # P5: the facts are shown only in this masked form (Chat hides values per viewer)
+        size = len(json.dumps(data, ensure_ascii=False))
+        MONITOR.emit("facts_json", "running")
+        MONITOR.emit("facts_json", "done", ms=built_ms, result="continue",
+                     detail={"facts": data, "size": size, "cap": MAX_FACTS_CHARS})
+        MONITOR.emit("mask_and_cap", "running")
+        MONITOR.emit("mask_and_cap", "done", ms=MONITOR.ms_since(started), result="continue",
+                     detail={"size": size, "cap": MAX_FACTS_CHARS, "trimmed": trimmed})
     return data
+
+
+def _monitor_history(history: dict, code: str, ms: int) -> None:
+    """P5 monitor: counts only (paid orders, on time, failed matches) of the recommended vendor."""
+    if not MONITOR.enabled():
+        return
+    h = history.get(code) or {}
+    MONITOR.emit("paid_orders", "done", ms=ms, result="continue",
+                 detail={"code": code, "paid_orders": h.get("paid_orders", 0), "on_time": h.get("on_time", 0)})
+    MONITOR.emit("mismatches_6m", "done", ms=ms, result="continue",
+                 detail={"code": code, "mismatches_6m": h.get("mismatches_6m", 0)})
+    MONITOR.emit("vendor_history", "running")
+    MONITOR.emit("vendor_history", "done", ms=ms, result="continue", detail={
+        "vendors": len(history),
+        "functions": [{"name": "builder.vendor_history", "count": len(history)},
+                      {"name": "builder.rating_inputs", "count": len(history)},
+                      {"name": "builder.mismatches", "count": len(history)}]})
 
 
 def facts_sha256(data: dict) -> str:
@@ -262,28 +296,50 @@ async def ask_model(chat: ChatClient, data: dict) -> Result:
     global _down_until
     plain = plain_text(data)
     if time.monotonic() < _down_until:                      # owner addition 3: no call while Chat is down
+        MONITOR.emit("light_model", "done", ms=0, result="chat_unavailable", detail={"reason": "cool_down"})
         return Result(plain, "plain", "chat_unavailable", store=False)
+    started = time.perf_counter()
+    MONITOR.emit("explain_prompt", "running")
     messages = build_messages(data["ticket"])
+    MONITOR.emit("explain_prompt", "done", ms=MONITOR.ms_since(started), result="continue",
+                 detail={"prompt_chars": sum(len(m["content"]) for m in messages)})
     answer = {}
     for attempt in (1, 2):
+        started = time.perf_counter()
+        MONITOR.emit("light_model", "running")
         try:
             answer = await chat.llm_json(step=STEP, messages=messages, untrusted_text=messages[-1]["content"],
                                          max_tokens=MAX_TOKENS, context=data)
         except ChatBlocked as blocked:
+            MONITOR.emit("light_model", "done", ms=MONITOR.ms_since(started), result="input_blocked")
             return Result(plain, "plain", f"input_blocked:{blocked.reason}")
         except ChatUnavailable:
+            MONITOR.emit("light_model", "done", ms=MONITOR.ms_since(started), result="chat_unavailable")
             _down_until = time.monotonic() + COOLDOWN_SECONDS
             return Result(plain, "plain", "chat_unavailable", store=False)
+        MONITOR.emit("light_model", "done", ms=MONITOR.ms_since(started), result="continue", detail={
+            "model": answer.get("model"), "input_tokens": answer.get("input_tokens"),
+            "output_tokens": answer.get("output_tokens"), "attempt": attempt})
+        started = time.perf_counter()
+        MONITOR.emit("output_parser", "running")
         try:
             parsed = PARSER.parse(answer["text"])
+            MONITOR.emit("output_parser", "done", ms=MONITOR.ms_since(started), result="continue",
+                         detail={"attempt": attempt, "result": "ok"})
             break
         except OutputParserException:
+            MONITOR.emit("output_parser", "done", ms=MONITOR.ms_since(started),
+                         result="retry" if attempt == 1 else "unparsed", detail={"attempt": attempt, "result": "bad_json"})
             log.warning("quote_explain_unparsed", extra={"attempt": attempt})
     else:
         return Result(plain, "plain", "unparsed", answer.get("model"), answer.get("input_tokens"),
                       answer.get("output_tokens"))
     text = " ".join(parsed.explanation.split())
+    started = time.perf_counter()
+    MONITOR.emit("check_text", "running")
     problem = check_text(text, data)
+    MONITOR.emit("check_text", "done", ms=MONITOR.ms_since(started), result="plain" if problem else "continue",
+                 detail={"result": problem or "ok"})
     meta = (answer.get("model"), answer.get("input_tokens"), answer.get("output_tokens"))
     if problem:
         return Result(plain, "plain", problem, *meta)
@@ -301,8 +357,26 @@ def explanation_view(selection: Selection) -> dict | None:
     return _view(selection.explanation, selection)
 
 
+def _recommended_code(selection: Selection) -> str | None:
+    pick = str(selection.recommended_quote_id)
+    return next((c.get("vendor_code") for c in selection.inputs or [] if c.get("quote_id") == pick), None)
+
+
 async def explain(session: AsyncSession, user_id: uuid.UUID, number: str, *, chat: ChatClient | None = None,
                   now: datetime | None = None) -> dict:
+    """P5 monitor: the run starts at the ticket and always ends with run_end (no-op when the monitor is off)."""
+    MONITOR.emit("ticket", "running")
+    outcome = "error"
+    try:
+        out = await _explain(session, user_id, number, chat=chat, now=now)
+        outcome = "cached" if out.get("cached") else ("stored" if out.get("stored") else "not_stored")
+        return out
+    finally:
+        MONITOR.emit("run_end", "done", result=outcome)
+
+
+async def _explain(session: AsyncSession, user_id: uuid.UUID, number: str, *, chat: ChatClient | None,
+                   now: datetime | None) -> dict:
     from app.supervisor import rfq as RFQ
     from app.tickets import views as V
     now = now or datetime.now(timezone.utc)
@@ -311,20 +385,30 @@ async def explain(session: AsyncSession, user_id: uuid.UUID, number: str, *, cha
     selection = await session.scalar(select(Selection).where(Selection.rfq_id == rfq.id)) if rfq else None
     if selection is None or selection.recommended_quote_id is None:
         raise PurchaseError(409, "no_recommendation", f"{number} has no recommendation to explain.")
+    await MONITOR.context_graph(session, ticket, _recommended_code(selection))   # P5: read only, only when on
     done = _view(selection.explanation, selection)
     if done:                                                  # one call per recommendation
+        MONITOR.emit("cached", "running")
+        MONITOR.emit("cached", "done", ms=0, result="cached", detail={"cached": True, "source": done["source"]})
+        MONITOR.emit("save_once", "done", ms=0, result="cached", detail={"cached": True, "stored": True})
         return {**done, "stored": True, "cached": True}
     for_quote = str(selection.recommended_quote_id)          # the recommendation these facts are about
     data = await facts(session, ticket, selection)
     result = await ask_model(chat or ChatClient(), data)     # no row is locked during the model call
     out = {"text": result.text, "source": result.source, "reason": result.reason, "model": result.model,
            "created_at": now.isoformat()}
+    started = time.perf_counter()
+    MONITOR.emit("save_once", "running")
     if not result.store:
         log.info("quote_explain_not_stored", extra={"ticket": number, "reason": result.reason})
+        MONITOR.emit("save_once", "done", ms=0, result="not_stored",
+                     detail={"stored": False, "source": result.source, "reason": result.reason})
         return {**out, "stored": False, "cached": False}
     locked = await session.scalar(select(Selection).where(Selection.id == selection.id).with_for_update()
                                   .execution_options(populate_existing=True))
     if str(locked.recommended_quote_id) != for_quote:
+        MONITOR.emit("save_once", "done", ms=MONITOR.ms_since(started), result="not_stored",
+                     detail={"stored": False, "reason": "recommendation_changed"})
         return {**out, "stored": False, "cached": False}      # the recommendation changed meanwhile
     locked.explanation = {**out, "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                           "facts_sha256": facts_sha256(data),
@@ -334,4 +418,6 @@ async def explain(session: AsyncSession, user_id: uuid.UUID, number: str, *, cha
             output_tokens=result.output_tokens, by=str(user_id))
     log.info("quote_explained", extra={"ticket": number, "source": result.source})
     await session.flush()
+    MONITOR.emit("save_once", "done", ms=MONITOR.ms_since(started), result="stored",
+                 detail={"stored": True, "source": result.source, "reason": result.reason})
     return {**out, "stored": True, "cached": False}

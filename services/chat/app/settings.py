@@ -70,6 +70,12 @@ class Settings(BaseSettings):
     cache_max_entries_per_scope: int = 2000
     cache_idle_days: int = 7
 
+    # P5 pipeline monitor (demo only): step events on Redis pub/sub and the admin stream. Off by default; the owner
+    # sets PIPELINE_VIEW_ENABLED=true in the root .env (Docker: compose passes it to every service).
+    pipeline_view_enabled: bool = False
+    pipeline_stream_max: int = 5               # open monitor streams per Chat process (more -> 429)
+    pipeline_stream_heartbeat_s: float = 15.0
+
     # Memory (design: summary every 12 messages, memory shared across a user's chats)
     embed_model: str = "nomic-embed-text"
     summary_every_messages: int = 12

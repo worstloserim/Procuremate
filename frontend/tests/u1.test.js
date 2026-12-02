@@ -47,13 +47,13 @@ const navIds = (roles) => navFor(roles).map((s) => [s.id, s.items.map((i) => i.i
 test("sidebar sections and items follow the old tab rules; My profile is in the account menu", () => {
   assert.deepEqual(navIds(["employee"]), [["main", ["home", "chat", "myrequests"]]]);
   assert.deepEqual(navIds(["employee", "finance_support_agent"]),
-    [["main", ["home", "chat", "myrequests"]], ["work", ["p2ptickets", "desk", "mailsim"]]]);
+    [["main", ["home", "chat", "myrequests"]], ["work", ["p2ptickets", "desk", "mailsim"]], ["admin", ["pipeline"]]]);
   assert.deepEqual(navIds(["employee", "partner"]),
     [["main", ["home", "chat", "myrequests"]], ["work", ["approvals", "myprojects"]]]);
   assert.deepEqual(navIds(["procurement"]),
     [["main", ["home", "chat", "myrequests"]], ["work", ["p2ptickets", "mailsim"]], ["admin", ["dataadmin"]]]);
   assert.deepEqual(navIds(["finance_admin"]),
-    [["main", ["home", "chat", "myrequests"]], ["work", ["mailsim"]], ["admin", ["users", "retention", "usage"]]]);
+    [["main", ["home", "chat", "myrequests"]], ["work", ["mailsim"]], ["admin", ["users", "retention", "usage", "pipeline"]]]);
   assert.deepEqual(navIds(["knowledge_admin"]), [["main", ["home", "chat", "myrequests"]], ["admin", ["documents"]]]);
   for (const role of ALL_ROLES) {
     const items = navFor([role]).flatMap((s) => s.items);

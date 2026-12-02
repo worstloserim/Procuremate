@@ -25,11 +25,12 @@ import MyRequests from "./pages/MyRequests.jsx";
 import P2PTickets from "./pages/P2PTickets.jsx";
 import Approvals from "./pages/Approvals.jsx";
 import MailSimulator from "./pages/MailSimulator.jsx";
+import PipelineMonitor from "./pages/PipelineMonitor.jsx";
 
 const PAGES = {
   home: Home, chat: Chat, myrequests: MyRequests, desk: SupportDesk, p2ptickets: P2PTickets, documents: Documents,
   users: Users, retention: Retention, usage: Usage, audit: Audit, dataadmin: DataAdmin, myprojects: MyProjects, account: Account,
-  approvals: Approvals, mailsim: MailSimulator,
+  approvals: Approvals, mailsim: MailSimulator, pipeline: PipelineMonitor,
 };
 
 /** "#/p2p-tickets/RT0002534" -> go there (one history entry, so Back works). */

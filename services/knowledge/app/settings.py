@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     # Search
     search_candidates_per_leg: int = 30
 
+    # P5 pipeline monitor (demo only): RAG step events on Redis pub/sub (Chat streams them). Off by default.
+    pipeline_view_enabled: bool = False
+    redis_url: str = "redis://127.0.0.1:6379/0"
+
 
 @lru_cache
 def get_settings() -> Settings:

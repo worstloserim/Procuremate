@@ -159,6 +159,11 @@ cannot be revoked while active users name that person as partner (`409 partner_i
 - Vector search and full-text search each return 30 candidates. They are merged with Reciprocal Rank Fusion.
 - The filter `role_key = ANY(:roles)` is inside the SQL, using the roles from the verified token. A user can never get a chunk they may not read.
 - The query is embedded with the `search_query:` prefix.
+- Order (P5, owner decision 2 Dec): the Ollama embedding and the keyword SQL run at the same time (one HTTP call
+  and one query; never two queries on the same session at once); the vector SQL runs after the embedding. The keyword
+  leg has no question vector yet, so the cosine similarity of chunks found only by keywords is read afterwards with
+  the same expression. Results, ranks and tie order are the same as before (`tests/test_search_parallel.py`). If the
+  embedding fails, its error is raised as before.
 
 **Endpoints**
 
@@ -384,6 +389,29 @@ These metrics are made from the log events the code already writes, so business 
 **Prometheus** (port 9090, config in `monitoring/prometheus.yml`) reads every service (and, from P4.2, the P2P worker) every 5 seconds. Alert rules (`monitoring/alert_rules.yml`): service down, server errors, LLM fallback used, document processing failed, slow chat answers, support request waiting 15 minutes. Alerts are visible in Prometheus; sending them by email or chat comes later.
 
 **Grafana** (port 3000) dashboard `monitoring/grafana/financeflow-dashboard.json`: services, chat pipeline, LLM, knowledge, human support, and "Tokens and cost (today)": tokens by step, tokens saved, cost vs saved cost, cache hit %, tokens per answer, calls without usage. Grafana's numbers come from Prometheus `increase()` and can be a few percent off; the exact numbers are `GET /admin/usage`.
+
+**Pipeline monitor (P5, demo only; owner decisions 2 Dec).** An admin page (React `#/pipeline`, finance_admin,
+data_admin and finance_support_agent) that plays real runs live: the chat graph (nodes and edges from
+`get_graph()`), the RAG search inside `retrieve`, and the context layer of P2P's "Explain".
+- Off unless `PIPELINE_VIEW_ENABLED=true` (root `.env`; compose passes it to every service, default false). Off = no
+  Redis connection, no event, no extra query, and both endpoints answer 404.
+- Publisher `ff_observability/pipeline_events.py` (Chat, Knowledge, P2P API; the P2P worker never explains, so it does
+  not start it): fire and forget through a bounded in-process queue (1000) and one sender task to the Redis pub/sub
+  channel `ff:pipeline:events` (0.5 s timeout; a drop is logged at most once a minute). Nothing is stored.
+- Event `{v, graph: chat|rag|context, run_id, step, state: running|done, ms, result, ts, service, detail}`. `run_id`
+  is the request id (X-Request-ID), which Chat already sends to Knowledge. `detail` passes an allow-list of key names
+  (strings ≤ 120 characters, lists ≤ 50, event ≤ 8 KB): codes, counts, scores, ranks, model names and token numbers.
+  Never the question, the answer, chunk text, emails, people's ids or amounts outside the facts JSON. The only
+  free-form object is P2P's facts JSON, exactly as masked for the model.
+- Chat `GET /admin/pipeline/graph` and `GET /admin/pipeline/stream` (SSE; the page reads it with `fetch()` and the
+  Authorization header, never a token in the URL; gateway path `/api/chat/admin/pipeline/...`, unbuffered). The
+  setting is checked before the token, then the roles. At most 5 open streams per Chat process (429), Redis down = 503,
+  a heartbeat every 15 s, and the stream ends when the token expires (the page reconnects).
+- Per viewer: a RAG row's document title and section are shown only when the viewer has one of that document's roles
+  (Knowledge sends the roles; Chat removes them), otherwise "Document (no access)". Facts JSON values are shown only
+  to finance_admin and finance_support_agent; data_admin sees the keys with "•••" and the size.
+- The page shows the latest 3 runs in browser memory only, with Replay. At least 650 ms per hop so people can follow;
+  the nodes show the real ms.
 
 **ProcureMate dashboards (P4.2)**, provisioned from files in Docker (`monitoring/grafana/provisioning/`, folder ProcureMate, datasource uid `prometheus`, no edits in the UI, anonymous access off, admin password from the root `.env`): `monitoring/grafana/dashboards/procuremate/` Service health (up, requests, 4xx/5xx, p95 per service, P2P worker heartbeat age, collector status), LLM tokens and cost (per day by tier, model and step; cost per day and for the period; p95 model time; fallbacks, failures, guard blocks), P2P operations and P2P budgets. Prometheus also scrapes `p2p_worker` (port 9105, Docker network only). Redis and PostgreSQL have no exporter yet. Prometheus and Grafana have healthchecks; `scripts\docker_smoke.ps1` checks Grafana `/api/health` and that every Prometheus target is up (it reads no `.env` file).
 

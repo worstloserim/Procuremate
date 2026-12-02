@@ -22,6 +22,7 @@ const PATHS = {
   search: "M11 18a7 7 0 100-14 7 7 0 000 14zM21 21l-5-5",
   logout: "M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10",
   cart: "M3 4h2l2 11h11l2-8H6M9 20h.01M17 20h.01",
+  flow: "M5 3h6v5H5zM13 16h6v5h-6zM8 8v4h8v4",
 };
 
 export default function Icon({ name, size = 18 }) {

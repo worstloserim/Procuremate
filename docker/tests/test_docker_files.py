@@ -368,3 +368,18 @@ def test_postgres_init_creates_every_database_without_password_literals():
     assert "CREATE ROLE ff_p2p       LOGIN PASSWORD :'p2p_pw';" in text
     assert re.findall(r"PASSWORD\s+:'\w+'", text) and "PASSWORD '" not in text
     assert text.count("CREATE EXTENSION IF NOT EXISTS vector;") == 2
+
+
+def test_pipeline_monitor_is_off_by_default_and_reaches_redis_and_the_gateway():
+    """P5: PIPELINE_VIEW_ENABLED defaults to false for every service; Knowledge and P2P get the Redis container;
+    the page uses /api/chat/admin/pipeline/... (the unbuffered /api/chat/ block), with no direct /admin/pipeline route."""
+    common = COMPOSE["x-common-env"]
+    assert common["PIPELINE_VIEW_ENABLED"] == "${PIPELINE_VIEW_ENABLED:-false}"
+    for name in ("knowledge", "p2p"):
+        assert COMPOSE["services"][name]["environment"]["REDIS_URL"] == "redis://redis:6379/0", name
+    example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "\nPIPELINE_VIEW_ENABLED=false\n" in example
+    conf = (ROOT / "docker" / "nginx" / "default.conf").read_text(encoding="utf-8")
+    assert "location /admin/pipeline" not in conf
+    page = (ROOT / "frontend" / "src" / "pages" / "PipelineMonitor.jsx").read_text(encoding="utf-8")
+    assert 'call("chat", "/admin/pipeline/stream"' in page and 'call("chat", "/admin/pipeline/graph")' in page

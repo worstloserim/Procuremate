@@ -28,7 +28,7 @@ from app.clients.p2p import P2PClient
 from app.llm import usage
 from app.llm.provider import AllModelsFailed, LLMClient
 from app.pipeline.guards import InputGuard
-from app.pipeline import steps
+from app.pipeline import monitor, steps
 from app.pipeline.p2p_agent import RequestAgent
 from app.pipeline.prompts import ANSWER_SYSTEM, INTENT_SYSTEM, REWRITE_SYSTEM, build_context
 from app.pipeline.validate import validate_answer
@@ -248,18 +248,32 @@ class ChatPipeline:
         return {"sources": chunks[:5]}
 
     async def generate(self, state: ChatState) -> dict:
+        # P5 monitor (RAG zoom): answer_prompt and groq_generate are the two halves of this node; no-op when off
+        started = time.perf_counter()
+        monitor.emit("rag", "answer_prompt", "running")
         prompt = f"Sources:\n{build_context(state['sources'])}\n\nQuestion: {state['standalone_question']}"
+        monitor.emit("rag", "answer_prompt", "done", ms=round((time.perf_counter() - started) * 1000),
+                     result="continue", detail={"sources": len(state["sources"]), "prompt_chars": len(prompt)})
+        monitor.emit("rag", "groq_generate", "running")
+        started = time.perf_counter()
         try:
             result = await self.llm.complete(
                 [{"role": "system", "content": ANSWER_SYSTEM}, {"role": "user", "content": prompt}],
                 tier="heavy", max_tokens=1500, user_input=state["standalone_question"],
             )
         except AllModelsFailed:
+            monitor.emit("rag", "groq_generate", "done", ms=round((time.perf_counter() - started) * 1000),
+                         result="SERVICE_ERROR", detail={"reason": "LLM_UNAVAILABLE"})
             return {"status": "SERVICE_ERROR", "reason": "LLM_UNAVAILABLE"}
+        not_found = result.text.strip().upper().startswith("NOT_FOUND")
+        monitor.emit("rag", "groq_generate", "done", ms=round((time.perf_counter() - started) * 1000),
+                     result="NO_EVIDENCE" if not_found else "continue",
+                     detail={"model": result.model, "input_tokens": result.input_tokens,
+                             "output_tokens": result.output_tokens, "tokens": result.total_tokens})
         update = {"model": result.model, "input_tokens": result.input_tokens,
                   "output_tokens": result.output_tokens, "latency_ms": result.latency_ms,
                   "generate_tokens": result.total_tokens, "generate_cost": result.cost_inr}
-        if result.text.strip().upper().startswith("NOT_FOUND"):
+        if not_found:
             update.update(status="NO_EVIDENCE", reason="MODEL_NOT_FOUND")
         else:
             update["draft"] = result.text
@@ -267,6 +281,7 @@ class ChatPipeline:
 
     async def output_validate(self, state: ChatState) -> dict:
         check = validate_answer(state["draft"], state["sources"])
+        monitor.note(checks=monitor.output_checks(check.reason))    # P5 monitor: which checks ran (no text)
         if not check.ok:
             log.warning("answer_rejected", extra={"reason": check.reason})
             return {"status": "NO_EVIDENCE", "reason": check.reason}
@@ -297,22 +312,46 @@ class ChatPipeline:
         return {"status": status}
 
     # ---------- wiring ----------
-    @staticmethod
-    def _timed(step: str, node):
-        """Log every step with its time and result, so the flow is visible (scripts/trace.ps1)."""
+    def _timed(self, step: str, node):
+        """Log every step with its time and result, so the flow is visible (scripts/trace.ps1).
+        P5: with PIPELINE_VIEW_ENABLED the same step also goes to the pipeline monitor (fire and forget)."""
         async def run(state: ChatState) -> dict:
             start = time.perf_counter()
             steps.step_started(step)                     # live progress, only for /v1/chat/stream
-            with usage.step(step):                       # llm_usage.step for model calls in this node
-                update = await node(state)
+            watching = monitor.enabled()
+            if watching:
+                monitor.emit("chat", step, "running")
+                if step in monitor.RAG_MIRROR:
+                    monitor.emit("rag", step, "running")
+                note, mark = monitor.start_note(), monitor.tokens_mark()
+            try:
+                with usage.step(step):                   # llm_usage.step for model calls in this node
+                    update = await node(state)
+            finally:
+                extra = monitor.end_note(note) if watching else {}
             ms = round((time.perf_counter() - start) * 1000)
             result = (update or {}).get("status") or "continue"
             log.info("pipeline_step", extra={
                 "step": step, "ms": ms, "result": result, "detail": (update or {}).get("reason"),
             })
             steps.step_finished(step, ms, result)
+            if watching:
+                self._monitor_done(step, state, update, ms, result, extra, mark)
             return update
         return run
+
+    def _monitor_done(self, step, state, update, ms, result, extra, mark) -> None:
+        """The monitor never breaks a request: any problem here is ignored."""
+        try:
+            detail = {**monitor.step_detail(step, state, update, self.s), **extra,
+                      "tokens": monitor.tokens_since(mark)}
+            monitor.emit("chat", step, "done", ms=ms, result=result, detail=detail)
+            if step in monitor.RAG_MIRROR:
+                monitor.emit("rag", step, "done", ms=ms, result=result, detail=detail)
+            if step == "respond":
+                monitor.emit("chat", "run_end", "done", result=(update or {}).get("status"))
+        except Exception:
+            log.debug("pipeline_monitor_skipped", extra={"step": step})
 
     @staticmethod
     def _after_classify(state: ChatState) -> str:

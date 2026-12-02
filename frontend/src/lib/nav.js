@@ -11,14 +11,14 @@ export const TAGLINE = "Your finance and purchase assistant";
 export const SECTIONS = [
   { id: "main", label: "Main", items: ["home", "chat", "myrequests"] },
   { id: "work", label: "Work", items: ["p2ptickets", "desk", "approvals", "myprojects", "mailsim"] },
-  { id: "admin", label: "Admin", items: ["dataadmin", "users", "documents", "retention", "usage", "audit"] },
+  { id: "admin", label: "Admin", items: ["dataadmin", "users", "documents", "retention", "usage", "audit", "pipeline"] },
 ];
 
 /** Icon name per page (components/Icon.jsx draws them). */
 export const ICONS = {
   home: "home", chat: "chat", myrequests: "list", p2ptickets: "ticket", desk: "headset", approvals: "check",
   myprojects: "folder", mailsim: "mail", dataadmin: "database", users: "users", documents: "file",
-  retention: "clock", usage: "chart", audit: "shield", account: "user",
+  retention: "clock", usage: "chart", audit: "shield", pipeline: "flow", account: "user",
 };
 
 const TITLES = { home: "Home", ...Object.fromEntries(SCREENS.map((s) => [s.id, s.label])) };

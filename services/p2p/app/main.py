@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from ff_auth import add_auth_error_handler
+from ff_observability import pipeline_events
 from ff_observability.observability import setup_observability
 
 from app.api import approvals, audit, internal, mail, master_data, partner, tickets
@@ -32,7 +33,10 @@ async def lifespan(app: FastAPI):
         collector = P2PCollector(engine, settings)
         register(collector)
         await collector.start()
+    # P5 pipeline monitor: off by default (no Redis connection is made then)
+    await pipeline_events.start("p2p", enabled=settings.pipeline_view_enabled, redis_url=settings.redis_url)
     yield
+    await pipeline_events.stop()
     if collector is not None:
         await collector.stop()
         unregister()

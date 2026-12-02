@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from ff_auth import add_auth_error_handler
+from ff_observability import pipeline_events
 from ff_observability.observability import setup_observability
 
 from app.api.admin import router as admin_router
@@ -35,7 +36,10 @@ async def check_ollama() -> None:
 async def lifespan(app: FastAPI):
     settings.storage_dir.mkdir(parents=True, exist_ok=True)
     log.info("knowledge_starting", extra={"storage_dir": str(settings.storage_dir)})
+    # P5 pipeline monitor: off by default (no Redis connection is made then)
+    await pipeline_events.start("knowledge", enabled=settings.pipeline_view_enabled, redis_url=settings.redis_url)
     yield
+    await pipeline_events.stop()
     await engine.dispose()
     log.info("knowledge_stopped")
 

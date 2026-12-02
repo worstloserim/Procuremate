@@ -173,9 +173,10 @@ export async function logout() {
  *   call("knowledge", "/documents", { method: "POST", form: formData })
  *   call("chat", "/v1/chat/stream", { method: "POST", json, raw: true })  -> the Response itself
  * An expired access token (401) is refreshed once and the call is repeated.
+ * signal: an AbortSignal to stop the call (P5: the pipeline monitor's stream when the page closes).
  * Returns the JSON body, or null for 204. Throws ApiError otherwise.
  */
-export async function call(service, path, { method = "GET", json, form, raw = false } = {}) {
+export async function call(service, path, { method = "GET", json, form, raw = false, signal } = {}) {
   const send = () => {
     const headers = {};
     if (session) headers.Authorization = `Bearer ${session.access_token}`;
@@ -186,7 +187,7 @@ export async function call(service, path, { method = "GET", json, form, raw = fa
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(json);
     }
-    return fetch(SERVICES[service] + path, { method, headers, body });
+    return fetch(SERVICES[service] + path, { method, headers, body, signal });
   };
 
   let response = await send();

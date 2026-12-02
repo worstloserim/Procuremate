@@ -133,6 +133,11 @@ class Settings(BaseSettings):
     p2p_metrics_overdue_grace_seconds: int = Field(default=600, ge=0)
     p2p_metrics_max_projects: int = Field(default=50, ge=1)
 
+    # P5 pipeline monitor (demo only): context-layer events of "Explain" on Redis pub/sub (Chat streams them).
+    # Off by default. Only the API process explains, so the worker never starts the publisher.
+    pipeline_view_enabled: bool = False
+    redis_url: str = "redis://127.0.0.1:6379/0"
+
     outbox_purge_days: int = 7
 
     def gst_rates(self) -> set[Decimal]:
