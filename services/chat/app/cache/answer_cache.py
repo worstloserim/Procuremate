@@ -21,8 +21,10 @@ def normalize(question: str) -> str:
     return text.rstrip(" ?.!")
 
 
-def cache_key(scope_hash: str, prompt_version: str, question: str) -> str:
-    return hashlib.sha256(f"{scope_hash}|{prompt_version}|{normalize(question)}".encode()).hexdigest()
+def cache_key(scope_hash: str, prompt_version: str, question: str, *, language: str) -> str:
+    """Owner decision 2 Dec: the reply language is part of the key, so a Hinglish answer is never served to an
+    English question (and the other way round)."""
+    return hashlib.sha256(f"{scope_hash}|{prompt_version}|{language}|{normalize(question)}".encode()).hexdigest()
 
 
 class AnswerCache(Protocol):

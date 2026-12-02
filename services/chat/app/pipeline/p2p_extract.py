@@ -37,6 +37,15 @@ class PurchaseFacts(BaseModel):
     choice: int | None = None            # number of an item choice that was shown (1, 2, ...)
     asks_delivery_time: bool = False     # a side question: when will it arrive / how long does delivery take
     specification: str | None = None     # P1.7: details of an item that is not in the catalogue (size, model ...)
+    language: str | None = None          # "en" or "hinglish" (owner decision 2 Dec); anything else -> None
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def _known_language(cls, value):
+        value = str(value or "").strip().lower()
+        if value in ("hinglish", "hi", "hindi"):
+            return "hinglish"
+        return "en" if value in ("en", "english") else None
 
     def has_facts(self) -> bool:
         """Purchase facts in a message always mean the purchase goes on (fix D2)."""
@@ -78,8 +87,9 @@ wala"; never copy its values into the reply.
 Reply with JSON only, with these keys (use null when the latest message does not say it):
 {{"intent": "continue|confirm|cancel|insist|change_address|status|other|wait|reuse", "item": text, "quantity": text,
  "need_by": "YYYY-MM-DD", "delivery_location": text, "project_code": text, "task_code": text, "choice": number,
- "asks_delivery_time": true|false, "specification": text}}
+ "asks_delivery_time": true|false, "specification": text, "language": "en|hinglish"}}
 Rules:
+- language: "hinglish" when the latest message is Hindi or Hinglish (in any script), otherwise "en".
 - Fill every field ONLY from the latest message. The summary, recent messages and "purchase request so far" are
   for understanding it; never copy a value from them into the reply. If the latest message does not state an
   address, delivery_location is null; if it does not state a code, project_code and task_code are null.

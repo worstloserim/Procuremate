@@ -23,6 +23,16 @@ def _numbers(text: str) -> set[str]:
     return {n.replace(",", "").rstrip(".") for n in NUMBER.findall(MARKER.sub(" ", text))}
 
 
+# Owner decision 2 Dec: amounts are written in digits, never in words. Whole words only, any case ("lac" never
+# matches inside "place", "sau" never inside another word). A word the cited source itself uses is allowed.
+NUMBER_WORDS = re.compile(
+    r"\b(hazaa?r|hajaa?r|lakhs?|lacs?|crores?|sau|thousands?|hundreds?|millions?)\b", re.IGNORECASE)
+
+
+def _number_words(text: str) -> set[str]:
+    return {w.lower() for w in NUMBER_WORDS.findall(text)}
+
+
 @dataclass(frozen=True)
 class ValidationResult:
     ok: bool
@@ -42,4 +52,6 @@ def validate_answer(answer: str, sources: list[dict]) -> ValidationResult:
     cited_text = " ".join(sources[n - 1]["content"] for n in used)
     if _numbers(text) - _numbers(cited_text):
         return ValidationResult(False, "UNGROUNDED_NUMBER", used, text)
+    if _number_words(text) - _number_words(cited_text):
+        return ValidationResult(False, "NUMBER_IN_WORDS", used, text)
     return ValidationResult(True, None, used, text)

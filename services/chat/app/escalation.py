@@ -5,14 +5,19 @@ the reply offers a finance support agent. Nothing is sent until the employee con
 """
 from datetime import datetime, timedelta
 
-OFFER = " Would you like me to send this question to a finance support agent? They will reply in this chat."
-MESSAGES = {
-    "insufficient_evidence": "I couldn't find a reliable answer in the finance documents you can access." + OFFER,
-    "validation_failed": "I couldn't write an answer that I can fully back with the documents." + OFFER,
-    "llm_unavailable": "The assistant can't answer right now." + OFFER,
-    "knowledge_unavailable": "The finance documents can't be searched right now." + OFFER,
-    "user_requested": "Sure, a finance support person can help with this." + OFFER,
-}
+from app import texts
+
+REASONS = ("insufficient_evidence", "validation_failed", "llm_unavailable", "knowledge_unavailable", "user_requested")
+
+
+def message(reason: str, language: str | None = "en") -> str:
+    """The offer text in the employee's language (owner decision 2 Dec; texts in app/texts.py, keys esc.*)."""
+    lang = texts.norm(language)
+    return texts.say(f"esc.{reason}", lang=lang) + texts.say("esc.offer", lang=lang)
+
+
+OFFER = texts.say("esc.offer", lang="en")
+MESSAGES = {reason: message(reason, "en") for reason in REASONS}     # English, as before
 
 
 def escalation_reason(result: dict) -> str | None:

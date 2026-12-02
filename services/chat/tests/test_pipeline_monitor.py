@@ -51,7 +51,7 @@ async def test_a_rag_answer_sends_every_step_running_then_done(events):
     assert done["evidence_check"]["detail"]["best"] == 0.87 and done["evidence_check"]["detail"]["min"] == 0.60
     assert done["output_validate"]["detail"]["checks"] == [
         {"name": "citation", "ok": True}, {"name": "known_source", "ok": True},
-        {"name": "numbers_grounded", "ok": True}]
+        {"name": "numbers_grounded", "ok": True}, {"name": "numbers_in_digits", "ok": True}]
     rag = {e["step"]: e for e in events if e["graph"] == "rag" and e["state"] == "done"}
     assert rag["groq_generate"]["detail"] == {"model": "fake:heavy", "input_tokens": 100, "output_tokens": 20,
                                               "tokens": None}
@@ -122,7 +122,8 @@ def test_output_checks_list_only_the_checks_that_ran():
     assert monitor.output_checks("NO_CITATION") == [{"name": "citation", "ok": False}]
     assert monitor.output_checks("UNKNOWN_SOURCE") == [{"name": "citation", "ok": True},
                                                        {"name": "known_source", "ok": False}]
-    assert len(monitor.output_checks(None)) == 3
+    assert len(monitor.output_checks(None)) == 4
+    assert monitor.output_checks("NUMBER_IN_WORDS")[-1] == {"name": "numbers_in_digits", "ok": False}
 
 
 # ---------------------------------------------------------------- per-viewer filter

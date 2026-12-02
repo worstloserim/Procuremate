@@ -105,8 +105,8 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 47, Chat 414, Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
-Docker files 73 (`docker\tests`), frontend 173.
+Tests today: Identity 89, Knowledge 47, Chat 450 (+1 opt-in live test), Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
+Docker files 73 (`docker\tests`), frontend 177.
 
 ## Open decisions (ask the owner, do not guess)
 
@@ -496,6 +496,9 @@ Docker files 73 (`docker\tests`), frontend 173.
     and price as history; Vendor found again replaces them.
 
 ## P2P open items for later batches
+- Reply language (owner decision 2 Dec): texts written by the P2P service itself (estimate, approver line, ticket
+  raised, status lines it sends, P2P refusals) stay English, so a Hinglish purchase reply can be mixed. A later P2P
+  batch adds a language field to the /internal APIs and Hinglish texts there.
 - P4.2 follow-ups: exact per-day paid amounts (today: today / 7d / 30d gauges); delivery and deduction traces;
   trace outcomes (on time?) are never filled in yet; alert rules on the new metrics (worker heartbeat, overdue timers).
 - P4.1 follow-ups: TDS rates per vendor (section 14; today the agent enters TDS as a deduction); real bank / ERP
@@ -1061,3 +1064,24 @@ Docker files 73 (`docker\tests`), frontend 173.
   index created inside the test transaction). `test_purchase_round2.py`: "I'll share the codes later" now gets the
   kept reply.
 - Apply c0006 with docker_up (migrate) or `python -m alembic upgrade head` in `services\chat`.
+
+## L1: reply language, finance topics, digits and no totals (owner decisions 2 Dec; DESIGN.md 6.1, 6.2)
+- No migration, no new library. PROMPT_VERSION answer-v4.
+- `classify` returns language en | hinglish (texts.norm; missing = en) in the same call; graph state `language`.
+  In an open purchase step PurchaseFacts.language (same extraction call); the saved step keeps `lang` for button
+  replies. `contextualize` also runs on a first Hinglish message (English search question).
+- `app/texts.py`: every fixed reply Chat writes, en (exactly the old texts) and hinglish (Roman script, same
+  placeholders): chat.<STATUS>, esc.*, p.* (purchase dialog, status and projects lists), STATUS_WORDS, LABELS (button
+  labels only; reply texts stay English). say(key), using(lang) / use(lang) (ContextVar of the message being
+  answered), join() ("and" / "aur"), label(). `p2p_texts.py` keeps only USE_EARLIER, START_NEW, day_text,
+  short_address, draft_line. `escalation.message(reason, language)`; `api/chat.py` uses the result's language.
+- Prompts: INTENT_SYSTEM finance topics + examples + tie-break ("If unsure ... choose finance_question") + language;
+  REWRITE_SYSTEM "Write the question in English"; ANSWER_SYSTEM digits, counts in digits, no totals / no numbers from
+  the question, `{language_rule}` via `answer_system(language)`.
+- `validate.py` NUMBER_IN_WORDS (whole words, any case: hazaar/hazar/hajar/hajaar, lakh(s), lac(s), crore(s), sau,
+  thousand(s), hundred(s), million(s); allowed when the cited source has the same word); check `numbers_in_digits`
+  in the monitor and the Pipeline monitor page.
+- Cache key: `cache_key(scope, version, question, language=...)`.
+- Tests `services/chat/tests/test_language.py`; opt-in `tests/test_classify_live.py` (CHAT_LIVE_LLM=1, prints only
+  the 4 labels). `test_pipeline_monitor.py` and `test_guards_and_validation.py` updated for the 4th check and the
+  cache key.

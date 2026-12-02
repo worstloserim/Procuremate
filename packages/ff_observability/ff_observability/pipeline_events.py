@@ -38,7 +38,7 @@ DROP_LOG_EVERY_S = 60.0
 ALLOWED_KEYS = frozenset({
     # chat graph
     "passed", "reason", "intent", "cacheable", "tokens", "rewritten", "cache", "valid", "chunks", "stored",
-    "status",
+    "status", "language",
     # RAG
     "chars", "model", "dim", "hits", "top", "rank", "cosine", "k", "rows", "title", "section", "vector_rank",
     "vector_cosine", "keyword_rank", "rrf", "access_roles", "unique", "k_const", "best", "min", "pass",

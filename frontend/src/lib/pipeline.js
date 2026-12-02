@@ -126,12 +126,13 @@ export function chatLayout(shape) {
     .filter((e) => nodes[e.source] && nodes[e.target])
     .map((e) => ({ source: e.source, target: e.target, side: false,
       dashed: Boolean(e.conditional) && e.target === "respond" && !CHAT_NORMAL_ENDINGS.has(e.source) }));
-  return { id: "chat", w: 110, h: spare ? 735 : 690, nodes, edges, desc: DESCRIPTIONS.chat };
+  return routeEdges({ id: "chat", w: 110, h: spare ? 735 : 690, nodes, edges, desc: DESCRIPTIONS.chat });
 }
 
 export function fixedLayout(id) {
   const view = id === "rag" ? RAG_VIEW : CONTEXT_VIEW;
-  return { id, w: view.w, h: view.h, nodes: view.nodes, edges: edgeList(view.edges), desc: DESCRIPTIONS[id] };
+  return routeEdges({ id, w: view.w, h: view.h, nodes: view.nodes, edges: edgeList(view.edges),
+    desc: DESCRIPTIONS[id] });
 }
 
 export function edgeKey(a, b) {
@@ -157,6 +158,198 @@ export function pathD(layout, a, b, side) {
     return `M${x1} ${s} C${x1} ${s + m} ${x2} ${t - m} ${x2} ${t}`;
   }
   return `M${x1} ${y1} L${x2} ${y2}`;
+}
+
+// ---------------------------------------------------------------- edges that never cross a node box
+// An edge keeps the mock's curve (pathD) when that curve passes no other node. Otherwise (for example the stop
+// edges classify -> respond and input_guard -> respond, which went straight through p2p_status) it gets an
+// orthogonal route with rounded corners: out of a side of its node, along one free vertical lane, into a side of
+// the target. The shortest route that crosses no box wins; a lane already used costs extra, so parallel stop
+// edges get their own lanes. Pure functions: tests/p5.test.js checks every layout with edgeCrossings().
+const CHECK_MARGIN = 1;      // edgeCrossings: a sample point inside a box grown by this many units is a crossing
+const KEEP_MARGIN = 4;       // the mock's curve is kept only with this much room around other boxes
+const ROUTE_MARGIN = 8;      // a routed edge keeps this much room from every box (corners round off inside it)
+const LANE_STEP = 12;
+const STUB = 14;             // how far a routed edge goes straight out of (and into) a node before it turns
+const CORNER = 6;
+const SAMPLE_STEP = 4;
+const USED_LANE_COST = 400;
+const CENTRE_LINE_COST = 300; // a lane this close to a node's centre line would lie on top of that node's own edges
+const CENTRE_LINE_NEAR = 12;
+
+function boxOf(layout, id) {
+  const [x, y] = layout.nodes[id];
+  return { id, l: x - layout.w / 2, r: x + layout.w / 2, t: y - NODE_H / 2, b: y + NODE_H / 2 };
+}
+
+function curveSamples(layout, e) {
+  const [x1, y1] = layout.nodes[e.source];
+  const [x2, y2] = layout.nodes[e.target];
+  let p;
+  if (e.side) {
+    const s = x1 + layout.w / 2;
+    const t = x2 - layout.w / 2;
+    const m = (s + t) / 2;
+    p = [[s, y1], [m, y1], [m, y2], [t, y2]];
+  } else if (y2 - y1 > NODE_H) {
+    const s = y1 + NODE_H / 2;
+    const t = y2 - NODE_H / 2;
+    const m = (t - s) / 2;
+    p = [[x1, s], [x1, s + m], [x2, t - m], [x2, t]];
+  } else {
+    return lineSamples([[x1, y1], [x2, y2]]);
+  }
+  const out = [];
+  for (let i = 0; i <= 80; i += 1) {
+    const t = i / 80;
+    const u = 1 - t;
+    const a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+    out.push([a * p[0][0] + b * p[1][0] + c * p[2][0] + d * p[3][0], a * p[0][1] + b * p[1][1] + c * p[2][1] + d * p[3][1]]);
+  }
+  return out;
+}
+
+function lineSamples(points) {
+  const out = [points[0]];
+  for (let i = 1; i < points.length; i += 1) {
+    const [ax, ay] = points[i - 1];
+    const [bx, by] = points[i];
+    const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / SAMPLE_STEP));
+    for (let k = 1; k <= steps; k += 1) out.push([ax + ((bx - ax) * k) / steps, ay + ((by - ay) * k) / steps]);
+  }
+  return out;
+}
+
+function hitBoxes(samples, boxes, margin) {
+  const hit = new Set();
+  for (const [x, y] of samples) {
+    for (const b of boxes) {
+      if (x > b.l - margin && x < b.r + margin && y > b.t - margin && y < b.b + margin) hit.add(b.id);
+    }
+  }
+  return [...hit];
+}
+
+/** Every (edge, node) pair where an edge's drawn path passes through a node box that is not its source or target. */
+export function edgeCrossings(layout) {
+  const all = Object.keys(layout.nodes).map((id) => boxOf(layout, id));
+  const found = [];
+  for (const e of layout.edges) {
+    const others = all.filter((b) => b.id !== e.source && b.id !== e.target);
+    const samples = e.route ? lineSamples(e.route) : curveSamples(layout, e);
+    for (const node of hitBoxes(samples, others, CHECK_MARGIN)) found.push({ source: e.source, target: e.target, node });
+  }
+  return found;
+}
+
+function port(box, side) {
+  const cx = (box.l + box.r) / 2;
+  const cy = (box.t + box.b) / 2;
+  return {
+    left: { p: [box.l, cy], out: [box.l - STUB, cy] },
+    right: { p: [box.r, cy], out: [box.r + STUB, cy] },
+    top: { p: [cx, box.t], out: [cx, box.t - STUB] },
+    bottom: { p: [cx, box.b], out: [cx, box.b + STUB] },
+  }[side];
+}
+
+const SIDES = ["bottom", "left", "right", "top"];
+
+function length(points) {
+  let total = 0;
+  for (let i = 1; i < points.length; i += 1) {
+    total += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+  }
+  return total;
+}
+
+function bestRoute(layout, e, usedLanes) {
+  const src = boxOf(layout, e.source);
+  const dst = boxOf(layout, e.target);
+  const all = Object.keys(layout.nodes).map((id) => boxOf(layout, id));
+  const others = all.filter((b) => b.id !== e.source && b.id !== e.target);
+  const lanes = [];
+  for (let x = 4; x <= 676; x += LANE_STEP) lanes.push(x);
+  const centres = Object.values(layout.nodes).map(([x]) => x);
+  // a side exit keeps going the way it left the node, and a side entry comes in from outside (no small jogs)
+  const fits = (side, out, lane) => (side === "left" ? lane <= out[0] : side === "right" ? lane >= out[0] : true);
+  let best = null;
+  for (const exit of SIDES) {
+    const a = port(src, exit);
+    for (const entry of SIDES) {
+      const b = port(dst, entry);
+      for (const lane of lanes) {
+        if (!fits(exit, a.out, lane) || !fits(entry, b.out, lane)) continue;
+        const middle = [a.out, [lane, a.out[1]], [lane, b.out[1]], b.out];
+        // the stubs may only touch their own node; the middle part keeps clear of EVERY box (no doubling back)
+        if (hitBoxes(lineSamples([a.p, a.out]), others, ROUTE_MARGIN).length) continue;
+        if (hitBoxes(lineSamples([b.out, b.p]), others, ROUTE_MARGIN).length) continue;
+        if (hitBoxes(lineSamples(middle), all, ROUTE_MARGIN).length) continue;
+        const points = [a.p, ...middle, b.p];
+        const score = length(points) + (usedLanes.has(lane) ? USED_LANE_COST : 0)
+          + (centres.some((x) => Math.abs(x - lane) < CENTRE_LINE_NEAR) ? CENTRE_LINE_COST : 0);
+        if (!best || score < best.score) best = { points, score, lane };
+      }
+    }
+  }
+  return best;
+}
+
+function clean(points) {
+  const out = [];
+  for (const p of points) {
+    const last = out[out.length - 1];
+    if (last && last[0] === p[0] && last[1] === p[1]) continue;
+    if (out.length >= 2) {                       // drop the middle of three points on one line
+      const [ax, ay] = out[out.length - 2];
+      if ((ax === last[0] && last[0] === p[0]) || (ay === last[1] && last[1] === p[1])) out.pop();
+    }
+    out.push(p);
+  }
+  return out;
+}
+
+const num = (v) => Math.round(v * 10) / 10;
+
+/** An orthogonal route as an SVG path with rounded corners. */
+export function roundedPath(points) {
+  const pts = clean(points);
+  let d = `M${num(pts[0][0])} ${num(pts[0][1])}`;
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const [px, py] = pts[i - 1];
+    const [cx, cy] = pts[i];
+    const [nx, ny] = pts[i + 1];
+    const r = Math.min(CORNER, Math.hypot(cx - px, cy - py) / 2, Math.hypot(nx - cx, ny - cy) / 2);
+    const toward = (x, y, tx, ty) => {
+      const len = Math.hypot(tx - x, ty - y) || 1;
+      return [x + ((tx - x) / len) * r, y + ((ty - y) / len) * r];
+    };
+    const [ax, ay] = toward(cx, cy, px, py);
+    const [bx, by] = toward(cx, cy, nx, ny);
+    d += ` L${num(ax)} ${num(ay)} Q${num(cx)} ${num(cy)} ${num(bx)} ${num(by)}`;
+  }
+  const end = pts[pts.length - 1];
+  return `${d} L${num(end[0])} ${num(end[1])}`;
+}
+
+/** The layout with every edge that would cross a node box routed around it (route points + path d). */
+export function routeEdges(layout) {
+  const all = Object.keys(layout.nodes).map((id) => boxOf(layout, id));
+  const used = new Set();
+  const edges = layout.edges.map((e) => {
+    const others = all.filter((b) => b.id !== e.source && b.id !== e.target);
+    if (!hitBoxes(curveSamples(layout, e), others, KEEP_MARGIN).length) return e;
+    const best = bestRoute(layout, e, used);
+    if (!best) return e;                         // nothing better found: the mock's curve (never on today's layouts)
+    used.add(best.lane);
+    return { ...e, route: best.points, d: roundedPath(best.points) };
+  });
+  return { ...layout, edges };
+}
+
+/** The path an edge is drawn with. */
+export function edgePath(layout, e) {
+  return e.d ?? pathD(layout, e.source, e.target, e.side);
 }
 
 // ---------------------------------------------------------------- runs (latest MAX_RUNS, in memory only)
@@ -380,6 +573,7 @@ export const CHECK_NAMES = {
   citation: "answer cites a source",
   known_source: "every cited [S#] was given",
   numbers_grounded: "every number is in a cited source",
+  numbers_in_digits: "amounts written in digits, not words",
 };
 
 /** Which run to show after the run list changed. Follow on: always the newest run. Follow off: keep the chosen run

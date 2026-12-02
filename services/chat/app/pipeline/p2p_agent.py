@@ -27,36 +27,33 @@ from decimal import Decimal, InvalidOperation
 
 from ff_auth import UserPrincipal
 
+from app import texts
 from app.clients.p2p import P2PClient, P2PRefused, P2PUnavailable
 from app.llm.provider import AllModelsFailed, LLMClient
 from app.pipeline import hinglish, p2p_extract
 from app.pipeline import p2p_texts as T
 
 log = logging.getLogger("chat.p2p")
+say = texts.say
 
-UNAVAILABLE = "Purchase requests are unavailable right now. Please try again in a few minutes."
-STOPPED = "Okay, I have stopped this purchase request. Nothing was sent for approval."
-NOT_UNDERSTOOD = "Sorry, I could not read that. "
+# The English texts, kept as names for tests and readers; replies use say(key) in the message's language
+# (app/texts.py, owner decisions 2 Dec).
+UNAVAILABLE = say("p.unavailable", lang="en")
+STOPPED = say("p.stopped", lang="en")
+NOT_UNDERSTOOD = say("p.not_understood", lang="en")
 CANCEL = {"label": "Cancel request", "reply": "Cancel the purchase request"}
 RT_NUMBER = re.compile(r"\bRT\d{7}\b", re.IGNORECASE)
-STATUS_WORDS = {
-    "new": "new", "awaiting_procurement": "waiting for procurement to source it",
-    "awaiting_requester_confirmation": "waiting for you to confirm the cost",
-    "awaiting_partner_approval": "waiting for partner approval",
-    "awaiting_vendor_details": "waiting for vendor details from procurement", "in_progress": "in progress",
-    "pending": "pending (waiting for you or the vendor)", "closed": "closed", "cancelled": "cancelled",
-}
 LATEST_TICKETS = 5
 RAISED = "raised"
 MAX_ADDRESS = 300            # same field rule as P2P stage 1
-RAISED_ADDRESS = "Your request {ticket} is already raised; finance support will update the address on the ticket."
+RAISED_ADDRESS = texts.TEXTS["p.raised_address"]["en"]
 CONFIRM_REPLY = "Yes, send the approval request"
 GO_AHEAD = "go_ahead_now"      # P2.4 fix B: set for one message only (purchase() removes it from the saved step)
-NOTHING_SENT = "Nothing was sent for approval."
+NOTHING_SENT = say("p.nothing_sent", lang="en")
 KEEP_DATE_PREFIX = "Keep the date"
 LATER_REPLY = "I will choose a later date"
-DATE_PLAIN = "Please type a new date (for example 2 Dec) or say keep."
-KEEP_OR_LATER = "Keep this date or choose a later one?"
+DATE_PLAIN = say("p.date_plain", lang="en")
+KEEP_OR_LATER = say("p.keep_or_later", lang="en")
 # P1.7: items that are not in the catalogue (owner decisions 25 and 26 Nov)
 ASK_PROCUREMENT = {"label": "Ask procurement", "reply": "Ask procurement to source it"}
 DESCRIBE_AGAIN = {"label": "Describe again", "reply": "I will describe it again"}
@@ -93,8 +90,7 @@ DATE_PATTERNS = (hinglish.DAY_MONTH, hinglish.MONTH_DAY, hinglish.DAY_OF_MONTH, 
 SPEC_SEPARATOR_WORDS = {"aur", "and", "also", "plus", "with", "lo", "h", "hai", "ye", "yeh", "code", "codes"}
 NO_SPEC = re.compile(r"^(none|no|nothing|no spec|no specification|nahi|kuch nahi|koi nahi|na)[\s.!]*$",
                      re.IGNORECASE)
-NO_DATE_PROMISE = ("Procurement shares the delivery time once they find a vendor; your wanted date is noted for "
-                   "them.")
+NO_DATE_PROMISE = say("p.no_date_promise", lang="en")
 SOURCING_STATUSES = {"awaiting_procurement": "procurement is checking whether it can be sourced",
                      "awaiting_requester_confirmation": "waiting for you to confirm the cost"}
 # Owner change b (2 Dec): steps of a draft that is not raised yet; one started again elsewhere stops here
@@ -138,7 +134,9 @@ def _today() -> date:
 
 def _reply(answer: str, step: dict | None, actions: list[dict] | None = None, *, status: str = "ANSWERED",
            reason: str | None = None) -> dict:
-    """A graph update with a fixed answer (respond keeps it). step None = the dialog is finished."""
+    """A graph update with a fixed answer (respond keeps it). step None = the dialog is finished.
+    Button labels follow the reply language; the reply text a button sends stays English (code matches it)."""
+    actions = [dict(a, label=texts.label(a["label"])) for a in actions or []]
     if step is not None:
         step = {**step, "actions": actions or []}
     return {"status": status, "reason": reason, "answer": answer, "citations": [], "from_cache": False,
@@ -152,11 +150,11 @@ def _quantity(value: str | None) -> tuple[str | None, str | None]:
     try:
         d = Decimal(str(value).replace(",", "").strip())
     except InvalidOperation:
-        return None, "The quantity must be a number, such as 2."
+        return None, say("p.qty_number")
     if not d.is_finite() or d <= 0:
-        return None, "The quantity must be more than 0."
+        return None, say("p.qty_positive")
     if d != d.quantize(Decimal("0.001")):
-        return None, "The quantity can have at most 3 decimals."
+        return None, say("p.qty_decimals")
     return format(d.normalize(), "f"), None
 
 
@@ -166,9 +164,9 @@ def _need_by(value: str | None, today: date) -> tuple[str | None, str | None]:
     try:
         d = date.fromisoformat(value)
     except ValueError:
-        return None, "Please give the need-by date as a date, such as 2026-12-31."
+        return None, say("p.need_by_format")
     if d < today:
-        return None, "The need-by date must be today or later."
+        return None, say("p.need_by_past")
     return d.isoformat(), None
 
 
@@ -179,21 +177,40 @@ class RequestAgent:
     # ------------------------------------------------------------ new purchase / open step
     async def purchase(self, principal: UserPrincipal, message: str, open_step: dict | None,
                        today: date | None = None, *, history: list[dict] | None = None,
-                       summary: str | None = None, drafts=None) -> dict:
-        """drafts: memory.P2PDrafts (the user's own earlier steps, read on demand); None = no reuse (tests)."""
-        result = await self._purchase(principal, message, open_step, today, history=history, summary=summary,
-                                      drafts=drafts)
-        nxt = result.get("p2p_next")
-        if isinstance(nxt, dict):
-            nxt.pop(GO_AHEAD, None)     # P2.4 fix B: the go-ahead counts for THIS message only, never later
-        return result
+                       summary: str | None = None, drafts=None, language: str | None = None) -> dict:
+        """drafts: memory.P2PDrafts (the user's own earlier steps, read on demand); None = no reuse (tests).
+        language: from classify (a new request); in an open step the extraction's language wins, and a button reply
+        (no model call) keeps the language saved on the step (draft["lang"])."""
+        token = texts.use(language or (open_step or {}).get("lang") or "en")
+        try:
+            result = await self._purchase(principal, message, open_step, today, history=history, summary=summary,
+                                          drafts=drafts)
+            nxt = result.get("p2p_next")
+            if isinstance(nxt, dict):
+                nxt.pop(GO_AHEAD, None)     # P2.4 fix B: the go-ahead counts for THIS message only, never later
+                nxt["lang"] = texts.current()
+            result["language"] = texts.current()
+            return result
+        finally:
+            texts._current.reset(token)
+
+    async def status(self, principal: UserPrincipal, question: str, in_dialog: bool = False,
+                     language: str | None = None) -> dict:
+        if language is None:
+            return await self._status(principal, question, in_dialog)
+        with texts.using(language):
+            return await self._status(principal, question, in_dialog)
+
+    async def projects(self, principal: UserPrincipal, language: str | None = None) -> dict:
+        with texts.using(language or "en"):
+            return await self._projects(principal)
 
     async def _purchase(self, principal: UserPrincipal, message: str, open_step: dict | None,
                         today: date | None = None, *, history: list[dict] | None = None,
                         summary: str | None = None, drafts=None) -> dict:
         today = today or _today()
         if self.p2p is None:
-            return _reply(UNAVAILABLE, None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
+            return _reply(say("p.unavailable"), None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
         draft = dict(open_step or {})
         draft.pop(GO_AHEAD, None)
         draft.setdefault("request_id", f"chat-{uuid.uuid4()}")
@@ -203,7 +220,7 @@ class RequestAgent:
         if (drafts is not None and open_step and step in DRAFT_STEPS
                 and await drafts.reused_elsewhere(draft["request_id"])):
             log.info("p2p_draft_started_elsewhere", extra={"step": step})
-            return _reply(T.STARTED_ELSEWHERE, {"step": "started_elsewhere"}, [T.START_NEW])
+            return _reply(say("p.started_elsewhere"), {"step": "started_elsewhere"}, [T.START_NEW])
         if step == "started_elsewhere":
             return self._start_new() if text == T.START_NEW["reply"] else {"p2p_left": True, "p2p_step": None}
         if step == "offer_earlier" and text == T.START_NEW["reply"]:
@@ -244,6 +261,8 @@ class RequestAgent:
             if facts is None:                               # did not parse twice: ask the same question again
                 return self._ask_again(draft)
             facts = self._fill_gaps(facts, message, today, step)
+        if facts.language:                                  # the same extraction call read the language
+            texts.use(facts.language)
         if in_dialog and facts.intent == "status":
             return await self._status_in_dialog(principal, draft, message)
         if (drafts is not None and step in (None, "need_details") and not self._has_item(draft) and not facts.item
@@ -258,11 +277,11 @@ class RequestAgent:
         step = draft.get("step")
         if step == RAISED:                                  # the ticket exists: only an address change is answered
             if facts.intent == "change_address" or facts.delivery_location:
-                return _reply(RAISED_ADDRESS.format(ticket=draft.get("ticket_number") or "request"), None)
+                return _reply(say("p.raised_address", ticket=draft.get("ticket_number") or "request"), None)
             return {"p2p_left": True, "p2p_step": None}
         if open_step and facts.intent == "cancel":
             log.info("p2p_request_stopped", extra={"step": step})
-            return _reply(STOPPED, None)
+            return _reply(say("p.stopped"), None)
         if step in ("need_codes", "need_confirm") and not facts.has_facts() and (
                 facts.intent == "wait" or (facts.intent in ("continue", "other") and hinglish.waits_for_someone(message))):
             return self._kept(draft)                        # "let me check with partner": nothing asked again
@@ -290,7 +309,7 @@ class RequestAgent:
             return await self._at_details(principal, draft, facts, message, today)
         except P2PUnavailable as error:
             log.warning("p2p_unavailable", extra={"error": str(error)})
-            return _reply(UNAVAILABLE, open_step, (open_step or {}).get("actions"),
+            return _reply(say("p.unavailable"), open_step, (open_step or {}).get("actions"),
                           status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
 
     # ------------------------------------------------------------ fixes D2, D4, D5
@@ -354,7 +373,7 @@ class RequestAgent:
         if not lead or lead.get("min") is None:
             return None
         days = f"{lead['min']}" if lead["min"] == lead["max"] else f"{lead['min']} to {lead['max']}"
-        return f"{days} days"
+        return say("p.days", days=days)
 
     @staticmethod
     def _asked_date(facts, today: date) -> date | None:
@@ -369,16 +388,14 @@ class RequestAgent:
         """P1.6: a direct answer first, against the lead time of the chosen item's vendors (same rule as the
         lead-time warning, _lead_level; three levels, owner decision 25 Nov). No model call."""
         if not step.get("item_code"):
-            return "The delivery time is known once the item is clear."
+            return say("p.item_unclear_time")
         lead = step.get("lead_time_days")
         when = hinglish.readable_date(asked, today)
         level = self._lead_level(asked, lead, today)
         if level is None:
-            return f"No usual delivery time is on record for this item yet, so I cannot say whether {when} works."
+            return say("p.no_lead", when=when)
         days = self._lead_text(lead)
-        return {"too_soon": f"{when} is too soon: usual delivery is {days}.",
-                "tight": f"{when} might be tight: usual delivery is {days}.",
-                "ok": f"{when} should work: usual delivery is {days}."}[level]
+        return say({"too_soon": "p.too_soon", "tight": "p.tight", "ok": "p.ok"}[level], when=when, days=days)
 
     def _with_delivery_time(self, result: dict, draft: dict, facts, today: date) -> dict:
         """A side question about the delivery time is answered from P2P's lead time, in front of the reply.
@@ -388,19 +405,18 @@ class RequestAgent:
             return result
         step = {**draft, **(result.get("p2p_next") or {})}
         if step.get("source") == "non_catalogue" or step.get("step") == "offer_sourcing":   # P1.7: no verdict
-            return {**result, "answer": f"{NO_DATE_PROMISE} {result['answer']}"}
+            return {**result, "answer": f"{say("p.no_date_promise")} {result['answer']}"}
         asked = self._asked_date(facts, today)
         if asked:
             answer = result["answer"]
             if step.get("step") == "confirm_date" and step.get("need_by"):
                 warning, _ = self._date_warning(step)
-                answer = answer.replace(warning, KEEP_OR_LATER)
+                answer = answer.replace(warning, say("p.keep_or_later"))
             return {**result, "answer": f"{self._verdict(asked, step, today)} {answer}"}
         if step.get("step") == "confirm_date":          # the warning already says how long delivery takes
             return result
         lead = self._lead_text(step.get("lead_time_days") or draft.get("lead_time_days"))
-        note = (f"Usual delivery takes {lead} after the order is placed." if lead else
-                "The delivery time is known once the item and its vendors are clear.")
+        note = say("p.usual_delivery", lead=lead) if lead else say("p.delivery_unknown")
         return {**result, "answer": f"{note} {result['answer']}"}
 
     # ------------------------------------------------------------ bugs F and G
@@ -409,7 +425,7 @@ class RequestAgent:
         stay as they are."""
         status = await self.status(principal, message, in_dialog=True)
         question, actions = self._question(draft, short=True)
-        return _reply(f"{status['answer']}\n\nBack to your new request: {question}", draft, actions,
+        return _reply(say("p.back_to_request", status=status["answer"], question=question), draft, actions,
                       status=status["status"], reason=status.get("reason"))
 
     async def _reopen_date(self, principal: UserPrincipal, draft: dict, facts, message: str,
@@ -430,7 +446,7 @@ class RequestAgent:
         log.info("p2p_date_reopened", extra={"new_date": bool(new_date)})
         if not new_date:
             draft["need_by"] = None
-            return _reply("Please tell me the new need-by date.", draft, [CANCEL])
+            return _reply(say("p.new_need_by"), draft, [CANCEL])
         draft["need_by"] = None                       # _at_details checks the new date like any other
         return await self._at_details(principal, draft, p2p_extract.PurchaseFacts(need_by=new_date), message, today)
 
@@ -443,14 +459,13 @@ class RequestAgent:
 
     def _date_warning(self, draft: dict) -> tuple[str, list[dict]]:
         """Fix D3: a warning only, the requester may keep the date. Shown once, when the step starts."""
-        text = (f"Usual delivery takes {self._lead_text(draft.get('lead_time_days'))}; {draft['need_by']} may be "
-                f"too soon. {KEEP_OR_LATER}")
+        text = say("p.date_warning", lead=self._lead_text(draft.get("lead_time_days")), date=draft["need_by"],
+                   keep_or_later=say("p.keep_or_later"))
         return text, self._date_actions(draft)
 
     def _date_reask(self, draft: dict) -> tuple[str, list[dict]]:
         """The date question asked again, in other words than the warning (never the same text twice)."""
-        text = (f"{draft['need_by']} may be too soon (usual delivery {self._lead_text(draft.get('lead_time_days'))}). "
-                "Keep it, or type a later date?")
+        text = say("p.date_reask", date=draft["need_by"], lead=self._lead_text(draft.get("lead_time_days")))
         return text, self._date_actions(draft)
 
     def _date_unclear(self, draft: dict) -> dict:
@@ -459,8 +474,8 @@ class RequestAgent:
         draft["date_unclear"] = count + 1
         if count % 2 == 0:
             text, actions = self._date_reask(draft)
-            return _reply("I did not catch that. " + text, draft, actions)
-        return _reply(DATE_PLAIN, draft, self._date_actions(draft))
+            return _reply(say("p.not_caught") + text, draft, actions)
+        return _reply(say("p.date_plain"), draft, self._date_actions(draft))
 
     async def _at_confirm_date(self, principal: UserPrincipal, draft: dict, facts, message: str) -> dict | None:
         """Bug E2. A reply to the lead-time warning. Returns a reply, or None when the normal flow goes on with a
@@ -469,7 +484,7 @@ class RequestAgent:
         text = " ".join(message.split())
         if not new_date and (text == LATER_REPLY or hinglish.date_choice(message) == "later"):
             draft.update(step="need_details", need_by=None, date_ok=None, date_unclear=0)
-            return _reply("Please tell me the new need-by date.", draft, [CANCEL])
+            return _reply(say("p.new_need_by"), draft, [CANCEL])
         if new_date or facts.intent == "confirm":
             if not new_date:
                 draft["date_ok"] = draft.get("need_by")   # keep: a warning only, the requester decides
@@ -482,14 +497,13 @@ class RequestAgent:
                                       "task_code": facts.task_code or (draft.get("pending_codes") or {})
                                       .get("task_code")}
             codes = " / ".join(c for c in draft["pending_codes"].values() if c)
-            notes.append(f"Noted {codes}; I will check the codes right after the date is settled.")
+            notes.append(say("p.noted_codes_date", codes=codes))
         quantity, _ = _quantity(facts.quantity)
         if quantity and quantity != draft.get("quantity"):
             draft["quantity"] = quantity
-            notes.append(f"Quantity updated to {quantity}.")
+            notes.append(say("p.qty_updated", quantity=quantity))
         if facts.asks_delivery_time:
-            notes.append(f"Usual delivery takes {self._lead_text(draft.get('lead_time_days'))} after the order "
-                         "is placed.")
+            notes.append(say("p.usual_delivery", lead=self._lead_text(draft.get("lead_time_days"))))
         if not notes:
             return self._date_unclear(draft)
         draft["date_unclear"] = 0
@@ -526,32 +540,32 @@ class RequestAgent:
             return self._details_question(draft, short=True), [CANCEL]
         step = draft.get("step")
         if draft.get("awaiting_address"):
-            return "Please share the new delivery address.", [CANCEL]
+            return say("p.share_address"), [CANCEL]
         if step == "confirm_date":
             return self._date_reask(draft)                # after an address change etc.: not the full warning
         if step == "offer_earlier":
             merged = {**(draft.get("earlier") or {}), **{k: draft[k] for k in ("quantity", "need_by",
                                                                                 "delivery_location") if draft.get(k)}}
-            return T.EARLIER_SHORT.format(draft=T.draft_line(merged)), self._earlier_actions()
+            return say("p.earlier_short", draft=T.draft_line(merged)), self._earlier_actions()
         if step == "offer_sourcing":
             return self._offer_short(draft), self._offer_actions()
         if step == "need_spec":
             return self._spec_question(draft), [CANCEL]
         if step == "need_confirm":
             if draft.get("source") == "non_catalogue":
-                return "Shall I send the request to procurement?", self._confirm_actions(draft)
-            return "Shall I send the approval request?", self._confirm_actions(draft)
+                return say("p.send_to_procurement"), self._confirm_actions(draft)
+            return say("p.send_for_approval"), self._confirm_actions(draft)
         if step == "need_codes":
-            return "Please give the project code and task code.", [CANCEL]
+            return say("p.give_codes"), [CANCEL]
         if step == "choose_item":
-            return "Please pick one of the items.", self._item_actions(draft)
+            return say("p.pick_item"), self._item_actions(draft)
         return self._details_question(draft), [CANCEL] if step else []
 
     def _ask_again(self, draft: dict) -> dict:
         question, actions = self._question(draft)
         if not draft.get("step"):
             draft = {**draft, "step": "need_details"}
-        return _reply(NOT_UNDERSTOOD + question, draft, actions)
+        return _reply(say("p.not_understood") + question, draft, actions)
 
     # ------------------------------------------------------------ waiting for the partner, the same order again
     # Owner decisions 2 Dec. Texts in app/pipeline/p2p_texts.py.
@@ -563,8 +577,8 @@ class RequestAgent:
         """The requester will come back with the codes (or the yes): nothing is changed or asked again."""
         log.info("p2p_draft_kept", extra={"step": draft.get("step")})
         if draft.get("step") == "need_confirm":
-            return _reply(T.KEPT_FOR_CONFIRM.format(draft=T.draft_line(draft)), draft, self._confirm_actions(draft))
-        return _reply(T.KEPT_FOR_CODES.format(draft=T.draft_line(draft)), draft, [CANCEL])
+            return _reply(say("p.kept_confirm", draft=T.draft_line(draft)), draft, self._confirm_actions(draft))
+        return _reply(say("p.kept_codes", draft=T.draft_line(draft)), draft, [CANCEL])
 
     def _start_new(self) -> dict:
         draft = {"request_id": f"chat-{uuid.uuid4()}", "step": "need_details"}
@@ -587,12 +601,12 @@ class RequestAgent:
         problems = self._keep_slots(draft, facts, today)
         if not earlier:
             draft["step"] = "need_details"
-            return _reply(" ".join(problems + [T.NO_EARLIER.format(days=days), self._details_question(draft)]),
+            return _reply(" ".join(problems + [say("p.no_earlier", days=days), self._details_question(draft)]),
                           draft, [CANCEL])
         draft.update(step="offer_earlier", earlier=earlier)
         log.info("p2p_earlier_offered")
         shown = {**earlier, **{k: draft[k] for k in ("quantity", "need_by", "delivery_location") if draft.get(k)}}
-        text = T.EARLIER_OFFER.format(day=T.day_text(earlier.get("at"), year=False), draft=T.draft_line(shown))
+        text = say("p.earlier_offer", day=T.day_text(earlier.get("at"), year=False), draft=T.draft_line(shown))
         return _reply(" ".join(problems + [text]), draft, self._earlier_actions())
 
     async def _at_offer_earlier(self, principal: UserPrincipal, draft: dict, facts, message: str,
@@ -622,7 +636,7 @@ class RequestAgent:
         problems = self._keep_slots(fresh, facts, today)     # this message wins ("same, but 3")
         notes = []
         if fresh.get("need_by") and fresh["need_by"] < today.isoformat():
-            notes.append(T.DATE_PASSED.format(date=T.day_text(fresh["need_by"])))
+            notes.append(say("p.date_passed", date=T.day_text(fresh["need_by"])))
             fresh["need_by"] = None
         log.info("p2p_draft_reused", extra={"source": fresh.get("source") or "catalogue"})
         empty = p2p_extract.PurchaseFacts()
@@ -663,10 +677,10 @@ class RequestAgent:
         address = " ".join((address or "").split())
         if not address:
             draft["awaiting_address"] = True
-            return _reply("Please share the new delivery address.", draft, [CANCEL])
+            return _reply(say("p.share_address"), draft, [CANCEL])
         if len(address) > MAX_ADDRESS:
             draft["awaiting_address"] = True
-            return _reply(f"The delivery address can have at most {MAX_ADDRESS} characters. Please share it again.",
+            return _reply(say("p.address_too_long", max=MAX_ADDRESS),
                           draft, [CANCEL])
         draft.pop("awaiting_address", None)
         if draft.get("requisition_id"):            # after the estimate the request exists in P2P: change it there
@@ -674,16 +688,16 @@ class RequestAgent:
                 answer = await self.p2p.change_delivery(principal.token, draft["requisition_id"], address)
             except P2PRefused as error:
                 if error.code == "already_submitted":
-                    return _reply(RAISED_ADDRESS.format(ticket=draft.get("ticket_number") or "request"), None)
+                    return _reply(say("p.raised_address", ticket=draft.get("ticket_number") or "request"), None)
                 if error.code == "invalid_fields":
                     draft["awaiting_address"] = True
-                    return _reply("That address is not valid. Please share the new delivery address.", draft, [CANCEL])
+                    return _reply(say("p.address_invalid"), draft, [CANCEL])
                 return self._refused(error)
             address = answer.get("delivery_location") or address
         draft["delivery_location"] = address       # before the estimate it is only a slot
         log.info("p2p_address_changed", extra={"step": draft.get("step")})   # never the address itself
         question, actions = self._question(draft)
-        return _reply(f"Delivery address updated to {address}. {question}", draft, actions)
+        return _reply(say("p.address_updated", address=address, question=question), draft, actions)
 
     # ------------------------------------------------------------ stage 1: item, quantity, date
     @staticmethod
@@ -693,13 +707,13 @@ class RequestAgent:
 
     @staticmethod
     def _details_question(draft: dict, short: bool = False) -> str:
-        missing = [name for key, name in (("item_code", "the item"), ("quantity", "the quantity"),
-                                          ("need_by", "the need-by date")) if not draft.get(key)]
+        missing = [say(name) for key, name in (("item_code", "p.the_item"), ("quantity", "p.the_quantity"),
+                                               ("need_by", "p.the_need_by")) if not draft.get(key)]
         if not missing:                               # e.g. the date was reopened and is filled again
-            return "Please tell me the need-by date."
-        text = "Please tell me " + ", ".join(missing[:-1]) + (" and " if len(missing) > 1 else "") + missing[-1] + "."
+            return say("p.need_by_only")
+        text = say("p.tell_me", missing=texts.join(missing))
         if not draft.get("delivery_location") and not short:
-            text += " You can also give a delivery location; otherwise the company's default address is used."
+            text += say("p.location_hint")
         return text
 
     def _chosen(self, draft: dict, facts, message: str) -> dict | None:
@@ -753,10 +767,10 @@ class RequestAgent:
                                                            "unit": i.get("unit"),
                                                            "lead_time_days": i.get("lead_time_days")}
                                                           for i in items])
-                text = " ".join(problems + [f"I found {len(items)} items for \"{facts.item}\". Which one do you need?"])
+                text = " ".join(problems + [say("p.found_items", n=len(items), item=facts.item)])
                 return _reply(text, draft, self._item_actions(draft))
         if draft.get("step") == "choose_item" and not draft.get("item_code"):
-            return _reply(" ".join(problems + ["Please pick one of the items."]), draft, self._item_actions(draft))
+            return _reply(" ".join(problems + [say("p.pick_item")]), draft, self._item_actions(draft))
 
         if not (draft.get("item_code") and draft.get("quantity") and draft.get("need_by")):
             draft["step"] = "need_details"
@@ -785,7 +799,7 @@ class RequestAgent:
                 draft["step"] = "need_details"
                 text = "; ".join(f"{e.get('field', '').replace('_', ' ')} {e.get('message')}"
                                  for e in error.details.get("errors", []))
-                return _reply(f"Please check: {text}. {self._details_question(draft)}", draft, [CANCEL])
+                return _reply(say("p.please_check", problems=text, question=self._details_question(draft)), draft, [CANCEL])
             else:
                 draft["step"] = "need_details"
             return _reply(f"{error.message} {self._details_question(draft)}", draft, [CANCEL])
@@ -808,8 +822,7 @@ class RequestAgent:
     # ------------------------------------------------------------ P1.7: an item that is not in the catalogue
     @staticmethod
     def _offer_text(draft: dict) -> str:
-        return (f"I could not find \"{draft.get('sourcing_item')}\" in the catalogue. Describe it in other words, or "
-                "shall I ask procurement to source it?")
+        return say("p.not_in_catalogue", item=draft.get("sourcing_item"))
 
     @staticmethod
     def _offer_actions() -> list[dict]:
@@ -818,7 +831,7 @@ class RequestAgent:
     @staticmethod
     def _offer_short(draft: dict) -> str:
         """The offer asked again in short (P1.7 manual test fix 4)."""
-        return f"Shall I ask procurement to source {draft.get('sourcing_item')}?"
+        return say("p.offer_short", item=draft.get("sourcing_item"))
 
     def _clear_yes(self, text: str, draft: dict) -> bool:
         """A clear yes to the offer, read by code (no model call). A negation (no, nahi, mat, not ...) never
@@ -848,11 +861,11 @@ class RequestAgent:
             draft.update(step="need_spec", source="non_catalogue", item_name=draft.pop("sourcing_item", None),
                          item_code=None, lead_time_days=None, spec_asked=True)
             log.info("p2p_sourcing_started")
-            return _reply(f"Okay, I will ask procurement to source {draft['item_name']}. "
+            return _reply(say("p.sourcing_started", item=draft["item_name"])
                           + self._spec_question(draft), draft, [CANCEL])
         if text == DESCRIBE_AGAIN["reply"]:
             draft.update(step="need_details", sourcing_item=None, item_code=None)
-            return _reply("Please describe the item in other words.", draft, [CANCEL])
+            return _reply(say("p.describe_again"), draft, [CANCEL])
         return None
 
     @staticmethod
@@ -924,15 +937,14 @@ class RequestAgent:
     def _spec_question(draft: dict) -> str:
         missing = []
         if not draft.get("spec_given"):
-            missing.append("the specification (size, model, brand or other details; say \"none\" if there are none)")
+            missing.append(say("p.the_spec"))
         if not draft.get("quantity"):
-            missing.append("the quantity")
+            missing.append(say("p.the_quantity"))
         if not draft.get("need_by"):
-            missing.append("the date you want it by")
+            missing.append(say("p.the_wanted_date"))
         if not missing:
-            return "Please tell me the date you want it by."
-        text = "Please tell me " + ", ".join(missing[:-1]) + (" and " if len(missing) > 1 else "") + missing[-1] + "."
-        return text + " The date is noted for procurement; no delivery date can be promised yet."
+            return say("p.spec_date_only")
+        return say("p.tell_me", missing=texts.join(missing)) + say("p.spec_note")
 
     async def _at_spec(self, principal: UserPrincipal, draft: dict, facts, message: str, today: date) -> dict:
         """Item name, specification, quantity, wanted date and address. No estimate, no lead-time verdict, no
@@ -958,7 +970,7 @@ class RequestAgent:
             pending = draft.get("pending_codes")
             if pending and pending != codes_before:          # never asked again later
                 codes = " / ".join(c for c in pending.values() if c)
-                problems.append(f"Noted {codes}; I will check the codes once the details are complete.")
+                problems.append(say("p.noted_codes_details", codes=codes))
             return _reply(" ".join(problems + [self._spec_question(draft)]), draft, [CANCEL])
         try:
             answer = await self.p2p.start_sourcing(
@@ -1004,11 +1016,11 @@ class RequestAgent:
             else:
                 answer = await self.p2p.cancel_ticket(principal.token, number)
         except P2PUnavailable:
-            return _reply(UNAVAILABLE, draft, actions, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
+            return _reply(say("p.unavailable"), draft, actions, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
         except P2PRefused as error:
             return self._refused(error)
         log.info("p2p_cost_answered", extra={"action": answer.get("action")})
-        return _reply(answer.get("text") or f"{number}: {STATUS_WORDS.get(answer.get('status'), '')}.", None)
+        return _reply(answer.get("text") or f"{number}: {texts.status_word(answer.get('status') or '')}.", None)
 
     # ------------------------------------------------------------ stages 2 and 3: codes, approver, budget
     @staticmethod
@@ -1026,10 +1038,10 @@ class RequestAgent:
         task = (facts.task_code or draft.get("task_code") or "").strip().upper() or None
         draft.update(project_code=project, task_code=task)
         if not (project and task):
-            missing = " and ".join(n for v, n in ((project, "project code"), (task, "task code")) if not v)
-            return _reply(f"Please give the {missing}.", draft, [CANCEL])
+            missing = texts.join([say(n) for v, n in ((project, "p.project_code"), (task, "p.task_code")) if not v])
+            return _reply(say("p.give_missing", missing=missing), draft, [CANCEL])
         go = bool(draft.pop(GO_AHEAD, None))            # P2.4 fix B: the same message said "send for approval"
-        not_sent = f" {NOTHING_SENT}" if go else ""
+        not_sent = f" {say('p.nothing_sent')}" if go else ""
         try:
             answer = await self.p2p.codes(principal.token, draft["requisition_id"], project, task)
         except P2PRefused as error:
@@ -1038,12 +1050,11 @@ class RequestAgent:
                 draft.update(wrong_code=which or True, **{f"{which}_code": None} if which in ("project", "task")
                              else {})
                 # P2.5 fix 6d: P2P's message already says what to do ("Please check the task code."); one ask only
-                return _reply(error.message + not_sent + " If you are sure it is right, say so and I can connect "
-                                                         "you with finance support.", draft, [CANCEL])
+                return _reply(error.message + not_sent + say("p.wrong_code_suffix"), draft, [CANCEL])
             return self._refused(error)
         draft["wrong_code"] = None
         if answer.get("status") == "on_hold_budget":  # stage 3: no figures for the requester; codes again later
-            return _reply(answer["text"] + not_sent + " You can give the codes again once funds are arranged.",
+            return _reply(answer["text"] + not_sent + say("p.budget_hold_suffix"),
                           draft, [CANCEL])
         draft["step"] = "need_confirm"
         if go and draft.get("source") != "non_catalogue":
@@ -1052,9 +1063,8 @@ class RequestAgent:
             raised = await self._at_confirm(principal, draft, p2p_extract.PurchaseFacts(intent="confirm"))
             valid = answer["text"].replace(" Shall I send the approval request?", "")
             if (raised.get("p2p_next") or {}).get("step") == RAISED:
-                return {**raised, "answer": f"{valid}\n\nYou asked me to send it for approval, so I did: "
-                                            f"{raised['answer']}"}
-            return {**raised, "answer": f"{valid}\n\n{raised['answer']} {NOTHING_SENT}"}   # e.g. budget short
+                return {**raised, "answer": say("p.sent_as_asked", valid=valid, raised=raised["answer"])}
+            return {**raised, "answer": f"{valid}\n\n{raised['answer']} {say('p.nothing_sent')}"}   # e.g. budget short
         return _reply(answer["text"], draft, self._confirm_actions(draft))
 
     # ------------------------------------------------------------ stage 4: raise the RT ticket
@@ -1064,7 +1074,7 @@ class RequestAgent:
             return await self._at_codes(principal, draft, facts)
         if facts.intent != "confirm":
             question, actions = self._question(draft)
-            return _reply(f"{question} Reply yes, or cancel.", draft, actions)
+            return _reply(say("p.reply_yes_or_cancel", question=question), draft, actions)
         try:
             answer = await self.p2p.confirm(principal.token, draft["requisition_id"])
         except P2PRefused as error:
@@ -1079,7 +1089,7 @@ class RequestAgent:
                   "ticket_number": answer.get("ticket_number")}
         if draft.get("reused_from"):                 # the earlier draft it came from is done too (never offered)
             raised["reused_from"] = draft["reused_from"]
-        return _reply(answer["text"] + " You can follow it under My requests, or ask me for its status.", raised)
+        return _reply(answer["text"] + say("p.follow_raised"), raised)
 
     @staticmethod
     def _refused(error: P2PRefused) -> dict:
@@ -1088,62 +1098,58 @@ class RequestAgent:
         return _reply(error.message, None)
 
     # ------------------------------------------------------------ "what is the status of my request?"
-    async def status(self, principal: UserPrincipal, question: str, in_dialog: bool = False) -> dict:
+    async def _status(self, principal: UserPrincipal, question: str, in_dialog: bool = False) -> dict:
         if self.p2p is None:
-            return _reply(UNAVAILABLE, None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
+            return _reply(say("p.unavailable"), None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
         try:
             tickets = await self.p2p.my_tickets(principal.token)
         except (P2PUnavailable, P2PRefused):
-            return _reply(UNAVAILABLE, None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
+            return _reply(say("p.unavailable"), None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
         asked = {m.upper() for m in RT_NUMBER.findall(question)}
         if asked:
             found = [t for t in tickets if t["ticket_number"] in asked]
             if not found:
-                return _reply(f"I could not find {', '.join(sorted(asked))} among your purchase requests.", None)
+                return _reply(say("p.rt_not_found", numbers=", ".join(sorted(asked))), None)
             tickets = found
         if not tickets:
             if in_dialog:
-                return _reply("You have no raised purchase requests yet; the one we are working on is not raised "
-                              "yet.", None)
-            return _reply("You have no purchase requests yet. You can start one by telling me what you need.", None)
+                return _reply(say("p.none_raised_dialog"), None)
+            return _reply(say("p.none_yet"), None)
         lines, waiting = [], None
         for t in tickets[:LATEST_TICKETS]:
             line = (f"{t['ticket_number']}: {t['quantity']} {t.get('unit') or ''} {t['item_name']}".replace("  ", " ")
-                    + f", {STATUS_WORDS.get(t['status'], t['status'])}.")
+                    + f", {texts.status_word(t['status'])}.")
             sourcing = t.get("sourcing") or {}
             if t["status"] == "awaiting_requester_confirmation" and sourcing.get("total"):
-                line += (f" Cost {inr(sourcing['total'])} (GST extra), usual delivery {sourcing.get('lead_time_days')}"
-                         " days after the order. Please confirm it to send it for partner approval, or cancel.")
+                line += say("p.cost_line", cost=inr(sourcing["total"]), days=sourcing.get("lead_time_days"))
                 waiting = waiting or t["ticket_number"]          # buttons for the newest one only
             notes = t.get("customer_notes") or []
             if notes:   # P1.7: for a sourcing request this is procurement's latest update
-                line += f" Latest update: {notes[-1]['body']}"
+                line += say("p.latest_update", body=notes[-1]["body"])
             lines.append("- " + line)
-        more = f"\nYou have {len(tickets)} requests; all are on the My requests page." \
-            if len(tickets) > LATEST_TICKETS else ""
-        answer = "Your purchase requests:\n" + "\n".join(lines) + more
+        more = say("p.more_requests", n=len(tickets)) if len(tickets) > LATEST_TICKETS else ""
+        answer = say("p.your_requests") + "\n".join(lines) + more
         if waiting and not in_dialog:
             actions = self._cost_actions(waiting)
             return _reply(answer, {"step": "confirm_cost", "ticket_number": waiting}, actions)
         return _reply(answer, None)
 
     # ------------------------------------------------------------ "which projects are running under me?"
-    async def projects(self, principal: UserPrincipal) -> dict:
+    async def _projects(self, principal: UserPrincipal) -> dict:
         if not principal.has_any_role("partner"):
-            return _reply("This list is for partners: it shows the projects a partner owns. To buy something "
-                          "for a project, ask the partner who owns it for the project and task code.", None)
+            return _reply(say("p.partners_only"), None)
         if self.p2p is None:
-            return _reply(UNAVAILABLE, None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
+            return _reply(say("p.unavailable"), None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
         try:
             projects = await self.p2p.my_projects(principal.token)
         except (P2PUnavailable, P2PRefused):
-            return _reply(UNAVAILABLE, None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
+            return _reply(say("p.unavailable"), None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
         if not projects:
-            return _reply("No projects are recorded with you as the owner.", None)
+            return _reply(say("p.no_projects"), None)
         lines = []
         for p in projects:
-            tasks = ", ".join(f"{t['task_code']}{'' if t['status'] == 'active' else ' (closed)'}"
-                              for t in p.get("tasks") or []) or "no tasks"
+            tasks = ", ".join(f"{t['task_code']}{'' if t['status'] == 'active' else say('p.closed_task')}"
+                              for t in p.get("tasks") or []) or say("p.no_tasks")
             lines.append(f"- {p['project_code']} {p['name']} ({p['status']}). Tasks: {tasks}")
-        return _reply(f"You own {len(projects)} project{'s' if len(projects) != 1 else ''}:\n" + "\n".join(lines),
+        return _reply(say("p.you_own", n=len(projects), s="s" if len(projects) != 1 else "") + "\n".join(lines),
                       None)

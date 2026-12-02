@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  HOP_MS, MAX_RUNS, addEvent, chatLayout, fixedLayout, fromNodes, gauge, infoText, logWidth, nextSelection, nodeLabel, pathD,
+  HOP_MS, MAX_RUNS, addEvent, chatLayout, edgeCrossings, edgePath, fixedLayout, fromNodes, gauge, infoText, logWidth,
+  nextSelection, nodeLabel, pathD, roundedPath,
   pathLabel, planGroups, rrfRows, runLabel, stats, viewForRun,
 } from "../src/lib/pipeline.js";
 import { navFor } from "../src/lib/nav.js";
@@ -222,6 +223,60 @@ test("the page: only a run click turns follow off, and follow starts on", async 
   assert.ok(!views.includes("setFollow"));                             // view buttons keep following
   const runs = page.slice(page.indexOf('className="pm-runs"'), page.indexOf('className="pm-stats"'));
   assert.ok(runs.includes("setFollow(false)"));
+});
+
+// The real edges of services/chat/app/pipeline/graph.py _build() (START and END left out, as the API does)
+const REAL_CHAT = {
+  nodes: ["input_guard", "classify", "contextualize", "about_me", "purchase", "p2p_status", "p2p_projects",
+    "cache_lookup", "cache_validate", "retrieve", "evidence_check", "generate", "output_validate", "cache_store",
+    "respond"].map((id) => ({ id, type: "code" })),
+  edges: [
+    ["input_guard", "purchase", true], ["input_guard", "classify", true], ["input_guard", "respond", true],
+    ["classify", "about_me", true], ["classify", "purchase", true], ["classify", "p2p_status", true],
+    ["classify", "p2p_projects", true], ["classify", "contextualize", true], ["classify", "respond", true],
+    ["contextualize", "cache_lookup", false], ["about_me", "respond", false], ["purchase", "classify", true],
+    ["purchase", "respond", true], ["p2p_status", "respond", false], ["p2p_projects", "respond", false],
+    ["cache_lookup", "cache_validate", true], ["cache_lookup", "retrieve", true],
+    ["cache_validate", "retrieve", true], ["cache_validate", "respond", true],
+    ["retrieve", "evidence_check", true], ["retrieve", "respond", true],
+    ["evidence_check", "generate", true], ["evidence_check", "respond", true],
+    ["generate", "output_validate", true], ["generate", "respond", true],
+    ["output_validate", "cache_store", false], ["cache_store", "respond", false],
+  ].map(([source, target, conditional]) => ({ source, target, conditional })),
+};
+
+const unrouted = (layout) => ({ ...layout, edges: layout.edges.map(({ route, d, ...e }) => e) });
+
+test("the old straight stop edges went through p2p_status (the bug this check catches)", () => {
+  const crossings = edgeCrossings(unrouted(chatLayout(REAL_CHAT)));
+  assert.ok(crossings.some((c) => c.source === "classify" && c.target === "respond" && c.node === "p2p_status"));
+  assert.ok(crossings.some((c) => c.source === "input_guard" && c.target === "respond"));
+});
+
+test("no edge of the chat, RAG or context view crosses a node that is not its source or target", () => {
+  for (const layout of [chatLayout(REAL_CHAT), fixedLayout("rag"), fixedLayout("context")]) {
+    assert.deepEqual(edgeCrossings(layout), [], layout.id);
+  }
+});
+
+test("the stop edges are routed around the branch row on their own lanes; clear edges keep the mock's curve", () => {
+  const layout = chatLayout(REAL_CHAT);
+  const edge = (a, b) => layout.edges.find((e) => e.source === a && e.target === b);
+  const stops = [edge("classify", "respond"), edge("input_guard", "respond")];
+  for (const e of stops) {
+    assert.ok(e.route && e.d.startsWith("M") && e.d.includes("Q"), `${e.source} routed`);
+    assert.equal(e.dashed, true);                                       // still drawn as a stop edge
+  }
+  const lanes = stops.map((e) => e.route[2][0]);
+  assert.notEqual(lanes[0], lanes[1]);                                 // never drawn on top of each other
+  const plain = edge("contextualize", "cache_lookup");
+  assert.equal(plain.route, undefined);
+  assert.equal(edgePath(layout, plain), pathD(layout, "contextualize", "cache_lookup", false));
+});
+
+test("rounded paths: straight runs stay straight, corners become small curves", () => {
+  assert.equal(roundedPath([[0, 0], [0, 50], [40, 50]]), "M0 0 L0 44 Q0 50 6 50 L40 50");
+  assert.equal(roundedPath([[0, 0], [0, 10], [0, 20]]), "M0 0 L0 20");
 });
 
 test("the page is for finance admins, data admins and finance agents only, in the Admin section", () => {

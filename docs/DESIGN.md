@@ -205,9 +205,18 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 | `retrieve` | Knowledge search, top 6 chunks | `SERVICE_ERROR` |
 | `evidence_check` | Best chunk must score at least 0.60; top 5 become sources | `NO_EVIDENCE` |
 | `generate` | Answer from the sources only, with markers `[S1]`, `[S2]` (heavy model) | `SERVICE_ERROR` |
-| `output_validate` | Markers are normalised; every cited source must exist; every number in the answer must appear in the cited sources | `NO_EVIDENCE` |
+| `output_validate` | Markers are normalised; every cited source must exist; every number in the answer must appear in the cited sources; amounts are digits, never number words (hazaar, lakh, lac, crore, sau, thousand, hundred, million; whole words, any case; allowed only when the cited source uses the same word; reason `NUMBER_IN_WORDS`) | `NO_EVIDENCE` |
 | `cache_store` | Saves the answer for the role group | |
 | `respond` | Builds the reply for every status | |
+
+**Reply language (owner decisions 2 Dec):** `classify` also returns `language` (`en` | `hinglish`; Hindi in any
+script counts as hinglish; missing = en), in the same call. In an open purchase step the purchase extraction returns
+it, and a button reply keeps the language saved on the step. The answer prompt (`prompts.answer_system`) and every
+fixed reply Chat writes (`app/texts.py`: refusals, escalation offer, purchase dialog; button labels, while button
+reply texts stay English) use it; Hinglish is Roman script. Documents stay English; `contextualize` writes the search
+question in English and also runs on a first Hinglish message. Texts from the P2P service itself stay English for
+now. The answer prompt asks for amounts and counts in digits and for limits as the documents state them (per night,
+day, trip, month), never multiplied or added, and no numbers repeated from the question. PROMPT_VERSION answer-v4.
 
 **Model fallback:** light model → heavy model → local Ollama model (if configured). A failed or empty reply moves to the next model. Light-tier requests (contextualize, classify, purchase extraction) give each Groq attempt at most `GROQ_LIGHT_TIMEOUT_S` (default 10 s) before the next model; heavy-tier requests keep `GROQ_TIMEOUT_S` (30 s).
 
@@ -215,7 +224,8 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 
 ### 6.2 Answer cache
 
-- Key: hash of the sorted role keys, the prompt version and the rewritten question. Department is not part of the key.
+- Key: hash of the sorted role keys, the prompt version, the reply language and the rewritten question (a Hinglish
+  answer is never served to an English question). Department is not part of the key.
 - Memurai keys: `ans:{key}` for the answer and a sorted set `ans:lru:{scope}` per role group.
 - At most 2000 answers per role group (least recently used removed first). An answer unused for 7 days expires.
 - Follow-up questions that depend on the chat are not cached.

@@ -92,7 +92,7 @@ async def _save_answer(session: AsyncSession, conversation: Conversation, user: 
     latency = round((time.perf_counter() - started) * 1000)
     now = datetime.now(timezone.utc)
     offer_reason = escalation.escalation_reason(result)
-    answer_text = escalation.MESSAGES[offer_reason] if offer_reason else result["answer"]
+    answer_text = escalation.message(offer_reason, result.get("language")) if offer_reason else result["answer"]
 
     session.add(Message(
         conversation_id=conversation.id, user_id=user.user_id, role="user",

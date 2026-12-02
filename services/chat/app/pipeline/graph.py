@@ -30,22 +30,16 @@ from app.llm.provider import AllModelsFailed, LLMClient
 from app.pipeline.guards import InputGuard
 from app.pipeline import monitor, steps
 from app.pipeline.p2p_agent import RequestAgent
-from app.pipeline.prompts import ANSWER_SYSTEM, INTENT_SYSTEM, REWRITE_SYSTEM, build_context
+from app import texts
+from app.pipeline.prompts import INTENT_SYSTEM, REWRITE_SYSTEM, answer_system, build_context
 from app.pipeline.validate import validate_answer
 from app.settings import Settings
 
 log = logging.getLogger("chat.pipeline")
 
-MESSAGES = {
-    "BLOCKED_INPUT": "I can't help with that request. Please ask a question about company finance policies.",
-    "GREETING": "Hello! Ask me about company finance policies, for example travel limits or expense claims.",
-    "OUT_OF_SCOPE": "I can only answer questions about company finance policies and documents.",
-    "NO_EVIDENCE": "I couldn't find a reliable answer in the finance documents you can access. "
-                   "Finance support can help with this.",
-    "NEEDS_HUMAN": "This needs a finance support person. Human support is not connected in this "
-                   "version yet, so please contact the finance team directly.",
-    "SERVICE_ERROR": "The assistant is temporarily unavailable. Please try again in a minute.",
-}
+# Fixed answers per status, English (the texts in both languages are in app/texts.py, keys chat.<STATUS>)
+MESSAGES = {status: texts.say(f"chat.{status}", lang="en") for status in (
+    "BLOCKED_INPUT", "GREETING", "OUT_OF_SCOPE", "NO_EVIDENCE", "NEEDS_HUMAN", "SERVICE_ERROR")}
 INTENTS = {"finance_question", "greeting", "about_me", "out_of_scope", "unsafe", "needs_human",
            "purchase_request", "ticket_status", "my_projects"}
 P2P_NODES = {"purchase_request": "purchase", "ticket_status": "p2p_status", "my_projects": "p2p_projects"}
@@ -68,6 +62,7 @@ class ChatState(TypedDict, total=False):
     standalone_question: str
     intent_label: str
     cacheable: bool
+    language: str                # "en" | "hinglish": the reply language (classify, or the purchase extraction)
     scope: str
     cache_key: str | None
     cached: dict | None
@@ -128,7 +123,8 @@ class ChatPipeline:
         """Follow-ups ('and in Delhi?') become one standalone question, using recent turns and memory."""
         question = state["clean_question"]
         history = state.get("history") or []
-        if not history and not state.get("memory"):
+        # owner decision 2 Dec: a Hinglish first message is rewritten too, so the search question is English
+        if not history and not state.get("memory") and state.get("language") != "hinglish":
             return {"standalone_question": question}
         recent = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in history[-self.s.recent_turns:])
         prompt = (f"Memory:\n{state.get('memory') or 'none'}\n\n"
@@ -167,9 +163,10 @@ class ChatPipeline:
             data = json.loads(result.text)
             label = data.get("intent") if data.get("intent") in INTENTS else "finance_question"
             cacheable = bool(data.get("cacheable", False))
+            language = texts.norm(data.get("language"))      # same call; missing or unknown -> "en"
         except (json.JSONDecodeError, AttributeError):
-            label, cacheable = "finance_question", False
-        update: dict[str, Any] = {"intent_label": label, "cacheable": cacheable}
+            label, cacheable, language = "finance_question", False, "en"
+        update: dict[str, Any] = {"intent_label": label, "cacheable": cacheable, "language": language}
         if label == "unsafe":
             update.update(status="BLOCKED_INPUT", reason="UNSAFE_INTENT")
         elif label == "greeting":
@@ -201,19 +198,21 @@ class ChatPipeline:
         context as contextualize: recent turns of this chat and its summary (plus the current slots)."""
         return await self.agent.purchase(state["principal"], state["clean_question"], state.get("p2p_step"),
                                          history=state.get("history"), summary=state.get("summary"),
-                                         drafts=state.get("p2p_drafts"))
+                                         drafts=state.get("p2p_drafts"), language=state.get("language"))
 
     async def p2p_status(self, state: ChatState) -> dict:
-        return await self.agent.status(state["principal"], state["clean_question"])
+        return await self.agent.status(state["principal"], state["clean_question"],
+                                       language=state.get("language") or "en")
 
     async def p2p_projects(self, state: ChatState) -> dict:
-        return await self.agent.projects(state["principal"])
+        return await self.agent.projects(state["principal"], language=state.get("language"))
 
     async def cache_lookup(self, state: ChatState) -> dict:
         if not (self.s.cache_enabled and state.get("cacheable")):
             log.info("cache_result", extra={"result": "off"})
             return {"cache_key": None, "cached": None}
-        key = cache_key(state["scope"], self.s.prompt_version, state["standalone_question"])
+        key = cache_key(state["scope"], self.s.prompt_version, state["standalone_question"],
+                        language=state.get("language") or "en")
         cached = await self.cache.get(state["scope"], key)
         log.info("cache_result", extra={"result": "hit" if cached else "miss"})  # -> ff_cache_lookups_total
         return {"cache_key": key, "cached": cached}
@@ -260,7 +259,8 @@ class ChatPipeline:
         started = time.perf_counter()
         try:
             result = await self.llm.complete(
-                [{"role": "system", "content": ANSWER_SYSTEM}, {"role": "user", "content": prompt}],
+                [{"role": "system", "content": answer_system(state.get("language"))},
+                 {"role": "user", "content": prompt}],
                 tier="heavy", max_tokens=1500, user_input=state["standalone_question"],
             )
         except AllModelsFailed:
@@ -310,7 +310,8 @@ class ChatPipeline:
     async def respond(self, state: ChatState) -> dict:
         status = state.get("status") or "SERVICE_ERROR"
         if status != "ANSWERED" and not state.get("fixed_answer"):
-            return {"status": status, "answer": MESSAGES[status], "citations": []}
+            return {"status": status, "answer": texts.say(f"chat.{status}", lang=state.get("language") or "en"),
+                    "citations": []}
         return {"status": status}
 
     # ---------- wiring ----------

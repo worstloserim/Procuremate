@@ -81,7 +81,8 @@ def step_detail(step: str, state: dict, update: dict, settings) -> dict:
     if step == "input_guard":
         return {"passed": not u.get("status"), "reason": reason}
     if step == "classify":
-        return {"intent": u.get("intent_label"), "cacheable": u.get("cacheable"), "reason": reason}
+        return {"intent": u.get("intent_label"), "cacheable": u.get("cacheable"), "language": u.get("language"),
+                "reason": reason}
     if step == "contextualize":
         return {"rewritten": u.get("standalone_question") != state.get("clean_question")}
     if step == "cache_lookup":
@@ -106,8 +107,8 @@ def step_detail(step: str, state: dict, update: dict, settings) -> dict:
     return {"reason": reason}
 
 
-CHECK_NAMES = ("citation", "known_source", "numbers_grounded")    # the order validate_answer() runs them
-CHECK_FAILS = {"NO_CITATION": 0, "UNKNOWN_SOURCE": 1, "UNGROUNDED_NUMBER": 2}
+CHECK_NAMES = ("citation", "known_source", "numbers_grounded", "numbers_in_digits")   # validate_answer() order
+CHECK_FAILS = {"NO_CITATION": 0, "UNKNOWN_SOURCE": 1, "UNGROUNDED_NUMBER": 2, "NUMBER_IN_WORDS": 3}
 
 
 def output_checks(reason: str | None) -> list[dict]:

@@ -51,7 +51,9 @@ class Settings(BaseSettings):
     groq_light_timeout_s: float = 10.0    # light tier (contextualize, classify, purchase extraction): then fallback
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = ""  # e.g. llama3.2:3b after `ollama pull`; empty = no local fallback
-    prompt_version: str = "answer-v3"   # v3 (2 Dec): classify example "same order again" = purchase_request
+    # v3 (2 Dec): classify example "same order again" = purchase_request
+    # v4 (2 Dec): reply language (classify returns it), finance topics + tie-break, digits and no-totals rules
+    prompt_version: str = "answer-v4"
     # Token prices in INR per 1M tokens, per model: {"model": {"input": x, "cached_input": y, "output": z}}.
     # "cached_input" is optional (falls back to "input"). A model without a price gets cost NULL.
     # Local Ollama models always cost 0. Real values go in services\chat\.env (see .env.example).

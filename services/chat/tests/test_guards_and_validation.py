@@ -50,8 +50,10 @@ def test_made_up_number_is_rejected():
 
 def test_same_question_same_key_but_not_across_roles():
     assert normalize("  What is the Hotel limit?? ") == normalize("what is the hotel limit")
-    assert cache_key("roleA", "v1", "Hotel limit?") == cache_key("roleA", "v1", "hotel limit")
-    assert cache_key("roleA", "v1", "hotel limit") != cache_key("roleB", "v1", "hotel limit")
+    assert cache_key("roleA", "v1", "Hotel limit?", language="en") == cache_key("roleA", "v1", "hotel limit",
+                                                                                 language="en")
+    assert cache_key("roleA", "v1", "hotel limit", language="en") != cache_key("roleB", "v1", "hotel limit",
+                                                                                language="en")
 
 
 def test_other_citation_shapes_are_understood():

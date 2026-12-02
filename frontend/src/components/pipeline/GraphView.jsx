@@ -1,4 +1,4 @@
-import { NODE_H, TYPE_TAGS, edgeKey, nodeLabel, pathD } from "../../lib/pipeline.js";
+import { NODE_H, TYPE_TAGS, edgeKey, edgePath, nodeLabel } from "../../lib/pipeline.js";
 
 // Node colours from the design mock (C:\pm_design): idle white, running light orange, done warm white.
 const NODE_STYLE = {
@@ -24,7 +24,7 @@ export default function GraphView({ layout, nodes, edges, onPath, dotsRef, title
           const key = edgeKey(e.source, e.target);
           const s = EDGE_STYLE[edges[key] ?? "idle"];
           return (
-            <path key={key} ref={(el) => onPath(key, el)} d={pathD(layout, e.source, e.target, e.side)}
+            <path key={key} ref={(el) => onPath(key, el)} d={edgePath(layout, e)}
               stroke={s.stroke} strokeWidth={s.width} strokeDasharray={e.dashed && !edges[key] ? "4 4" : undefined} />
           );
         })}
