@@ -3,7 +3,7 @@ import { ApiError, call } from "../lib/api.js";
 import { readStream } from "../lib/sse.js";
 import {
   HOP_MS, MIN_DWELL_MS, RECONNECT_MS, TYPE_TAGS, VIEWS, addEvent, chatLayout, edgeKey, fixedLayout, fromNodes,
-  pathLabel, planGroups, runLabel, stats, viewForRun,
+  nextSelection, pathLabel, planGroups, runLabel, stats, viewForRun,
 } from "../lib/pipeline.js";
 import ErrorNote from "../components/ErrorNote.jsx";
 import GraphView from "../components/pipeline/GraphView.jsx";
@@ -42,6 +42,7 @@ export default function PipelineMonitor() {
 
   const runsRef = useRef([]);
   const followRef = useRef(true);
+  const selectedRef = useRef(null);
   const wakeRef = useRef(() => {});
   const pathRefs = useRef({});
   const dotsRef = useRef(null);
@@ -56,9 +57,21 @@ export default function PipelineMonitor() {
     else delete pathRefs.current[key];
   }, []);
 
+  // the selected run, always through nextSelection(): a run that dropped out of the latest 3 is never left on screen
+  const choose = useCallback((id) => {
+    const changed = id !== selectedRef.current;
+    selectedRef.current = id;
+    setSelected(id);
+    if (changed && id) {
+      const run = runsRef.current.find((r) => r.id === id);
+      setView((current) => viewForRun(run, current));
+    }
+  }, []);
+
   useEffect(() => {
     followRef.current = follow;
-  }, [follow]);
+    choose(nextSelection(runsRef.current, selectedRef.current, follow));   // turning follow on jumps to the newest
+  }, [follow, choose]);
 
   // ---------------------------------------------------------------- graph + live stream
   useEffect(() => {
@@ -77,18 +90,11 @@ export default function PipelineMonitor() {
   }, []);
 
   const onEvent = useCallback((event) => {
-    const isNew = !runsRef.current.some((r) => r.id === event.run_id);
     runsRef.current = addEvent(runsRef.current, event);
     setRuns(runsRef.current);
-    if (isNew && followRef.current) {
-      const run = runsRef.current.find((r) => r.id === event.run_id);
-      setSelected(event.run_id);
-      setView((current) => viewForRun(run, current));
-    } else if (followRef.current && event.graph === "context") {
-      setView("context");
-    }
+    choose(nextSelection(runsRef.current, selectedRef.current, followRef.current));
     wakeRef.current();
-  }, []);
+  }, [choose]);
 
   useEffect(() => {
     if (!shape) return undefined;
@@ -277,10 +283,7 @@ export default function PipelineMonitor() {
         <div className="pm-seg" role="group" aria-label="View">
           {VIEWS.map((v) => (
             <button key={v.id} type="button" className={view === v.id ? "on" : ""} aria-pressed={view === v.id}
-              onClick={() => {
-                setFollow(false);
-                setView(v.id);
-              }}>{v.label}</button>
+              onClick={() => setView(v.id)}>{v.label}</button>
           ))}
         </div>
 
@@ -289,9 +292,9 @@ export default function PipelineMonitor() {
           {runs.map((r) => (
             <button key={r.id} type="button" className={r.id === selected ? "on" : ""} aria-pressed={r.id === selected}
               onClick={() => {
+                followRef.current = false;     // only a run click stops following
                 setFollow(false);
-                setSelected(r.id);
-                setView((current) => viewForRun(r, current));
+                choose(r.id);
               }}>▶ {runLabel(r)}</button>
           ))}
           {run && (

@@ -106,7 +106,7 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
 Tests today: Identity 89, Knowledge 47, Chat 378, Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
-Docker files 73 (`docker\tests`), frontend 170.
+Docker files 73 (`docker\tests`), frontend 173.
 
 ## Open decisions (ask the owner, do not guess)
 

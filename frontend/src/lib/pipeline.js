@@ -382,6 +382,14 @@ export const CHECK_NAMES = {
   numbers_grounded: "every number is in a cited source",
 };
 
+/** Which run to show after the run list changed. Follow on: always the newest run. Follow off: keep the chosen run
+ *  while it is still among the latest runs; once it dropped out, null (the page clears the graph, stats,
+ *  "Now running" and the timeline). */
+export function nextSelection(runs, selected, follow) {
+  if (follow) return runs[0]?.id ?? null;
+  return runs.some((r) => r.id === selected) ? selected : null;
+}
+
 /** The view to show when a new run arrives (follow live): context runs on the context view; a chat run keeps the
  *  RAG view if it is open (its RAG steps may still come). */
 export function viewForRun(run, current) {

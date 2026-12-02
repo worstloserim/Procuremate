@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  HOP_MS, MAX_RUNS, addEvent, chatLayout, fixedLayout, fromNodes, gauge, infoText, logWidth, nodeLabel, pathD,
+  HOP_MS, MAX_RUNS, addEvent, chatLayout, fixedLayout, fromNodes, gauge, infoText, logWidth, nextSelection, nodeLabel, pathD,
   pathLabel, planGroups, rrfRows, runLabel, stats, viewForRun,
 } from "../src/lib/pipeline.js";
 import { navFor } from "../src/lib/nav.js";
@@ -194,6 +194,34 @@ test("follow live: context runs open the context view; chat runs keep the RAG vi
   assert.equal(viewForRun({ primary: "chat" }, "rag"), "rag");
   assert.equal(viewForRun({ primary: "chat" }, "context"), "chat");
   assert.ok(HOP_MS >= 500);
+});
+
+test("a run that drops out of the latest 3: follow picks the newest, otherwise nothing stays on screen", () => {
+  let runs = [];
+  for (const id of ["a", "b", "c"]) runs = addEvent(runs, ev("chat", "input_guard", "running", { run_id: id }));
+  assert.equal(nextSelection(runs, "a", false), "a");                  // still in the list: kept
+  runs = addEvent(runs, ev("chat", "input_guard", "running", { run_id: "d" }));   // "a" drops out
+  assert.equal(nextSelection(runs, "a", true), "d");                   // follow on: the newest run
+  assert.equal(nextSelection(runs, "a", false), null);                 // follow off: cleared
+  assert.equal(nextSelection([], null, true), null);
+});
+
+test("follow on keeps playing new runs; follow off keeps the chosen run", () => {
+  let runs = addEvent([], ev("chat", "input_guard", "running", { run_id: "a" }));
+  assert.equal(nextSelection(runs, null, true), "a");
+  runs = addEvent(runs, ev("context", "ticket", "running", { run_id: "b" }));
+  assert.equal(nextSelection(runs, "a", true), "b");                   // a new run plays by itself
+  assert.equal(nextSelection(runs, "a", false), "a");                  // after a run click (follow off)
+});
+
+test("the page: only a run click turns follow off, and follow starts on", async () => {
+  const { readFileSync } = await import("node:fs");
+  const page = readFileSync(new URL("../src/pages/PipelineMonitor.jsx", import.meta.url), "utf8");
+  assert.match(page, /useState\(true\);\s*\n\s*const \[canSeeFacts/);  // follow is on after every page load
+  const views = page.slice(page.indexOf('className="pm-seg"'), page.indexOf('className="pm-runs"'));
+  assert.ok(!views.includes("setFollow"));                             // view buttons keep following
+  const runs = page.slice(page.indexOf('className="pm-runs"'), page.indexOf('className="pm-stats"'));
+  assert.ok(runs.includes("setFollow(false)"));
 });
 
 test("the page is for finance admins, data admins and finance agents only, in the Admin section", () => {
