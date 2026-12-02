@@ -105,7 +105,7 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 47, Chat 378, Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
+Tests today: Identity 89, Knowledge 47, Chat 414, Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
 Docker files 73 (`docker\tests`), frontend 173.
 
 ## Open decisions (ask the owner, do not guess)
@@ -1039,3 +1039,25 @@ Docker files 73 (`docker\tests`), frontend 173.
   the mock: classify, contextualize and generate are "AI model" (plain message lists); purchase, explain_prompt and
   output_parser are "AI + LangChain"; answer_prompt is plain code. Tests `frontend/tests/p5.test.js`.
 - Design reference: `C:\pm_design\pipeline_monitor_mock.html` (read only, outside the repo).
+
+## P5b: purchase dialog, waiting and the same order again (owner decisions 2 Dec; DESIGN.md 6.7)
+- Live-test bug: "let me check with partner" asked for the codes again; "same order again" and "jo upr ... vhi h"
+  asked item, quantity and date from zero.
+- Chat migration c0006 (upgrade only): partial index `idx_messages_user_p2p` (user_id, created_at DESC) WHERE
+  jsonb_typeof(p2p_step) = 'object' (a saved "no step" is SQL NULL or JSON null; both are skipped).
+- `memory.P2PDrafts` (lazy, created per request in `api/chat.py _drafts`, passed through the graph state
+  `p2p_drafts`; only the purchase node reads it): `earlier()` = `pick_reusable()` over this user's steps of the
+  last P2P_DRAFT_REUSE_DAYS=7 days (newest state per request; raised and reused requests are done);
+  `reused_elsewhere(request_id)` for the double-order rule.
+- `p2p_agent.py`: `_kept` (intent wait / `hinglish.waits_for_someone`, need_codes and need_confirm, no facts),
+  `_offer_earlier` / `_at_offer_earlier` / `_use_earlier` (step offer_earlier; new request id + reused_from; date
+  rules again; new estimate; codes never copied), steps `started_elsewhere` and the [Start a new one] button; the raised
+  step carries reused_from. `p2p_extract.py`: intents wait and reuse, the earlier request as the provider's
+  context block (`earlier_context`, retried without it if the guard refuses it). Texts in `app/pipeline/p2p_texts.py`.
+- `prompts.py` INTENT_SYSTEM example "same order again" = purchase_request; PROMPT_VERSION answer-v3.
+- Tests `services/chat/tests/test_purchase_reuse.py` (the 6-message conversation in English and Hinglish, with the
+  model and with the code fallbacks only; old chat cannot raise after reuse; window, other user, raised, expired and
+  too-soon dates, merging, no draft read for a policy question; DB tests rolled back, incl. EXPLAIN on the c0006
+  index created inside the test transaction). `test_purchase_round2.py`: "I'll share the codes later" now gets the
+  kept reply.
+- Apply c0006 with docker_up (migrate) or `python -m alembic upgrade head` in `services\chat`.

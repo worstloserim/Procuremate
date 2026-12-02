@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     support_timeout_s: float = 5.0
     p2p_url: str = "http://127.0.0.1:8005"   # P2P's own address: /internal is not routed by the gateway
     p2p_timeout_s: float = 5.0
+    # Purchase dialog (owner decision 2 Dec): the requester's own earlier draft or stopped request (Chat's
+    # messages.p2p_step) can be offered again for this many days after its last step.
+    p2p_draft_reuse_days: int = 7
     internal_service_key: SecretStr     # root .env, same value as Human Support: only Chat creates requests
     escalation_offer_hours: int = 24    # design: ESCALATION_OFFER_HOURS
     stream_word_delay_ms: int = 30      # /v1/chat/stream: pause between words of the checked answer
@@ -48,7 +51,7 @@ class Settings(BaseSettings):
     groq_light_timeout_s: float = 10.0    # light tier (contextualize, classify, purchase extraction): then fallback
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = ""  # e.g. llama3.2:3b after `ollama pull`; empty = no local fallback
-    prompt_version: str = "answer-v2"
+    prompt_version: str = "answer-v3"   # v3 (2 Dec): classify example "same order again" = purchase_request
     # Token prices in INR per 1M tokens, per model: {"model": {"input": x, "cached_input": y, "output": z}}.
     # "cached_input" is optional (falls back to "input"). A model without a price gets cost NULL.
     # Local Ollama models always cost 0. Real values go in services\chat\.env (see .env.example).

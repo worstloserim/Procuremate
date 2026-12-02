@@ -281,6 +281,22 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 - Item words: the AI gives the singular base noun; P2P `/internal/items/search` also matches every word or its simple singular (strip "es"/"s") in item code, name or description (all words must match, at most 10 results).
 - Fields are filled only from the latest message; history and slots help understanding and are never copied (P1.5 fix D6). A message with a project or task code is handled as codes. An address change needs intent `change_address` and an address different from the slot (case, spaces and punctuation ignored); the same address again does nothing (no P2P call, no event).
 - Delivery address: intent `change_address` at any open step before the ticket (delivery or address talk is never `other`). With an address: "Delivery address updated to …" and the same question and buttons of the step; without one the bot asks for it (`awaiting_address`) and reads the next message as the address. Before the estimate it is only a slot; after it Chat calls P2P `PATCH /internal/requests/{id}/delivery` (draft, codes_ok, on_hold_budget; submitted → 409 `already_submitted`; event `p2p.request_updated` with `field` only, never the address). After the ticket the step is `raised` for one message: an address change gets "Your request RTxxxxxxx is already raised; finance support will update the address on the ticket."
+- Waiting for the partner (owner decisions 2 Dec): at `need_codes` / `need_confirm`, extraction intent `wait` (or
+  the code fallback `hinglish.waits_for_someone`, only when the message has no facts) keeps the draft unchanged and
+  replies "Okay, I have kept your request: <item, quantity, delivery, need-by>. Send me the project code and task
+  code here any time." (at `need_confirm`: "Reply yes here any time to send it for approval." with the yes button).
+- The same order again: while a request has no item yet, intent `reuse` (or `hinglish.refers_back`) offers the
+  requester's OWN newest earlier draft or stopped request (step `offer_earlier`, buttons Use this request / Start a
+  new one / Cancel). Source: Chat's `messages.p2p_step` filtered by the verified user id (`memory.P2PDrafts`,
+  read only by the purchase node; index `idx_messages_user_p2p`, c0006), last `P2P_DRAFT_REUSE_DAYS` (7) days; a
+  raised request and a draft that was started again are never offered. On use: a NEW request id with `reused_from`,
+  values from the latest message win, codes are never copied, the need-by date goes through the normal rules (past
+  → asked again, too soon → the lead-time warning), then a new P2P estimate (today's prices) and the code question.
+  A draft started again elsewhere is never continued in its old chat: "This request was started again in a newer
+  chat. Please continue there." with [Start a new one]. The earlier draft goes to the extraction as the provider's
+  facts block (`{"earlier_request": …}`: item name, quantity, need-by, address cut at 60 characters; guarded and
+  PII-masked like every context block; refused → the message is read without it). Texts: `app/pipeline/p2p_texts.py`.
+  PROMPT_VERSION answer-v3 (classify example "same order again").
 
 **Statuses:** `ANSWERED`, `NO_EVIDENCE`, `BLOCKED_INPUT`, `OUT_OF_SCOPE`, `GREETING`, `NEEDS_HUMAN`, `SERVICE_ERROR`.
 

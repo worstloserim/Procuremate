@@ -57,6 +57,69 @@ async def open_p2p_step(session: AsyncSession, conversation_id: uuid.UUID) -> di
     )
 
 
+# ---------------------------------------------------------------- earlier purchase drafts (owner decisions 2 Dec)
+P2P_SCAN_LIMIT = 50                               # newest steps of this user looked at, at most
+STEP_IS_OBJECT = text("jsonb_typeof(messages.p2p_step) = 'object'")   # a saved "no open step" may be JSON null
+
+
+def _reusable(step: dict) -> bool:
+    """A draft with enough to order again: an item (catalogue, or named for procurement) and a quantity."""
+    if not step.get("quantity"):
+        return False
+    return bool(step.get("item_code") or (step.get("source") == "non_catalogue" and step.get("item_name")))
+
+
+REUSED_KEYS = ("request_id", "item_code", "item_name", "quantity", "need_by", "delivery_location",
+               "lead_time_days", "source", "specification", "spec_given")
+
+
+def pick_reusable(steps: list[tuple[dict, object]]) -> dict | None:
+    """steps: (p2p_step, created_at) of ONE user, newest first. The newest draft that was never raised and never
+    started again; its latest state wins (it is met first). A raised step marks its request (and the request it
+    was reused from) as done; a newer draft marks the request it was reused from as done (each order once)."""
+    done: set = set()
+    for step, at in steps:
+        if not isinstance(step, dict):
+            continue
+        if step.get("reused_from"):
+            done.add(step["reused_from"])
+        if step.get("step") == "raised":
+            done.add(step.get("request_id"))
+            continue
+        if step.get("request_id") in done or not _reusable(step):
+            continue
+        earlier = {k: step.get(k) for k in REUSED_KEYS if step.get(k) is not None}
+        earlier["at"] = at.isoformat() if hasattr(at, "isoformat") else str(at)
+        return earlier
+    return None
+
+
+class P2PDrafts:
+    """The requester's OWN earlier purchase steps (Chat's messages.p2p_step, filtered by the verified user id).
+    Nothing is read until the purchase node asks (owner change a: a policy question gets no extra query)."""
+
+    def __init__(self, session: AsyncSession, user_id: uuid.UUID, days: int) -> None:
+        self.session, self.user_id, self.days = session, user_id, days
+
+    def _mine(self):
+        return (Message.user_id == self.user_id, Message.role == "assistant", STEP_IS_OBJECT)
+
+    async def earlier(self, now=None) -> dict | None:
+        from datetime import datetime, timedelta, timezone
+        now = now or datetime.now(timezone.utc)
+        rows = (await self.session.execute(
+            select(Message.p2p_step, Message.created_at)
+            .where(*self._mine(), Message.created_at >= now - timedelta(days=self.days))
+            .order_by(Message.created_at.desc()).limit(P2P_SCAN_LIMIT))).all()
+        return pick_reusable([(step, at) for step, at in rows])
+
+    async def reused_elsewhere(self, request_id: str) -> bool:
+        """Owner change b: was this draft started again later (a newer step points to it with reused_from)?"""
+        found = await self.session.scalar(
+            select(Message.id).where(*self._mine(), Message.p2p_step["reused_from"].astext == request_id).limit(1))
+        return found is not None
+
+
 async def latest_summary(session: AsyncSession, conversation_id: uuid.UUID) -> ConversationSummary | None:
     return await session.scalar(
         select(ConversationSummary).where(ConversationSummary.conversation_id == conversation_id)

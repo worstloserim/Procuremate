@@ -95,7 +95,9 @@ async def test_a_too_soon_new_date_gives_the_lead_time_warning():
 async def test_codes_later_does_not_reopen_the_date():
     chat, _, p2p = await at_step("need_codes")
     result = await chat.say("I'll share the codes later")
-    assert result["answer"] == "Please give the project code and task code."
+    # owner decision 2 Dec (waiting for the partner): the draft is kept, the code question is not repeated
+    assert result["answer"].startswith("Okay, I have kept your request: ")
+    assert result["answer"].endswith("Send me the project code and task code here any time.")
     assert chat.step["step"] == "need_codes" and len(estimates(p2p)) == 1
 
 

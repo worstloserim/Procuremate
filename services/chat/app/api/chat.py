@@ -72,6 +72,11 @@ async def _prepare(session: AsyncSession, body: ChatRequest, user: UserPrincipal
     return conversation, history, memory_text, p2p_step, summary
 
 
+def _drafts(session: AsyncSession, user: UserPrincipal) -> memory.P2PDrafts:
+    """The user's own earlier purchase steps. Lazy: only the purchase node reads them (no query otherwise)."""
+    return memory.P2PDrafts(session, user.user_id, wiring.settings.p2p_draft_reuse_days)
+
+
 def _next_p2p_step(result: dict) -> dict | None:
     """The purchase step to save on this answer. A blocked message keeps the open step (the employee can
     answer again); every other answer saves what the Request agent returned (None = no open step)."""
@@ -154,7 +159,7 @@ async def chat(
     async with usage.context(user.user_id, role, request_id):
         conversation, history, memory_text, p2p_step, summary = await _prepare(session, body, user)
         result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text,
-                                           p2p_step=p2p_step, summary=summary)
+                                           p2p_step=p2p_step, summary=summary, p2p_drafts=_drafts(session, user))
         reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text,
                                    received_at)
     # after the reply is sent: a new summary every SUMMARY_EVERY_MESSAGES messages
@@ -194,7 +199,8 @@ async def chat_stream(body: ChatRequest, user: UserPrincipal = Depends(auth.curr
                 conversation, history, memory_text, p2p_step, summary = await _prepare(session, body, user)
                 yield _sse({"type": "started", "conversation_id": str(conversation.id), "request_id": request_id})
                 result = await wiring.pipeline.run(user, body.message, history=history, memory=memory_text,
-                                                   p2p_step=p2p_step, summary=summary)
+                                                   p2p_step=p2p_step, summary=summary,
+                                                   p2p_drafts=_drafts(session, user))
                 reply = await _save_answer(session, conversation, user, result, started, request_id, memory_text,
                                            received_at)
             after_reply.add_task(memory.summarize_if_needed, conversation.id, user.user_id,

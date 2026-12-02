@@ -91,6 +91,7 @@ class ChatState(TypedDict, total=False):
     p2p_left: bool               # the employee changed the topic: continue the normal way
     actions: list[dict]          # reply buttons [{label, reply}]
     fixed_answer: bool           # respond keeps this answer (P2P text) even when the status is not ANSWERED
+    p2p_drafts: Any              # memory.P2PDrafts: the user's own earlier purchase steps, read only on demand
 
 
 def _citation(n: int, source: dict) -> dict:
@@ -199,7 +200,8 @@ class ChatPipeline:
         """New purchase request, or the employee's answer to the open purchase step. The AI step gets the same
         context as contextualize: recent turns of this chat and its summary (plus the current slots)."""
         return await self.agent.purchase(state["principal"], state["clean_question"], state.get("p2p_step"),
-                                         history=state.get("history"), summary=state.get("summary"))
+                                         history=state.get("history"), summary=state.get("summary"),
+                                         drafts=state.get("p2p_drafts"))
 
     async def p2p_status(self, state: ChatState) -> dict:
         return await self.agent.status(state["principal"], state["clean_question"])
@@ -404,9 +406,10 @@ class ChatPipeline:
 
     async def run(
         self, principal: UserPrincipal, question: str, *, history: list[dict] | None = None,
-        memory: str = "", p2p_step: dict | None = None, summary: str | None = None,
+        memory: str = "", p2p_step: dict | None = None, summary: str | None = None, p2p_drafts=None,
     ) -> ChatState:
         return await self.graph.ainvoke({
             "question": question, "principal": principal, "history": history or [],
             "memory": memory, "from_cache": False, "p2p_step": p2p_step, "summary": summary,
+            "p2p_drafts": p2p_drafts,
         })

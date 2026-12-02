@@ -11,7 +11,8 @@ intent is one of:
 - "needs_human": the employee asks for a person, or describes a personal case only finance staff can decide.
 - "purchase_request": the employee wants to buy, order or request an item or a repair. "I need ...", "I want ...",
   "mujhe ... chahiye", "... chahiye" followed or preceded by an item is always purchase_request ("I need an iPhone",
-  "i want laptop", "I need 2 laptops by next Friday", "order 2 chairs", "mujhe 2 laptop chahiye").
+  "i want laptop", "I need 2 laptops by next Friday", "order 2 chairs", "mujhe 2 laptop chahiye"). Asking for the
+  same or an earlier order again is purchase_request too ("same order again", "dubara se same order h").
 - "ticket_status": the employee asks about a purchase request or ticket they ALREADY raised (for example RT0000001):
   status, progress, approval. A message that names an item to get, a quantity or a need-by date is never ticket_status.
 - "my_projects": a partner asks which projects they own or which projects are running under them, or their project or task codes.

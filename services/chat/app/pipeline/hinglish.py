@@ -208,6 +208,39 @@ UNCLEAR = re.compile(r"\b(maybe|may\s+be|perhaps|shayad|dekhte|dekhenge|dekhta|s
 GO_NEGATION = re.compile(r"\b(nahi|nahin|not|don'?t|do\s+not|mat|never|no)\b", re.IGNORECASE)
 
 
+# ---------------------------------------------------------------- P5b (owner decisions 2 Dec): waiting, same order
+# Plain-code fallbacks next to the model's intents "wait" and "reuse" (the model may read these as "continue").
+WAIT_PHRASES = re.compile(
+    r"\b(let\s+me|i\s+will|i'll|will)\s+(check|confirm|ask|discuss|find\s+out|get\s+back)\b"
+    r"|\b(check|confirm|ask|discuss|talk)\w*\s+(with|to)\s+(my\s+|the\s+)?(partner|manager|boss|team)\b"
+    r"|\b(partner|manager|boss|sir|madam|unse|usse|inse)\s+(se|ko)\s+(puch|pooch|baat|confirm|check|code)\w*"
+    r"|\b(puch|pooch|baat\s+kar)\w*\s+(ke|kar|kr|ke\s+bata\w*)\b"
+    r"|\bcodes?\s+(le|la|lek|leke|lekar|leta|leti|laake|baad|later|bhej\w*|send|share)\w*"
+    r"|\b(baad|thodi\s+der)\s+(m|me|mein|main)\s+(bata|bhej|de)\w*"
+    r"|\b(send|share|give)\s+(you\s+)?(the\s+)?codes?\s+later\b", re.IGNORECASE)
+BACK_WORDS = re.compile(
+    r"\b(same|wahi|vahi|vhi|wohi|vohi|upar|upr|uppar|above|pehle|pahle|phle|pehla|pichla|pichhla|pichli|"
+    r"dubara|dobara|again|earlier|previous|last\s+time)\b", re.IGNORECASE)
+ORDER_WORDS = re.compile(
+    r"\b(order|request|item|saman|samaan|maal|address|quantity|qty|details?|wala|wali|btaya|bataya|btayi|batayi|"
+    r"told|gave|given|diya|di)\b", re.IGNORECASE)
+
+
+def waits_for_someone(text: str) -> bool:
+    """'let me check with partner for it', 'partner se puch ke batata hu', 'code leke bhejta hu': the requester
+    will come back with the codes or the go-ahead (no code in the message)."""
+    return bool(WAIT_PHRASES.search(text)) and not GO_NEGATION.search(text)
+
+
+def refers_back(text: str, *, strict: bool = True) -> bool:
+    """'same order again', 'dubara se same order', 'jo upr address aur quantity btayi thi vhi h'. strict: a back
+    word AND an order word; not strict (the bot just offered the earlier request): a back word is enough.
+    A negation never counts ("same nahi"). "na" is not a negation here ("vahi h na")."""
+    if GO_NEGATION.search(text) or not BACK_WORDS.search(text):
+        return False
+    return not strict or bool(ORDER_WORDS.search(text))
+
+
 def _approval_like(word: str) -> bool:
     """'approval', 'aproval', 'approvel', 'approve' (typos allowed); 'approach' is not."""
     from difflib import SequenceMatcher

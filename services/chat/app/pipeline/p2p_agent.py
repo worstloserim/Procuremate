@@ -30,6 +30,7 @@ from ff_auth import UserPrincipal
 from app.clients.p2p import P2PClient, P2PRefused, P2PUnavailable
 from app.llm.provider import AllModelsFailed, LLMClient
 from app.pipeline import hinglish, p2p_extract
+from app.pipeline import p2p_texts as T
 
 log = logging.getLogger("chat.p2p")
 
@@ -96,6 +97,9 @@ NO_DATE_PROMISE = ("Procurement shares the delivery time once they find a vendor
                    "them.")
 SOURCING_STATUSES = {"awaiting_procurement": "procurement is checking whether it can be sourced",
                      "awaiting_requester_confirmation": "waiting for you to confirm the cost"}
+# Owner change b (2 Dec): steps of a draft that is not raised yet; one started again elsewhere stops here
+DRAFT_STEPS = {"need_details", "choose_item", "confirm_date", "need_codes", "need_confirm", "need_spec",
+               "offer_sourcing"}
 
 
 def inr(value) -> str:
@@ -175,8 +179,10 @@ class RequestAgent:
     # ------------------------------------------------------------ new purchase / open step
     async def purchase(self, principal: UserPrincipal, message: str, open_step: dict | None,
                        today: date | None = None, *, history: list[dict] | None = None,
-                       summary: str | None = None) -> dict:
-        result = await self._purchase(principal, message, open_step, today, history=history, summary=summary)
+                       summary: str | None = None, drafts=None) -> dict:
+        """drafts: memory.P2PDrafts (the user's own earlier steps, read on demand); None = no reuse (tests)."""
+        result = await self._purchase(principal, message, open_step, today, history=history, summary=summary,
+                                      drafts=drafts)
         nxt = result.get("p2p_next")
         if isinstance(nxt, dict):
             nxt.pop(GO_AHEAD, None)     # P2.4 fix B: the go-ahead counts for THIS message only, never later
@@ -184,7 +190,7 @@ class RequestAgent:
 
     async def _purchase(self, principal: UserPrincipal, message: str, open_step: dict | None,
                         today: date | None = None, *, history: list[dict] | None = None,
-                        summary: str | None = None) -> dict:
+                        summary: str | None = None, drafts=None) -> dict:
         today = today or _today()
         if self.p2p is None:
             return _reply(UNAVAILABLE, None, status="SERVICE_ERROR", reason="P2P_UNAVAILABLE")
@@ -192,6 +198,16 @@ class RequestAgent:
         draft.pop(GO_AHEAD, None)
         draft.setdefault("request_id", f"chat-{uuid.uuid4()}")
         step = draft.get("step")
+        text = " ".join(message.split())
+        # Owner change b (2 Dec): a draft that was started again in a newer chat is never continued here
+        if (drafts is not None and open_step and step in DRAFT_STEPS
+                and await drafts.reused_elsewhere(draft["request_id"])):
+            log.info("p2p_draft_started_elsewhere", extra={"step": step})
+            return _reply(T.STARTED_ELSEWHERE, {"step": "started_elsewhere"}, [T.START_NEW])
+        if step == "started_elsewhere":
+            return self._start_new() if text == T.START_NEW["reply"] else {"p2p_left": True, "p2p_step": None}
+        if step == "offer_earlier" and text == T.START_NEW["reply"]:
+            return self._start_new()
         # P2.4 fix B: "...then send for approval" / "bhej do" in the same message as valid codes raises the
         # ticket at once (catalogue requests only: a typo must never start procurement).
         if (step in (None, "need_details", "need_codes", "need_confirm") and draft.get("source") != "non_catalogue"
@@ -203,7 +219,14 @@ class RequestAgent:
             offered = self._offer_reply(draft, message, today)
             if offered is not None:                         # a button or a clear yes: no model call
                 return offered                              # anything else is read below, then _at_offer
-        facts = self._button(draft, message)                # a button reply needs no model call (fix D5)
+        if step == "offer_earlier" and (text == T.USE_EARLIER["reply"] or self._yes_to_earlier(text)):
+            facts = p2p_extract.PurchaseFacts(intent="reuse")    # a button, a clear yes or "vahi": no model call
+        else:
+            facts = self._button(draft, message)            # a button reply needs no model call (fix D5)
+        # owner decision 2 Dec: the earlier draft is read only while this request has no item yet
+        earlier = None
+        if drafts is not None and facts is None and step in (None, "need_details") and not self._has_item(draft):
+            earlier = await drafts.earlier()
         in_dialog = bool(open_step) and step != RAISED
         if facts is None and in_dialog and hinglish.asks_status(message):
             return await self._status_in_dialog(principal, draft, message)   # bug G: no model call
@@ -214,7 +237,8 @@ class RequestAgent:
         if facts is None:
             try:
                 facts = await p2p_extract.extract(self.llm, message, step=step, options=draft.get("options"),
-                                                  today=today, draft=open_step, history=history, summary=summary)
+                                                  today=today, draft=open_step, history=history, summary=summary,
+                                                  earlier=earlier)
             except AllModelsFailed:
                 return {"status": "SERVICE_ERROR", "reason": "LLM_UNAVAILABLE", "p2p_next": open_step}
             if facts is None:                               # did not parse twice: ask the same question again
@@ -222,6 +246,10 @@ class RequestAgent:
             facts = self._fill_gaps(facts, message, today, step)
         if in_dialog and facts.intent == "status":
             return await self._status_in_dialog(principal, draft, message)
+        if (drafts is not None and step in (None, "need_details") and not self._has_item(draft) and not facts.item
+                and facts.intent not in ("cancel", "status")
+                and (facts.intent == "reuse" or hinglish.refers_back(message))):
+            return self._offer_earlier(draft, earlier, facts, today, drafts.days)   # "same order again"
         result = await self._decide(principal, draft, open_step, facts, message, today)
         return self._with_delivery_time(result, draft, facts, today)
 
@@ -235,6 +263,9 @@ class RequestAgent:
         if open_step and facts.intent == "cancel":
             log.info("p2p_request_stopped", extra={"step": step})
             return _reply(STOPPED, None)
+        if step in ("need_codes", "need_confirm") and not facts.has_facts() and (
+                facts.intent == "wait" or (facts.intent in ("continue", "other") and hinglish.waits_for_someone(message))):
+            return self._kept(draft)                        # "let me check with partner": nothing asked again
         address_change, address = self._address_change(draft, facts, message, bool(open_step))
         if open_step and facts.intent == "other" and not address_change:
             if facts.asks_delivery_time:                    # only "when will it come?": answer it, keep the step
@@ -248,6 +279,8 @@ class RequestAgent:
                     return reopened
             if address_change:
                 return await self._change_address(principal, draft, address)
+            if step == "offer_earlier":
+                return await self._at_offer_earlier(principal, draft, facts, message, today)
             if step == "offer_sourcing":
                 return await self._at_offer(principal, draft, facts, message, today)
             if step == "need_confirm":
@@ -496,6 +529,10 @@ class RequestAgent:
             return "Please share the new delivery address.", [CANCEL]
         if step == "confirm_date":
             return self._date_reask(draft)                # after an address change etc.: not the full warning
+        if step == "offer_earlier":
+            merged = {**(draft.get("earlier") or {}), **{k: draft[k] for k in ("quantity", "need_by",
+                                                                                "delivery_location") if draft.get(k)}}
+            return T.EARLIER_SHORT.format(draft=T.draft_line(merged)), self._earlier_actions()
         if step == "offer_sourcing":
             return self._offer_short(draft), self._offer_actions()
         if step == "need_spec":
@@ -515,6 +552,88 @@ class RequestAgent:
         if not draft.get("step"):
             draft = {**draft, "step": "need_details"}
         return _reply(NOT_UNDERSTOOD + question, draft, actions)
+
+    # ------------------------------------------------------------ waiting for the partner, the same order again
+    # Owner decisions 2 Dec. Texts in app/pipeline/p2p_texts.py.
+    @staticmethod
+    def _has_item(draft: dict) -> bool:
+        return bool(draft.get("item_code") or draft.get("item_name") or draft.get("sourcing_item"))
+
+    def _kept(self, draft: dict) -> dict:
+        """The requester will come back with the codes (or the yes): nothing is changed or asked again."""
+        log.info("p2p_draft_kept", extra={"step": draft.get("step")})
+        if draft.get("step") == "need_confirm":
+            return _reply(T.KEPT_FOR_CONFIRM.format(draft=T.draft_line(draft)), draft, self._confirm_actions(draft))
+        return _reply(T.KEPT_FOR_CODES.format(draft=T.draft_line(draft)), draft, [CANCEL])
+
+    def _start_new(self) -> dict:
+        draft = {"request_id": f"chat-{uuid.uuid4()}", "step": "need_details"}
+        return _reply(self._details_question(draft), draft, [CANCEL])
+
+    @staticmethod
+    def _earlier_actions() -> list[dict]:
+        return [T.USE_EARLIER, T.START_NEW, CANCEL]
+
+    @staticmethod
+    def _yes_to_earlier(text: str) -> bool:
+        """At the offer: a clear yes, or a pointer back ("jo upr address aur quantity btayi thi vhi h")."""
+        if hinglish.GO_NEGATION.search(text):
+            return False
+        return bool(CLEAR_YES.match(text)) or hinglish.refers_back(text, strict=False)
+
+    def _offer_earlier(self, draft: dict, earlier: dict | None, facts, today: date, days: int) -> dict:
+        """Offer the requester's own newest earlier draft (never another user's: memory.P2PDrafts). What this
+        message itself says (quantity, date, address, codes) is kept and wins over the earlier values."""
+        problems = self._keep_slots(draft, facts, today)
+        if not earlier:
+            draft["step"] = "need_details"
+            return _reply(" ".join(problems + [T.NO_EARLIER.format(days=days), self._details_question(draft)]),
+                          draft, [CANCEL])
+        draft.update(step="offer_earlier", earlier=earlier)
+        log.info("p2p_earlier_offered")
+        shown = {**earlier, **{k: draft[k] for k in ("quantity", "need_by", "delivery_location") if draft.get(k)}}
+        text = T.EARLIER_OFFER.format(day=T.day_text(earlier.get("at"), year=False), draft=T.draft_line(shown))
+        return _reply(" ".join(problems + [text]), draft, self._earlier_actions())
+
+    async def _at_offer_earlier(self, principal: UserPrincipal, draft: dict, facts, message: str,
+                                today: date) -> dict:
+        if facts.item:                                       # a different item: a new request after all
+            fresh = {"request_id": f"chat-{uuid.uuid4()}", "step": "need_details"}
+            return await self._at_details(principal, fresh, facts, message, today)
+        if facts.intent in ("reuse", "confirm"):
+            return await self._use_earlier(principal, draft, facts, today)
+        problems = self._keep_slots(draft, facts, today)     # e.g. only a quantity: kept, the offer comes again
+        question, actions = self._question(draft)
+        return _reply(" ".join(problems + [question]), draft, actions)
+
+    async def _use_earlier(self, principal: UserPrincipal, draft: dict, facts, today: date) -> dict:
+        """Continue from the earlier draft under a NEW request id (so P2P estimates with today's prices).
+        reused_from marks the old draft as done; the date goes through the normal rules again; codes are
+        never copied (the code question comes next)."""
+        earlier = draft.get("earlier") or {}
+        fresh = {"request_id": f"chat-{uuid.uuid4()}", "reused_from": earlier.get("request_id")}
+        for key in ("item_code", "item_name", "source", "specification", "spec_given", "lead_time_days"):
+            if earlier.get(key) is not None:
+                fresh[key] = earlier[key]
+        for key in ("quantity", "delivery_location", "need_by", "pending_codes"):
+            value = draft.get(key) or (earlier.get(key) if key != "pending_codes" else None)
+            if value:
+                fresh[key] = value
+        problems = self._keep_slots(fresh, facts, today)     # this message wins ("same, but 3")
+        notes = []
+        if fresh.get("need_by") and fresh["need_by"] < today.isoformat():
+            notes.append(T.DATE_PASSED.format(date=T.day_text(fresh["need_by"])))
+            fresh["need_by"] = None
+        log.info("p2p_draft_reused", extra={"source": fresh.get("source") or "catalogue"})
+        empty = p2p_extract.PurchaseFacts()
+        if fresh.get("source") == "non_catalogue":
+            fresh.update(step="need_spec", spec_asked=True)
+            result = await self._at_spec(principal, fresh, empty, "", today)
+        else:
+            fresh["step"] = "need_details"
+            result = await self._at_details(principal, fresh, empty, "", today)
+        lead = " ".join(problems + notes)
+        return {**result, "answer": f"{lead} {result['answer']}"} if lead else result
 
     # ------------------------------------------------------------ delivery address (any step before the ticket)
     @staticmethod
@@ -958,6 +1077,8 @@ class RequestAgent:
         # ticket; anything else goes the normal way.
         raised = {"step": RAISED, "request_id": draft["request_id"], "requisition_id": draft["requisition_id"],
                   "ticket_number": answer.get("ticket_number")}
+        if draft.get("reused_from"):                 # the earlier draft it came from is done too (never offered)
+            raised["reused_from"] = draft["reused_from"]
         return _reply(answer["text"] + " You can follow it under My requests, or ask me for its status.", raised)
 
     @staticmethod
