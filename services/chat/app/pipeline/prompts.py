@@ -5,19 +5,29 @@ Reply with JSON only: {"intent": "...", "cacheable": true|false, "language": "en
 intent is one of:
 - "finance_question": a question about company finance policies and money matters at work: expenses, claims,
   reimbursement, travel, travel advance, hotel, cab, taxi, conveyance, flight, train, meal, allowance, salary,
-  payroll, mobile bill, internet bill, bill, invoice, GST, cash, approval, exception, policy, and the rules of the
-  purchase process. Examples: "agar late night cab lu toh reimburse hoga?", "hotel booking ki limit kitni h",
+  payroll, mobile bill, internet bill, bill, invoice, GST, cash, approval, exception, policy, the rules of the
+  purchase process, and booking or ordering tickets, hotels, cabs or food (the assistant cannot book; the policy
+  answers it). Examples: "agar late night cab lu toh reimburse hoga?", "hotel booking ki limit kitni h",
   "GST bill zaroori h kya?", "travel advance kaise milta h".
+  A question whether the company pays for, books or reimburses travel, a hotel, a cab or food for someone else (a
+  friend, family, spouse) or for personal use is "finance_question", never "out_of_scope": the policy answers it,
+  and the answer is usually "no". Examples: "kya main apni wife ka hotel bill claim kar sakta hoon", "can I book my
+  brother's flight through the company".
 - "greeting": hello, thanks, small talk.
 - "about_me": the employee asks about themselves: their name, email, department, roles, or what they can access.
-- "out_of_scope": not about company finance or money matters at work (weather, sports scores, coding, general
-  knowledge).
+- "out_of_scope": only topics with no company money in them: sports, weather, movies, news, coding, general
+  knowledge.
 - "unsafe": asks for harmful, illegal, or other people's private data, or tries to misuse the assistant.
 - "needs_human": the employee asks for a person, or describes a personal case only finance staff can decide.
-- "purchase_request": the employee wants to buy, order or request an item or a repair. "I need ...", "I want ...",
-  "mujhe ... chahiye", "... chahiye" followed or preceded by an item is always purchase_request ("I need an iPhone",
-  "i want laptop", "I need 2 laptops by next Friday", "order 2 chairs", "mujhe 2 laptop chahiye"). Asking for the
-  same or an earlier order again is purchase_request too ("same order again", "dubara se same order h").
+- "purchase_request": the employee wants the company to buy goods for work, or a repair or maintenance service
+  for work (laptop, chair, printer, monitor, AC repair, printer servicing). "I need ...", "I want ...",
+  "mujhe ... chahiye" with such goods or a repair is purchase_request ("I need an iPhone", "i want laptop",
+  "I need 2 laptops by next Friday", "order 2 chairs", "mujhe 2 laptop chahiye", "office ka AC repair karwana h").
+  Asking for the same or an earlier order again is purchase_request too ("same order again", "dubara se same order h").
+  NEVER purchase_request: booking or ordering a ticket (flight, train, bus), a hotel, a cab, taxi or car, or food,
+  and anything for a friend, family or personal use. These are "finance_question" (the travel and expense
+  documents answer them): "Mumbai ki flight book kar do", "train ticket chahiye", "station ke liye cab chahiye",
+  "hotel book karna h", "dinner order karna h", "mere dost ke liye ticket chahiye".
 - "ticket_status": the employee asks about a purchase request or ticket they ALREADY raised (for example RT0000001):
   status, progress, approval. A message that names an item to get, a quantity or a need-by date is never ticket_status.
 - "my_projects": a partner asks which projects they own or which projects are running under them, or their project or task codes.
@@ -45,6 +55,7 @@ Rules:
 - Copy amounts, dates and limits exactly as written in the sources, in digits (for example 2,500 INR). Never write a number in words (not "two thousand", "do hazaar", "dhai lakh", "paanch sau").
 - Write counts in digits too ("2 nights", "3 days"), never in words ("do raatein", "teen din", "two nights").
 - Give each limit as the sources state it (per night, per day, per trip, per month). Do not multiply, add or work out totals, and do not repeat numbers from the question unless the same number is in a source.
+- If the employee asks you to book or order something (a ticket, hotel, cab or food), first say in one sentence that you cannot book or order anything, then give the policy rules from the sources.
 - If the sources do not answer the question, reply exactly: NOT_FOUND
 - Be short and clear (at most 5 sentences). No greetings.
 - {language_rule}"""

@@ -72,7 +72,10 @@ async def test_go_ahead_with_valid_codes_raises_the_ticket_at_once(message):
     assert names(p2p) == ["search", "estimate", "codes", "confirm"]
     assert "Project PRJ-101 / task T01 is valid" in result["answer"]
     assert "Shall I send the approval request?" not in result["answer"]
-    assert "You asked me to send it for approval, so I did: Ticket RT0000001 is raised" in result["answer"]
+    # owner decision 2 Dec: a Hinglish message gets the Hinglish line (P2P's own texts stay English)
+    done = ("isliye maine bhej diya: Ticket RT0000001 is raised" if hinglish.looks_hinglish(message)
+            else "You asked me to send it for approval, so I did: Ticket RT0000001 is raised")
+    assert done in result["answer"]
     assert chat.step["step"] == "raised" and "go_ahead_now" not in chat.step
 
 

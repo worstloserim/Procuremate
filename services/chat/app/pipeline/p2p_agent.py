@@ -96,6 +96,8 @@ SOURCING_STATUSES = {"awaiting_procurement": "procurement is checking whether it
 # Owner change b (2 Dec): steps of a draft that is not raised yet; one started again elsewhere stops here
 DRAFT_STEPS = {"need_details", "choose_item", "confirm_date", "need_codes", "need_confirm", "need_spec",
                "offer_sourcing"}
+# Steps where the item is being described: a ticket / hotel / cab / food message here leaves the dialog
+ITEM_STEPS = {None, "need_details", "choose_item", "offer_sourcing", "need_spec"}
 
 
 def inr(value) -> str:
@@ -262,7 +264,11 @@ class RequestAgent:
                 return self._ask_again(draft)
             facts = self._fill_gaps(facts, message, today, step)
         if facts.language:                                  # the same extraction call read the language
-            texts.use(facts.language)
+            # owner decision 2 Dec: "en" with 2+ clear Hinglish words is Hinglish (never the other way)
+            texts.use("hinglish" if facts.language == "en" and hinglish.looks_hinglish(message) else facts.language)
+        if self._not_a_purchase(step, facts, message):    # tickets, hotel, cab, food, personal: not P2P
+            log.info("p2p_not_a_purchase", extra={"step": step})
+            return {"p2p_left": True, "p2p_step": None}
         if in_dialog and facts.intent == "status":
             return await self._status_in_dialog(principal, draft, message)
         if (drafts is not None and step in (None, "need_details") and not self._has_item(draft) and not facts.item
@@ -372,7 +378,7 @@ class RequestAgent:
     def _lead_text(lead: dict | None) -> str | None:
         if not lead or lead.get("min") is None:
             return None
-        days = f"{lead['min']}" if lead["min"] == lead["max"] else f"{lead['min']} to {lead['max']}"
+        days = f"{lead['min']}" if lead["min"] == lead["max"] else say("p.range", low=lead["min"], high=lead["max"])
         return say("p.days", days=days)
 
     @staticmethod
@@ -569,6 +575,17 @@ class RequestAgent:
 
     # ------------------------------------------------------------ waiting for the partner, the same order again
     # Owner decisions 2 Dec. Texts in app/pipeline/p2p_texts.py.
+    @staticmethod
+    def _not_a_purchase(step: str | None, facts, message: str) -> bool:
+        """Owner decisions 2 Dec: a ticket (travel), hotel, cab, car hire, food or anything personal is never a P2P
+        item: the dialog ends and the message is answered the normal way (never the procurement offer). The model
+        says change_topic; plain code checks the item, and the whole message while an item is being described."""
+        if facts.intent in ("cancel", "status"):
+            return False
+        if facts.intent == "change_topic" or hinglish.not_a_purchase(facts.item):
+            return True
+        return step in ITEM_STEPS and hinglish.not_a_purchase(message)
+
     @staticmethod
     def _has_item(draft: dict) -> bool:
         return bool(draft.get("item_code") or draft.get("item_name") or draft.get("sourcing_item"))

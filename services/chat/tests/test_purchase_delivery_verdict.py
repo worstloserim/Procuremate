@@ -17,6 +17,9 @@ TODAY = date(2026, 11, 25)   # a Wednesday
 NEED = "mujhe 2 laptop chahiye"
 FACTS_NEED = {"intent": "continue", "item": "laptop", "quantity": "2"}
 KEEP_OR_LATER = "Keep this date or choose a later one?"
+# Owner decision 2 Dec (language fallback): a dialog that starts in Hinglish ("mujhe 2 laptop chahiye") answers in
+# Hinglish; P2P's own estimate text stays English. English openers below keep the English verdicts.
+HI_KEEP_OR_LATER = "Yahi date rakhein ya baad ki date chunein?"
 
 
 @pytest.fixture(autouse=True)
@@ -101,9 +104,10 @@ async def test_hinglish_this_friday_is_too_soon_then_the_date_question_and_butto
     msg = "kya mujhe vo iss friday tak mil skte h"
     chat, llm, p2p = await chat_with_item({msg: {"intent": "other"}})     # the model reads nothing: code does
     result = await chat.say(msg)
-    assert result["answer"] == f"27 Nov (this Friday) is too soon: usual delivery is 5 to 7 days. {KEEP_OR_LATER}"
+    assert result["answer"] == f"27 Nov (this Friday) bahut jaldi hai: usual delivery 5 se 7 din mein hoti hai. {HI_KEEP_OR_LATER}"
     assert chat.step["step"] == "confirm_date" and chat.step["need_by"] == "2026-11-27"
-    assert [a["label"] for a in result["actions"]] == ["Keep 2026-11-27", "Choose a later date", "Cancel request"]
+    assert [a["label"] for a in result["actions"]] == ["2026-11-27 rakhein", "Baad ki date chunein", "Request cancel karein"]
+    assert [a["reply"] for a in result["actions"]][0] == "Keep the date 2026-11-27"   # the reply stays English
     assert "estimate" not in [c[0] for c in p2p.calls]
 
 
@@ -113,10 +117,10 @@ async def test_hinglish_30_tk_might_be_tight_then_the_estimate_without_buttons()
     chat, llm, p2p = await chat_with_item({msg: {"intent": "other"}})
     calls = llm.extract_calls
     result = await chat.say(msg)
-    assert result["answer"].startswith("30 Nov (next Monday) might be tight: usual delivery is 5 to 7 days. "
-                                       + ESTIMATE_TEXT)
+    assert result["answer"].startswith("30 Nov (next Monday) thoda tight ho sakta hai: usual delivery 5 se 7 din mein "
+                                       "hoti hai. " + ESTIMATE_TEXT)
     assert chat.step["step"] == "need_codes" and p2p.calls[-1][1]["need_by"] == "2026-11-30"
-    assert [a["label"] for a in result["actions"]] == ["Cancel request"]   # no Keep / Later buttons
+    assert [a["label"] for a in result["actions"]] == ["Request cancel karein"]   # no Keep / Later buttons
     assert llm.extract_calls == calls + 1                                  # the usual one call, nothing extra
 
 
@@ -139,7 +143,7 @@ async def test_2_dec_should_work():
     msg = "2 dec tak mil jayega?"
     chat, _, _ = await chat_with_item({msg: {"intent": "other"}})
     result = await chat.say(msg)
-    assert result["answer"].startswith("2 Dec should work: usual delivery is 5 to 7 days. " + ESTIMATE_TEXT)
+    assert result["answer"].startswith("2 Dec chal jayega: usual delivery 5 se 7 din mein hoti hai. " + ESTIMATE_TEXT)
 
 
 @pytest.mark.asyncio
@@ -167,11 +171,11 @@ async def test_question_at_the_lead_time_warning_with_a_later_date():
     first, again = "iss friday tak chahiye", "30 tk mil jyga?"
     chat, llm, p2p = await chat_with_item({first: {"intent": "continue", "need_by": "2026-11-27"}})
     warned = await chat.say(first)
-    assert warned["answer"].startswith("Usual delivery takes 5 to 7 days; 2026-11-27 may be too soon.")  # no question
+    assert warned["answer"].startswith("Usual delivery mein 5 se 7 din lagte hain; 2026-11-27 shayad bahut jaldi hai.")  # no question
     calls = llm.extract_calls
     result = await chat.say(again)                                          # read by code, no model call
-    assert result["answer"].startswith("30 Nov (next Monday) might be tight: usual delivery is 5 to 7 days. "
-                                       + ESTIMATE_TEXT)
+    assert result["answer"].startswith("30 Nov (next Monday) thoda tight ho sakta hai: usual delivery 5 se 7 din "
+                                       "mein hoti hai. " + ESTIMATE_TEXT)
     assert llm.extract_calls == calls and p2p.calls[-1][1]["need_by"] == "2026-11-30"
 
 
@@ -200,5 +204,5 @@ async def test_no_lead_time_on_record():
     chat = Chat(make(llm, FakeP2P(items=[no_lead])))
     await chat.say(NEED.replace("laptop", "chair"))
     result = await chat.say(msg)
-    assert result["answer"].startswith("No usual delivery time is on record for this item yet, so I cannot say "
-                                       "whether 30 Nov (next Monday) works.")
+    assert result["answer"].startswith("Is item ka usual delivery time abhi record mein nahi hai, isliye main nahi "
+                                       "bata sakta ki 30 Nov (next Monday) chalega ya nahi.")

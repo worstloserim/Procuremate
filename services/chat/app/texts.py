@@ -146,6 +146,7 @@ TEXTS = {
                            "Please need-by date ek date ki tarah dijiye, jaise 2026-12-31."),
     "p.need_by_past": _t("The need-by date must be today or later.", "Need-by date aaj ya uske baad ki honi chahiye."),
     "p.days": _t("{days} days", "{days} din"),
+    "p.range": _t("{low} to {high}", "{low} se {high}"),
     "p.item_unclear_time": _t("The delivery time is known once the item is clear.",
                               "Item clear hone ke baad delivery time pata chalega."),
     "p.no_lead": _t(

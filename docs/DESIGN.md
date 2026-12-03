@@ -209,13 +209,26 @@ One LangGraph run per question. Each step is a node, and each node's time and re
 | `cache_store` | Saves the answer for the role group | |
 | `respond` | Builds the reply for every status | |
 
+**What a purchase is (owner decisions 2 Dec):** `purchase_request` is only goods or a repair / maintenance service
+the company buys for work. Booking or ordering a ticket (flight, train, bus), hotel, cab, car or food, and anything for
+a friend, family or personal use, is a `finance_question`; the answer prompt then says in one sentence that the
+assistant cannot book or order, and gives the policy. The purchase extraction returns intent `change_topic` for these,
+and plain code (`hinglish.not_a_purchase`: whole words; "ticket" only with a travel word, or with a city when the
+message has none of our own ticket words raise / number / status / approval / an RT number, because our own requests
+are RT tickets and delivery addresses are cities) checks the item, and the whole message while an item is being described. The dialog then
+ends: an open step goes to `classify` (it had none yet); a new request that classify already labelled goes straight
+to `contextualize` as a finance question (graph edge purchase → contextualize, never a second classify call). The
+catalogue search and the procurement offer never run for these. Food is never a purchase (pantry items too, for now).
+
 **Reply language (owner decisions 2 Dec):** `classify` also returns `language` (`en` | `hinglish`; Hindi in any
 script counts as hinglish; missing = en), in the same call. In an open purchase step the purchase extraction returns
 it, and a button reply keeps the language saved on the step. The answer prompt (`prompts.answer_system`) and every
 fixed reply Chat writes (`app/texts.py`: refusals, escalation offer, purchase dialog; button labels, while button
 reply texts stay English) use it; Hinglish is Roman script. Documents stay English; `contextualize` writes the search
 question in English and also runs on a first Hinglish message. Texts from the P2P service itself stay English for
-now. The answer prompt asks for amounts and counts in digits and for limits as the documents state them (per night,
+now. Fallback in plain code (`hinglish.looks_hinglish`, 2 or more clear Hinglish words): a model "en" becomes
+"hinglish" in classify and in the purchase extraction (never the other way), and a message blocked before classify gets
+its refusal in the same way. The answer prompt asks for amounts and counts in digits and for limits as the documents state them (per night,
 day, trip, month), never multiplied or added, and no numbers repeated from the question. PROMPT_VERSION answer-v4.
 
 **Model fallback:** light model → heavy model → local Ollama model (if configured). A failed or empty reply moves to the next model. Light-tier requests (contextualize, classify, purchase extraction) give each Groq attempt at most `GROQ_LIGHT_TIMEOUT_S` (default 10 s) before the next model; heavy-tier requests keep `GROQ_TIMEOUT_S` (30 s).

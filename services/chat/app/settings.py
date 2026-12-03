@@ -53,7 +53,10 @@ class Settings(BaseSettings):
     ollama_chat_model: str = ""  # e.g. llama3.2:3b after `ollama pull`; empty = no local fallback
     # v3 (2 Dec): classify example "same order again" = purchase_request
     # v4 (2 Dec): reply language (classify returns it), finance topics + tie-break, digits and no-totals rules
-    prompt_version: str = "answer-v4"
+    # v5 (2 Dec): purchase_request only for goods and repairs; booking rule in the answer prompt
+    # v6 (3 Dec): classify: paying for / booking travel, hotel, cab or food for others or personal use is a
+    # finance question, never out_of_scope
+    prompt_version: str = "answer-v6"
     # Token prices in INR per 1M tokens, per model: {"model": {"input": x, "cached_input": y, "output": z}}.
     # "cached_input" is optional (falls back to "input"). A model without a price gets cost NULL.
     # Local Ollama models always cost 0. Real values go in services\chat\.env (see .env.example).

@@ -105,7 +105,7 @@ Planned, not built: Audit service, RabbitMQ, MinIO, Nginx gateway, OpenTelemetry
 - [x] Token usage: llm_usage (chat, knowledge), model-call middleware chain, cache savings, /admin/usage, Grafana row
 - [x] P4.2: ProcureMate Grafana dashboards (provisioned), P2P read-only gauge collector, worker metrics, context builder
 
-Tests today: Identity 89, Knowledge 47, Chat 450 (+1 opt-in live test), Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
+Tests today: Identity 89, Knowledge 47, Chat 516 (+1 opt-in live test), Human Support 6, P2P 556, ff_auth 10, ff_observability 11,
 Docker files 73 (`docker\tests`), frontend 177.
 
 ## Open decisions (ask the owner, do not guess)
@@ -1083,5 +1083,27 @@ Docker files 73 (`docker\tests`), frontend 177.
   in the monitor and the Pipeline monitor page.
 - Cache key: `cache_key(scope, version, question, language=...)`.
 - Tests `services/chat/tests/test_language.py`; opt-in `tests/test_classify_live.py` (CHAT_LIVE_LLM=1, prints only
-  the 4 labels). `test_pipeline_monitor.py` and `test_guards_and_validation.py` updated for the 4th check and the
+  the labels and one language).
+
+## L2: purchases are goods and repairs only; language fallback (owner decisions 2 Dec; DESIGN.md 6.1)
+- PROMPT_VERSION answer-v5. No migration, no new library, no extra model call.
+- Live-test fix (3 Dec, PROMPT_VERSION answer-v6, prompt only): paying for / booking / reimbursing travel, hotel, cab or
+  food for someone else or for personal use is finance_question, never out_of_scope (examples "kya main apni wife ka
+  hotel bill claim kar sakta hoon", "can I book my brother's flight through the company"); out_of_scope only for
+  topics with no company money (sports, weather, movies, news, coding, general knowledge).
+- INTENT_SYSTEM: purchase_request = goods or a repair/maintenance service for work; NEVER tickets, hotel, cab, car,
+  food, or anything for a friend, family or personal use (finance_question; counter-examples differ from the live
+  test sentences). ANSWER_SYSTEM: a booking or ordering request first gets "cannot book or order" in one sentence.
+- Extraction intent `change_topic` (+ item rule). `p2p_agent._not_a_purchase()`: change_topic, or
+  `hinglish.not_a_purchase(item)`, or the whole message at ITEM_STEPS (None, need_details, choose_item,
+  offer_sourcing, need_spec); never for cancel / status. "ticket" counts only with a travel word, or with a city
+  (CITIES) when no own-ticket word is there (OWN_TICKET_WORDS: raise, number, status, approval, RT number).
+  Returns p2p_left; graph `_after_purchase`: classify when it has not run yet, else contextualize with intent
+  finance_question (edge purchase -> contextualize).
+- `hinglish.looks_hinglish()` (HINGLISH_WORDS, 2+ words): en -> hinglish in classify (also when the model fails) and in
+  the extraction; input_guard sets the language of a blocked message the same way.
+- `texts.py` p.range ("5 to 7" / "5 se 7"). Tests `services/chat/tests/test_purchase_scope.py`; Hinglish openers in the
+  older purchase tests now expect Hinglish replies (test_purchase_hinglish, test_purchase_delivery_verdict, the
+  Hinglish reuse conversation, the go-ahead "bhej do na" case, the Hinglish status list); the sourcing tests use English
+  openers. Frontend p5 test: the real edge list has purchase -> contextualize (0 crossings). `test_pipeline_monitor.py` and `test_guards_and_validation.py` updated for the 4th check and the
   cache key.

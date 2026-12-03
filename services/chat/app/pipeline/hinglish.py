@@ -241,6 +241,59 @@ def refers_back(text: str, *, strict: bool = True) -> bool:
     return not strict or bool(ORDER_WORDS.search(text))
 
 
+# ---------------------------------------------------------------- what is not a purchase (owner decisions 2 Dec)
+# Tickets (travel), hotels, cabs, car hire, food and anything for a friend, family or personal use are never P2P
+# purchase items: the travel and expense policy answers them. Whole words, any case. "ticket" alone is NOT enough
+# (our own requests are RT tickets: "ticket raise kar do"); it counts only with a travel word or a city.
+NOT_PURCHASE = re.compile(
+    r"\b(flights?|hotels?|cabs?|taxis?|uber|car\s+hire|car\s+rental|rent\s+a\s+car|food|lunch|dinner|breakfast|"
+    r"meals?|pizza|friends?|dost|family|parivar|relatives?|personal)\b", re.IGNORECASE)
+TICKET = re.compile(r"\btickets?\b", re.IGNORECASE)
+TRAVEL_WORDS = re.compile(
+    r"\b(flight|flights|train|trains|bus|movie|air|airline|rail|railway|book|booking|journey|travel|trip|"
+    r"irctc|plane)\b", re.IGNORECASE)
+CITIES = re.compile(
+    r"\b(delhi|mumbai|bombay|bangalore|bengaluru|chennai|madras|kolkata|calcutta|pune|hyderabad|ahmedabad|jaipur|"
+    r"lucknow|goa|noida|gurgaon|gurugram|chandigarh|kochi|cochin|indore|bhopal|patna|nagpur|surat|varanasi|"
+    r"agra|amritsar|dehradun|shimla|manali|udaipur|mysore|mysuru|coimbatore|vizag|visakhapatnam|bhubaneswar|"
+    r"guwahati|ranchi|raipur|kanpur|ludhiana|nashik|vadodara|rajkot|srinagar|jammu)\b", re.IGNORECASE)
+
+
+# Words of OUR tickets (RT requests). Delivery addresses are cities too, so "ticket" + a city counts as travel only
+# when none of these is in the message (owner fix 2 Dec). Travel words count either way.
+OWN_TICKET_WORDS = re.compile(r"\b(raise|raised|number|status|approval|RT\d{7})\b", re.IGNORECASE)
+
+
+def not_a_purchase(text: str | None) -> bool:
+    """'train ticket', 'flight ka ticket book kar do', 'Delhi ki ticket chahiye', 'airport ke liye cab', 'pizza',
+    'mere friend ke liye' -> True. 'ticket raise kar do', 'mera ticket number kya hai', 'Delhi office ke liye 2 laptop
+    chahiye, ticket raise kar do', 'laptop', 'AC repair' -> False."""
+    text = text or ""
+    if NOT_PURCHASE.search(text):
+        return True
+    if not TICKET.search(text):
+        return False
+    if TRAVEL_WORDS.search(text):
+        return True
+    return bool(CITIES.search(text)) and not OWN_TICKET_WORDS.search(text)
+
+
+# ---------------------------------------------------------------- language fallback (owner decision 2 Dec)
+# Clear Hinglish words. English words that also look like this are left out (do, to, me, main, ho).
+HINGLISH_WORDS = frozenset("""
+kya hai h hain mujhe muje kr krna karna krni karni kar karo toh liye k chahiye chaiye mera mere meri hu hoon nahi
+nahin nhi aaj kal kaise kitna kitne kitni kab kahan kyu kyun ki ka ke mein se raha rha rahi rhi wala wali baat bhi
+aur kuch tak tk skta sakta sakte skte hoga hogi jana dijiye bataiye batao
+""".split())
+
+
+def looks_hinglish(text: str | None) -> bool:
+    """At least 2 different clear Hinglish words ("aaj cricket score kya hai" -> True; "What is the hotel limit in
+    Mumbai?" -> False). Only ever turns "en" into "hinglish", never the other way."""
+    words = set(re.findall(r"[a-z]+", (text or "").casefold()))
+    return len(words & HINGLISH_WORDS) >= 2
+
+
 def _approval_like(word: str) -> bool:
     """'approval', 'aproval', 'approvel', 'approve' (typos allowed); 'approach' is not."""
     from difflib import SequenceMatcher

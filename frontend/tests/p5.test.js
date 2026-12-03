@@ -235,6 +235,7 @@ const REAL_CHAT = {
     ["classify", "about_me", true], ["classify", "purchase", true], ["classify", "p2p_status", true],
     ["classify", "p2p_projects", true], ["classify", "contextualize", true], ["classify", "respond", true],
     ["contextualize", "cache_lookup", false], ["about_me", "respond", false], ["purchase", "classify", true],
+    ["purchase", "contextualize", true],      // owner decision 2 Dec: a new request that is not a purchase
     ["purchase", "respond", true], ["p2p_status", "respond", false], ["p2p_projects", "respond", false],
     ["cache_lookup", "cache_validate", true], ["cache_lookup", "retrieve", true],
     ["cache_validate", "retrieve", true], ["cache_validate", "respond", true],
@@ -269,6 +270,8 @@ test("the stop edges are routed around the branch row on their own lanes; clear 
   }
   const lanes = stops.map((e) => e.route[2][0]);
   assert.notEqual(lanes[0], lanes[1]);                                 // never drawn on top of each other
+  const exit = edge("purchase", "contextualize");                     // straight across it would hit 2 nodes
+  assert.ok(exit && (exit.route || edgeCrossings({ ...layout, edges: [exit] }).length === 0));
   const plain = edge("contextualize", "cache_lookup");
   assert.equal(plain.route, undefined);
   assert.equal(edgePath(layout, plain), pathD(layout, "contextualize", "cache_lookup", false));

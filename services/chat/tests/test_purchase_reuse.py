@@ -135,10 +135,16 @@ async def test_the_six_message_conversation(language, smart):
     assert r4["answer"] == p2p_agent.STOPPED and chat.step is None
 
     r5 = await chat.say(msgs[4])                                     # 5. the earlier request is offered
-    assert r5["answer"] == ("Your earlier request from 2 Dec (not sent for approval): 2 × Laptop Dell 5440 "
-                            "(IT001), delivery to Delhi, need-by 11 Dec 2026. Shall I use it again?")
-    assert [a["label"] for a in r5["actions"]] == ["Use this request", "Start a new one", "Cancel request"]
-    assert "Please tell me the item" not in r5["answer"]
+    if language == "hinglish":                                       # owner decision 2 Dec: Hinglish words -> Hinglish
+        assert r5["answer"] == ("Aapki pichli request (2 Dec ki, approval ke liye nahi bheji gayi): 2 × Laptop Dell "
+                                "5440 (IT001), delivery Delhi mein, need-by 11 Dec 2026. Kya ise dobara use karoon?")
+        assert [a["label"] for a in r5["actions"]] == ["Yahi request use karein", "Nayi request shuru karein",
+                                                       "Request cancel karein"]
+    else:
+        assert r5["answer"] == ("Your earlier request from 2 Dec (not sent for approval): 2 × Laptop Dell 5440 "
+                                "(IT001), delivery to Delhi, need-by 11 Dec 2026. Shall I use it again?")
+        assert [a["label"] for a in r5["actions"]] == ["Use this request", "Start a new one", "Cancel request"]
+    assert "Please tell me the item" not in r5["answer"] and "item, quantity" not in r5["answer"]
 
     estimates = len(calls(p2p, "estimate"))
     r6 = await chat.say(msgs[5])                                     # 6. "vhi h" = use it

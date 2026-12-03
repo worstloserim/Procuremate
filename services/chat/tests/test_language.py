@@ -252,7 +252,7 @@ def test_the_classify_prompt_names_the_finance_topics_and_the_tie_break():
     assert ('If unsure between "finance_question" and "out_of_scope", choose "finance_question"'
             in " ".join(prompts.INTENT_SYSTEM.split()))
     assert '"language": "en"|"hinglish"' in prompts.INTENT_SYSTEM
-    assert "sports scores" in prompts.INTENT_SYSTEM
+    assert "sports, weather, movies, news" in " ".join(prompts.INTENT_SYSTEM.split())
 
 
 def test_the_answer_prompt_has_the_digits_counts_and_no_totals_rules():
@@ -266,4 +266,4 @@ def test_the_answer_prompt_has_the_digits_counts_and_no_totals_rules():
 
 
 def test_the_prompt_version_changed():
-    assert get_settings().prompt_version == "answer-v4"
+    assert get_settings().prompt_version == "answer-v6"

@@ -16,6 +16,7 @@ MSG1 = "mujhe 2 laptop delhi m 193 rps colony south delhi 110062 address m chahi
 MSG2 = "24 tarik tk chahiye .kya mera order aa jayga"
 MSG3 = "btaya toh 2 laptop chahiye mujhe 28 tarik tk address upr diya h"
 ADDRESS = "193 RPS Colony, South Delhi 110062"
+# Owner decision 2 Dec (language fallback): these Hinglish dialogs are answered in Hinglish (P2P texts stay English)
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +61,7 @@ def script(msg2_facts=None) -> ScriptLLM:
 async def test_first_message_fills_item_quantity_address_and_asks_only_the_date():
     chat = Chat(make(script(), FakeP2P()))
     result = await chat.say(MSG1)
-    assert result["answer"] == "Please tell me the need-by date."
+    assert result["answer"] == "Please need-by date bataiye."
     step = chat.step
     assert (step["item_code"], step["quantity"], step["delivery_location"]) == ("IT001", "2", ADDRESS)
     assert step["step"] == "need_details"
@@ -73,10 +74,10 @@ async def test_mixed_message_fills_the_date_keeps_the_dialog_and_warns_about_lea
     await chat.say(MSG1)
     result = await chat.say(MSG2)
     # P1.6: MSG2 also asks "kya mera order aa jayga", so a direct verdict comes first, then the question
-    assert result["answer"] == ("24 Nov (next Tuesday) is too soon: usual delivery is 5 to 7 days. "
-                                "Keep this date or choose a later one?")
+    assert result["answer"] == ("24 Nov (next Tuesday) bahut jaldi hai: usual delivery 5 se 7 din mein hoti hai. "
+                                "Yahi date rakhein ya baad ki date chunein?")
     assert chat.step["step"] == "confirm_date" and chat.step["need_by"] == "2026-11-24"
-    assert [a["label"] for a in result["actions"]] == ["Keep 2026-11-24", "Choose a later date", "Cancel request"]
+    assert [a["label"] for a in result["actions"]] == ["2026-11-24 rakhein", "Baad ki date chunein", "Request cancel karein"]
     assert "estimate" not in [c[0] for c in p2p.calls]
 
 
@@ -113,7 +114,7 @@ async def test_choose_a_later_date_asks_for_it():
     await chat.say(MSG1)
     warned = await chat.say(MSG2)
     result = await chat.say(warned["actions"][1]["reply"])
-    assert result["answer"] == "Please tell me the new need-by date."
+    assert result["answer"] == "Please nayi need-by date bataiye."
     assert chat.step["step"] == "need_details" and chat.step["need_by"] is None
 
 
@@ -125,8 +126,8 @@ async def test_delivery_time_side_question_is_answered_and_the_step_kept():
     await chat.say(MSG1 + " by 2099-12-15")
     assert chat.step["step"] == "need_codes"
     result = await chat.say("kab tak aayega?")
-    assert result["answer"] == ("Usual delivery takes 5 to 7 days after the order is placed. "
-                                "Please give the project code and task code.")
+    assert result["answer"] == ("Order ke baad usual delivery mein 5 se 7 din lagte hain. "
+                                "Please project code aur task code dijiye.")
     assert chat.step["step"] == "need_codes"
 
 

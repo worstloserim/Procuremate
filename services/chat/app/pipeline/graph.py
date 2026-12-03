@@ -28,7 +28,7 @@ from app.clients.p2p import P2PClient
 from app.llm import usage
 from app.llm.provider import AllModelsFailed, LLMClient
 from app.pipeline.guards import InputGuard
-from app.pipeline import monitor, steps
+from app.pipeline import hinglish, monitor, steps
 from app.pipeline.p2p_agent import RequestAgent
 from app import texts
 from app.pipeline.prompts import INTENT_SYSTEM, REWRITE_SYSTEM, answer_system, build_context
@@ -115,8 +115,9 @@ class ChatPipeline:
     # ---------- nodes ----------
     async def input_guard(self, state: ChatState) -> dict:
         result = self.guard.check(state["question"])
-        if not result.passed:
-            return {"status": "BLOCKED_INPUT", "reason": result.reason_code}
+        if not result.passed:   # owner decision 2 Dec: the refusal follows the user's language (plain code, no model)
+            return {"status": "BLOCKED_INPUT", "reason": result.reason_code,
+                    "language": "hinglish" if hinglish.looks_hinglish(state["question"]) else "en"}
         return {"clean_question": result.sanitized_text, "scope": scope_hash(state["principal"])}
 
     async def contextualize(self, state: ChatState) -> dict:
@@ -158,7 +159,9 @@ class ChatPipeline:
                 tier="light", json_mode=True, max_tokens=400, user_input=question,
             )
         except AllModelsFailed:
-            return {"status": "SERVICE_ERROR", "reason": "LLM_UNAVAILABLE"}
+            return {"status": "SERVICE_ERROR", "reason": "LLM_UNAVAILABLE",
+                    "language": "hinglish" if hinglish.looks_hinglish(question) else "en"}
+        fallback = "hinglish" if hinglish.looks_hinglish(question) else "en"
         try:
             data = json.loads(result.text)
             label = data.get("intent") if data.get("intent") in INTENTS else "finance_question"
@@ -166,6 +169,8 @@ class ChatPipeline:
             language = texts.norm(data.get("language"))      # same call; missing or unknown -> "en"
         except (json.JSONDecodeError, AttributeError):
             label, cacheable, language = "finance_question", False, "en"
+        if language == "en":            # owner decision 2 Dec: 2+ clear Hinglish words win over "en"
+            language = fallback
         update: dict[str, Any] = {"intent_label": label, "cacheable": cacheable, "language": language}
         if label == "unsafe":
             update.update(status="BLOCKED_INPUT", reason="UNSAFE_INTENT")
@@ -196,9 +201,14 @@ class ChatPipeline:
     async def purchase(self, state: ChatState) -> dict:
         """New purchase request, or the employee's answer to the open purchase step. The AI step gets the same
         context as contextualize: recent turns of this chat and its summary (plus the current slots)."""
-        return await self.agent.purchase(state["principal"], state["clean_question"], state.get("p2p_step"),
-                                         history=state.get("history"), summary=state.get("summary"),
-                                         drafts=state.get("p2p_drafts"), language=state.get("language"))
+        result = await self.agent.purchase(state["principal"], state["clean_question"], state.get("p2p_step"),
+                                           history=state.get("history"), summary=state.get("summary"),
+                                           drafts=state.get("p2p_drafts"), language=state.get("language"))
+        if result.get("p2p_left") and state.get("intent_label"):
+            # classify already ran in this message and said purchase_request, but it is not a purchase (a ticket,
+            # hotel, cab, food...): answer it as a finance question, without a second classify call (owner, 2 Dec)
+            result["intent_label"] = "finance_question"
+        return result
 
     async def p2p_status(self, state: ChatState) -> dict:
         return await self.agent.status(state["principal"], state["clean_question"],
@@ -366,6 +376,14 @@ class ChatPipeline:
         return P2P_NODES.get(label, "contextualize")
 
     @staticmethod
+    def _after_purchase(state: ChatState) -> str:
+        """Left the purchase dialog: an open step had no classify yet -> classify; a new request was classified
+        already (now finance_question) -> contextualize, so classify never runs twice in one message."""
+        if state.get("status") or not state.get("p2p_left"):
+            return "respond"
+        return "contextualize" if state.get("intent_label") else "classify"
+
+    @staticmethod
     def _stop_or(next_node: str):
         return lambda state: "respond" if state.get("status") else next_node
 
@@ -386,9 +404,7 @@ class ChatPipeline:
         g.add_edge("contextualize", "cache_lookup")   # the rewrite is needed only for search and the cache key
         g.add_edge("about_me", "respond")
         g.add_conditional_edges(   # p2p_left: the employee asked something else, answer it the normal way
-            "purchase",
-            lambda s: "respond" if s.get("status") else ("classify" if s.get("p2p_left") else "respond"),
-            ["classify", "respond"],
+            "purchase", self._after_purchase, ["classify", "contextualize", "respond"],
         )
         g.add_edge("p2p_status", "respond")
         g.add_edge("p2p_projects", "respond")

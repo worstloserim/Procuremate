@@ -10,7 +10,9 @@ from app.pipeline import p2p_agent
 from tests.test_purchase_flow import Chat, FakeP2P, ScriptLLM, make
 
 TODAY = date(2026, 11, 25)
-START = "mujhe 3 ergonomic chair chahiye"
+# English openers (owner decision 2 Dec: a Hinglish opener now gets Hinglish replies; these tests check the sourcing
+# logic and its English texts; the Hinglish replies are covered in test_language.py and test_purchase_hinglish.py)
+START = "I need 3 ergonomic chairs"
 OFFER = ('I could not find "ergonomic chair" in the catalogue. Describe it in other words, or shall I ask '
          "procurement to source it?")
 DRAFT_TEXT = ("Noted: 3 each Ergonomic chair (Mesh back, black). Your wanted date 2026-12-10 is noted for procurement; "
@@ -81,6 +83,25 @@ async def test_not_found_asks_once_with_two_buttons():
     chat, _, p2p, result = await offered()
     assert result["answer"] == OFFER and chat.step["step"] == "offer_sourcing"
     assert [a["label"] for a in result["actions"]] == ["Ask procurement", "Describe again", "Cancel request"]
+    assert calls(p2p, "sourcing") == [] and calls(p2p, "confirm") == []
+
+
+@pytest.mark.asyncio
+async def test_a_hinglish_opener_gets_the_hinglish_offer_and_its_two_buttons():
+    """Owner fix 2 Dec: the other sourcing tests start in English; this one keeps the Hinglish opener."""
+    hinglish_start = "mujhe 3 ergonomic chair chahiye"
+    llm = ScriptLLM({hinglish_start: {"intent": "continue", "item": "ergonomic chair", "quantity": "3"}},
+                    {hinglish_start: "purchase_request"})
+    p2p = SourcingP2P()
+    chat = Chat(make(llm, p2p))
+    result = await chat.say(hinglish_start)
+    assert result["answer"] == ('"ergonomic chair" catalogue mein nahi mila. Ise doosre shabdon mein bataiye, ya main '
+                                'procurement se ise mangwane ko kahoon?')
+    assert chat.step["step"] == "offer_sourcing" and chat.step["lang"] == "hinglish"
+    assert [a["label"] for a in result["actions"]] == ["Procurement se poochein", "Dobara bataunga",
+                                                       "Request cancel karein"]
+    assert [a["reply"] for a in result["actions"]] == ["Ask procurement to source it", "I will describe it again",
+                                                       "Cancel the purchase request"]   # replies stay English
     assert calls(p2p, "sourcing") == [] and calls(p2p, "confirm") == []
 
 
@@ -177,11 +198,14 @@ async def status_chat(tickets):
 async def test_status_shows_the_cost_and_the_latest_procurement_update():
     chat, _, result = await status_chat([WAITING, OPEN])
     answer = result["answer"]
-    assert "RT0000007: 3 each Ergonomic chair, waiting for you to confirm the cost." in answer
-    assert "Cost ₹13,500 (GST extra), usual delivery 10 days" in answer
-    assert "RT0000008: 1 each Standing desk, waiting for procurement to source it." in answer
+    # the question is Hinglish, so the list is Hinglish (owner decision 2 Dec); P2P's note stays as written
+    assert answer.startswith("Aapki purchase requests:\n")
+    assert "RT0000007: 3 each Ergonomic chair, aapke cost confirm karne ka intezaar." in answer
+    assert "Cost ₹13,500 (GST alag se), order ke baad usual delivery 10 din" in answer
+    assert "RT0000008: 1 each Standing desk, procurement ke source karne ka intezaar." in answer
     assert "Latest update: Procurement expects to share the details by 2026-12-02." in answer
-    assert [a["label"] for a in result["actions"]] == ["Send for approval", "Cancel request"]
+    assert [a["label"] for a in result["actions"]] == ["Approval ke liye bhejein", "Request cancel karein"]
+    assert [a["reply"] for a in result["actions"]] == ["Send RT0000007 for approval", "Cancel RT0000007"]
     assert chat.step == {"step": "confirm_cost", "ticket_number": "RT0000007",
                          "actions": result["actions"]}
 
@@ -217,7 +241,7 @@ async def test_no_buttons_when_nothing_waits_for_the_requester():
 
 
 # ---------------------------------------------------------------- P1.7 manual test fixes 4 and 5
-DESK = "mujhe 2 standing desk chahiye"
+DESK = "I need 2 standing desks"
 SHORT = "Shall I ask procurement to source standing desk?"
 SLOTS = "20 dec tk chahiye aur ye h code - PRJ-101 T01"
 DESK_CODES = ("Project PRJ-101 / task T01 is valid. The cost is charged to this project and needs approval from "
